@@ -11,18 +11,20 @@ import type {
   WriterLease,
 } from '@vostride/agent-qa-agent-local'
 import {
+  colorsFor,
   guardJsonText,
+  printLogLine,
   printRunText,
   reserveStdoutForData,
 } from '@vostride/agent-qa-core/run-text-output'
 import { Command } from 'commander'
-import pc from 'picocolors'
 
 import { composeAnalyticsHost } from '../composition/analytics-host.js'
 import type { CliAnalyticsHost } from '../composition/analytics-host.js'
 import { createDeclaredSecretMask } from '../composition/declared-secrets.js'
 import { errorReporter, settleReporting } from '../composition/error-reporting.js'
 import { createConfigReader } from '../composition/local-agent-host.js'
+import { doorLogLevel } from '../composition/plugin-host.js'
 import { resolveConfig, resolveConfiguredKnowledgeRoot } from '../config.js'
 import { buildCuratorAuthor } from '../curation/curator-author.js'
 import { runDaemonHost } from '../daemon/host.js'
@@ -111,11 +113,21 @@ async function resolveDaemonCuratorAuthor(configPath: string): Promise<CuratorAu
   })
 }
 
-function configPathFor(command: Command): string {
+interface DaemonGlobalOptions {
+  config?: string
+  logLevel?: string
+  verbose?: boolean
+  quiet?: boolean
+}
+
+function globalOptionsFor(command: Command): DaemonGlobalOptions {
   let root = command
   while (root.parent !== null) root = root.parent
-  const globalOpts = root.opts<{ config?: string }>()
-  return resolve(globalOpts.config ?? 'agent-qa.config.yaml')
+  return root.opts<DaemonGlobalOptions>()
+}
+
+function configPathFor(command: Command): string {
+  return resolve(globalOptionsFor(command).config ?? 'agent-qa.config.yaml')
 }
 
 function formatUptime(uptimeMs: number): string {
@@ -132,7 +144,7 @@ function renderStatusHuman(status: DaemonStatusDto): void {
     return
   }
   if (status.state === 'malformed') {
-    console.error(pc.red('agent-qa daemon registration is malformed'))
+    console.error(colorsFor(process.stderr).red('agent-qa daemon registration is malformed'))
     return
   }
   if (status.state === 'stale') {
@@ -162,6 +174,7 @@ export function createDaemonCommand(deps: DaemonCommandDeps = DEFAULT_DEPS): Com
         const configPath = configPathFor(command)
         const configDir = dirname(configPath)
         const config = await resolveConfig({ configPath, loadAuthPlugins: false })
+        const logLevel = doorLogLevel(globalOptionsFor(command), config)
         const declaredSecrets = createDeclaredSecretMask(configPath)
         // A standing daemon emits from its first dispatch, so it composes eagerly.
         analytics = await composeAnalyticsHost({
@@ -171,6 +184,7 @@ export function createDaemonCommand(deps: DaemonCommandDeps = DEFAULT_DEPS): Com
         })
         const exitCode = await deps.runHost({
           analytics,
+          logLevel,
           agentQaRoot: resolve(configDir, '.agent-qa'),
           knowledgeRoot: resolveConfiguredKnowledgeRoot(config, configDir),
           configPath,
@@ -184,7 +198,7 @@ export function createDaemonCommand(deps: DaemonCommandDeps = DEFAULT_DEPS): Com
         process.exitCode = exitCode
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        printRunText(pc.red(`Daemon error: ${message}`), (block) => console.error(block))
+        printLogLine({ tag: 'daemon', level: 'error', message: `Daemon error: ${message}` })
         errorReporter()?.capture(error)
         process.exitCode = 1
       } finally {
@@ -232,7 +246,10 @@ export function createDaemonCommand(deps: DaemonCommandDeps = DEFAULT_DEPS): Com
         else renderStatusHuman(status)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        printRunText(pc.red(`Daemon status error: ${message}`), (block) => console.error(block))
+        printRunText(
+          colorsFor(process.stderr).red(`Daemon status error: ${message}`),
+          (block) => console.error(block),
+        )
         process.exitCode = 1
       } finally {
         releaseStdout?.()
@@ -259,9 +276,8 @@ export function createDaemonCommand(deps: DaemonCommandDeps = DEFAULT_DEPS): Com
         deps.signalProcess(inspected.registration.pid, 'SIGTERM')
         console.log(`sent SIGTERM to agent-qa daemon pid ${inspected.registration.pid}`)
       } catch (error) {
-        console.error(
-          pc.red(`Daemon stop error: ${error instanceof Error ? error.message : String(error)}`),
-        )
+        const message = error instanceof Error ? error.message : String(error)
+        console.error(colorsFor(process.stderr).red(`Daemon stop error: ${message}`))
         process.exitCode = 1
       }
     })

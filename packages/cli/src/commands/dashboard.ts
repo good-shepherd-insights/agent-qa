@@ -23,7 +23,7 @@ import {
 } from '@vostride/agent-qa-agent'
 import type { LocalAgentHost } from '@vostride/agent-qa-agent-local'
 import { resolveWorkspacePaths } from '@vostride/agent-qa-core'
-import { printRunText } from '@vostride/agent-qa-core/run-text-output'
+import { printLogLine } from '@vostride/agent-qa-core/run-text-output'
 import type { RunAttributes } from '@vostride/agent-qa-core'
 import type {
   AgentHost,
@@ -408,6 +408,8 @@ export async function createDashboardRunDoor(input: {
   readonly db: unknown
   // Threaded through the bridge, because the drain leg reads `runBridge.chipRelay` for its emitter.
   readonly chipRelay?: (envelope: RunEventEnvelope) => void
+  // The command's log level; absent, the door prints no run lines, as in a test that composes it.
+  readonly logLevel?: string
 }): Promise<DashboardRunDoor> {
   const { createInProcessExecutionBackend } = await import('@vostride/agent-qa-dashboard')
 
@@ -428,6 +430,8 @@ export async function createDashboardRunDoor(input: {
   const runBridge: NonNullable<ComposeCliLocalAgentInput['runBridge']> = {
     // An absent relay is an absent field, so the drain leg's `relay === undefined` arm decides.
     ...(input.chipRelay === undefined ? {} : { chipRelay: input.chipRelay }),
+    // This terminal is a log, so each run's two lines and the tagged knowledge lines belong here.
+    ...(input.logLevel === undefined ? {} : { terminalLines: { logLevel: input.logLevel } }),
     // Routed by the session's own id, because the door runs as many at once as the queue has slots.
     onSession: (session: RunSession): void => {
       entries.get(session.id as unknown as string)?.onSession(session)
@@ -673,7 +677,7 @@ export async function mountCoHostedMcp(input: {
 }): Promise<McpCoHostListenResult> {
   const { server, port } = input
   const warn = input.warn
-    ?? ((line: string) => printRunText(pc.yellow(line), (block) => console.error(block)))
+    ?? ((line: string) => printLogLine({ tag: 'mcp', level: 'warn', message: line }))
 
   try {
     await new Promise<void>((listening, failed) => {
@@ -766,7 +770,8 @@ async function startDashboardBackedServices(
     const config = await resolveConfig({
       configPath: globalOpts.config,
     })
-    const pluginLog = pluginDebugLog(doorLogLevel(globalOpts, config))
+    const logLevel = doorLogLevel(globalOpts, config)
+    const pluginLog = pluginDebugLog(logLevel)
 
     const configFilePath = resolve(globalOpts.config ?? 'agent-qa.config.yaml')
     const configDir = dirname(configFilePath)
@@ -831,7 +836,11 @@ async function startDashboardBackedServices(
       uiDir = resolve(dirname(pkgPath), 'dist')
     } catch {
       if (globalOpts.verbose) {
-        console.log(pc.yellow('Warning: @vostride/agent-qa-dashboard-ui not found — API-only mode'))
+        printLogLine({
+          tag: 'server',
+          level: 'warn',
+          message: '@vostride/agent-qa-dashboard-ui not found — API-only mode',
+        })
       }
     }
 
@@ -847,6 +856,7 @@ async function startDashboardBackedServices(
     const runDoor = await createDashboardRunDoor({
       db,
       chipRelay: postProcessingRelay.publish,
+      logLevel,
     })
 
     // Hoisted and unconditional, so the run-stream door can attach to runs this process executes.
@@ -923,6 +933,7 @@ async function startDashboardBackedServices(
       // What a plugin answers a live session is masked in this process's error reports.
       bindSessionMask: bindLiveSessionMask,
       ...(pluginLog === undefined ? {} : { pluginDebugLog: pluginLog }),
+      logLevel,
     })
 
     // Loopback rather than a hostname, matching where this server binds.
@@ -957,10 +968,11 @@ async function startDashboardBackedServices(
       const mcpMount = await mountCoHostedMcp({ server: mcpServer, port: mcpPort })
       mcpServer = mcpMount.server
       if (mcpMount.server !== undefined) {
-        console.log(pc.dim(
-          `MCP endpoint listening on http://${MCP_HTTP_BIND_HOST}:${String(mcpMount.boundPort)}/ `
-          + '(live view attached).',
-        ))
+        printLogLine({
+          tag: 'mcp',
+          message: `MCP endpoint listening on http://${MCP_HTTP_BIND_HOST}:`
+            + `${String(mcpMount.boundPort)}/ (live view attached).`,
+        })
       }
     }
 
@@ -972,7 +984,7 @@ async function startDashboardBackedServices(
     const shutdown = async () => {
       if (shuttingDown) return
       shuttingDown = true
-      console.log(pc.dim(`\nShutting down ${labels.shutdown}...`))
+      printLogLine({ tag: 'server', message: `Shutting down ${labels.shutdown}...` })
       await shutdownDashboard({
         close,
         // the co-hosted MCP listener is this command's to close, beside the dashboard's
@@ -998,7 +1010,7 @@ async function startDashboardBackedServices(
     process.on('SIGTERM', shutdown)
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
-    printRunText(pc.red(`${labels.error} error: ${message}`), (block) => console.error(block))
+    printLogLine({ tag: 'server', level: 'error', message: `${labels.error} error: ${message}` })
     errorReporter()?.capture(err)
     await exitAfterSettling(2)
   }

@@ -8,7 +8,13 @@ import { resolveConfig, loadConfigPlugins, mergeWithTestConfig, mergeUseBlocks, 
 import { ATTR_GATE_RUN, ATTR_RUNNER, ATTR_TRIGGER, AUTH_STATE_SCHEMA_VERSION, buildInternalRunAttributes, DEFAULT_AGENT_QA_ARTIFACTS_DIR, DEFAULT_AGENT_QA_RUNS_DB_PATH, DEFAULT_AGENT_QA_CACHE_DIR, formatRunAttributesBlock, generateRunId, getAgentQaVersion, isCanonicalRunId, mergeRunAttributes, MobileSetupError, normalizeAuthStateUse, parseRunAttrFlags, resolveAuthStateForRun, resolveAuthStatePaths, resolveKnowledgeRoot, resolveMobileRunConfig } from '@vostride/agent-qa-core'
 import { anyRemoteDevice, chooseAppiumEndpoint, connectionSecretMisuse, describeAndroidHere, describeIOSHere, discoverWorkspaceFiles, findDeviceHere, isUrlRemoteEntry, isWorkspacePathMatch, missingDeviceSecrets, missingDeviceSecretSentence, missingRemoteSecrets, missingRemoteSecretSentence, projectRemotesInConfigText, resolveWorkspaceFileTarget, resolveWorkspacePaths, runnerForPlaces, selectSuiteDevice, selectSuitePlace, selectTestDevice, selectWebPlace, splitConnectionSecrets, webdriverLogLevel, workspaceRelativeIdentityPath } from '@vostride/agent-qa-core'
 import { formatRemoteOrigin, projectConfigRemotes, projectRemotesForDisplay, remoteLabel, remoteOrigin } from '@vostride/agent-qa-schema'
-import { printRunText } from '@vostride/agent-qa-core/run-text-output'
+import {
+  colorsFor,
+  formatLogLine,
+  isCi,
+  printRunText,
+} from '@vostride/agent-qa-core/run-text-output'
+import type { RunTextEnv } from '@vostride/agent-qa-core/run-text-output'
 import type { AgentQaConfig, AndroidHere, AuthStateMetadata, BrowserEngine, DevicePlace, DeviceTarget, IOSHere, MemberLogScope, NormalizedAuthStateUse, ResolvedAuthStateForRun, ResolvedAuthStatePaths, ResolvedMobileDevice, ResolvedMobileRunConfig, RemoteConnectionFields, ResolvedWorkspacePaths, RunAttributes, RunAttributeRunner, RunAttributeTrigger, SelectWebPlaceResult, WebPlace, WorkspaceFileKind, WorkspaceFileRecord } from '@vostride/agent-qa-core'
 import { createModel, createTokenAccounting, resolveCapabilities, resolveVisionConfig, resolveVisionGate, visionFromConfig } from '@vostride/agent-qa-model'
 import { resolveTarget, type ResolvedTarget } from '../targets.js'
@@ -106,12 +112,19 @@ import {
 } from '../run-session-composition.js'
 import { composeAnalyticsHost } from '../composition/analytics-host.js'
 import type { CliAnalyticsHost } from '../composition/analytics-host.js'
+import type { ConsoleReporterOptions } from '../reporters/console-reporter.js'
 import { errorReporter, settleReporting } from '../composition/error-reporting.js'
 import {
   runVerdictFirstCurationTail,
   unexpectedCurationTailWarning,
   type CurationTailModelDeps,
 } from '../curation/curation-tail.js'
+import {
+  knowledgeHeadline,
+  knowledgeItemLines,
+  knowledgeSecondLine,
+  type KnowledgeSummary,
+} from '../curation/knowledge-summary.js'
 import { composeCliPostRunTail } from '../curation/post-run-tail-composition.js'
 import { flushWorkingMemory } from '../wm-flush.js'
 import { isPathInsideDir } from '@vostride/agent-qa-core'
@@ -248,23 +261,103 @@ function runTargetSeed(
 }
 
 /**
- * Every post-run line's CHANNEL, in one place — and exported because the channel is a promise.
- *
- * Post-processing never gates the verdict or the navigation, so no post-run line lands on stdout,
- * where the reporter and the navigation live: both members write to stderr. Under GitHub Actions
- * each line prints inside its own stop-commands pair on stdout instead, like all run-derived text.
- * Exported so the byte-proof binds THIS object rather than a copy of it: a proof against a
- * re-declared log would keep passing on the day somebody routes a close-out line to `console.log`.
+ * Every line the post-run tail prints, in one place. Post-processing never gates the verdict or
+ * the navigation, so no post-run line lands on stdout, where the reporter and the navigation live:
+ * every member writes to stderr. Under GitHub Actions each block prints inside its own
+ * stop-commands pair instead, like all run-derived text. Exported so the test that compares stdout
+ * byte for byte binds this object and not a copy, which would keep passing on the day a post-run
+ * line moved to `console.log`. The run command sets `level` before the tail starts.
  */
 export const curationTailLog = {
+  level: 'warn' as string,
   warn(message: string): void {
-    printRunText(pc.yellow(`Warning: ${message}`), (text) => console.warn(text))
+    printRunWarning(`Warning: ${message}`)
   },
-  // The per-run candidate summary line: the same stderr channel as warn, so the ladder run log
-  // captures it, but never dressed as a warning.
-  info(message: string): void {
-    printRunText(message, (text) => console.error(text))
+  // The --verbose channel: the fold's lines, the close-out line and the digest block.
+  detail(message: string, tag?: string): void {
+    if (curationTailLog.level !== 'debug') return
+    printRunText(
+      formatLogLine(
+        { tag: tag ?? 'knowledge', message, level: 'debug' },
+        colorsFor(process.stderr),
+      ),
+      (text) => console.error(text),
+    )
   },
+  summary(summary: KnowledgeSummary): void {
+    const second = knowledgeSecondLine(summary)
+    const lines = [
+      `Knowledge: ${knowledgeHeadline(summary)}`,
+      ...(second === undefined ? [] : [second]),
+      ...(curationTailLog.level === 'debug' ? knowledgeItemLines(summary) : []),
+    ]
+    printRunText(
+      lines.map((line, index) => (index === 0 ? line : `  ${line}`)).join('\n'),
+      (text) => console.error(text),
+    )
+  },
+}
+
+// A refusal or an error is written to stderr, so it takes that stream's colours, not stdout's.
+function stderrColors(): ReturnType<typeof colorsFor> {
+  return colorsFor(process.stderr)
+}
+
+// A warning is written to stderr, which can be a terminal while stdout is a file.
+export function printRunWarning(line: string): void {
+  printRunText(colorsFor(process.stderr).yellow(line), (text) => console.warn(text))
+}
+
+// The command's one live line. Built once, because a run of suites and then tests attaches the
+// reporter twice. A line that cannot be built is not tried again.
+interface RunLiveLine {
+  build(consoleSelected: boolean, logLevel: string): Promise<ConsoleReporterOptions['liveLine']>
+  stop(): void
+}
+
+// A pipe, a file and a CI log get the result lines only, and never load the library. So does a
+// terminal that cannot move its cursor, which would print every frame's codes as text.
+export function drawsLiveLine(
+  stream: { isTTY?: boolean },
+  env: RunTextEnv,
+  consoleSelected: boolean,
+): boolean {
+  return consoleSelected && stream.isTTY === true && env.TERM !== 'dumb' && !isCi(env)
+}
+
+function createRunLiveLine(): RunLiveLine {
+  let building: Promise<ConsoleReporterOptions['liveLine']> | undefined
+  let built: ConsoleReporterOptions['liveLine']
+  return {
+    async build(consoleSelected, logLevel) {
+      if (!drawsLiveLine(process.stdout, process.env, consoleSelected)) return undefined
+      building ??= import('../reporters/live-line.js')
+        .then(async ({ createLiveLine }) => {
+          const colors = colorsFor(process.stdout)
+          built = await createLiveLine(process.stdout, (glyph) => colors.cyan(glyph))
+          return built
+        })
+        // The line never costs a run: without it the run prints its result lines alone.
+        .catch((error: unknown) => {
+          if (logLevel !== 'debug') return undefined
+          const reason = error instanceof Error ? error.message : String(error)
+          const message = `The line for the step in progress could not be built: ${reason}`
+          printRunText(
+            formatLogLine({ tag: 'run', message, level: 'debug' }, colorsFor(process.stderr)),
+            (text) => console.error(text),
+          )
+          return undefined
+        })
+      return await building
+    },
+    stop() {
+      try {
+        built?.stop()
+      } catch {
+        // The caller is on its way out; a line that cannot be erased must not stop it.
+      }
+    },
+  }
 }
 
 // Unref'd backstop: a run that cannot settle still exits 130, so Ctrl+C never hangs the CLI.
@@ -495,9 +588,10 @@ async function acquireHostAppium(
 async function startAppiumOrThrow(
   logLevel: string,
   setup: { platform: 'android' | 'ios'; targetName: string; deviceName: string | undefined },
+  mask: MaskFn,
 ): Promise<string> {
   try {
-    return await ensureProcessAppium(logLevel)
+    return await ensureProcessAppium(logLevel, mask)
   } catch (err) {
     throw new MobileSetupError({
       category: 'appium-startup',
@@ -854,7 +948,11 @@ export function resolveRunConcurrencyConfig(
     const parsed = Number.parseInt(opts.workers, 10)
     if (!Number.isInteger(parsed) || parsed < 1 || String(parsed) !== opts.workers.trim()) {
       throw new CliRunInputError(
-        [pc.red(`Error: --workers must be a positive integer (got "${opts.workers}").`)],
+        [
+          stderrColors().red(
+            `Error: --workers must be a positive integer (got "${opts.workers}").`,
+          ),
+        ],
         2,
       )
     }
@@ -1345,16 +1443,17 @@ export function closeOwnRowAtForcedExit(record: RunRecord): void {
 // Lines rather than writes, so a door with no terminal can carry the report elsewhere.
 function formatParseErrorLines(errors: ParseError[]): string[] {
   const lines: string[] = []
+  const colors = stderrColors()
   for (const err of errors) {
     const location = `${err.file}:${err.line}:${err.column}`
-    const severity = err.severity === 'error' ? pc.red('error') : pc.yellow('warning')
+    const severity = err.severity === 'error' ? colors.red('error') : colors.yellow('warning')
     lines.push(`${severity}: ${err.message}`)
-    lines.push(`  ${pc.blue('-->')} ${location}`)
+    lines.push(`  ${colors.blue('-->')} ${location}`)
     if (err.source) {
-      lines.push(`  ${pc.blue('|')} ${err.source}`)
+      lines.push(`  ${colors.blue('|')} ${err.source}`)
     }
     if (err.suggestion) {
-      lines.push(`  ${pc.blue('=')} ${pc.bold('help')}: ${err.suggestion}`)
+      lines.push(`  ${colors.blue('=')} ${colors.bold('help')}: ${err.suggestion}`)
     }
     lines.push('')
   }
@@ -1494,7 +1593,7 @@ function resolveRunModels(
     return resolveLLMModels(config)
   } catch (err) {
     if (err instanceof NoModelConfiguredError) {
-      throw new CliRunInputError([pc.red(err.message)], 2, { cause: err })
+      throw new CliRunInputError([stderrColors().red(err.message)], 2, { cause: err })
     }
     throw err
   }
@@ -1502,7 +1601,8 @@ function resolveRunModels(
 
 function secretsRefusal(err: DeclaredSecretsUnavailableError): CliRunInputError {
   const [first = '', ...rest] = err.lines
-  return new CliRunInputError([pc.red(first), ...rest.map((line) => pc.dim(line))], 1)
+  const colors = stderrColors()
+  return new CliRunInputError([colors.red(first), ...rest.map((line) => colors.dim(line))], 1)
 }
 
 function anyTargetRunsOnDevice(
@@ -1572,7 +1672,7 @@ function selectDirectRemotes(
 ): Map<ParsedTestBinding, RemoteBrowserConfig | RemotePluginBrowserConfig> {
   const remotes = new Map<ParsedTestBinding, RemoteBrowserConfig | RemotePluginBrowserConfig>()
   for (const { binding, selected } of placeDirectTests(config, configDir, bindings, browserFlag)) {
-    if ('refusal' in selected) throw new CliRunInputError([pc.red(selected.refusal)], 2)
+    if ('refusal' in selected) throw new CliRunInputError([stderrColors().red(selected.refusal)], 2)
     if (selected.place.kind === 'remote') remotes.set(binding, selected.place.remote)
   }
   return remotes
@@ -1618,7 +1718,7 @@ function placeDirectDevices(
       ...(binding.test.use?.device === undefined ? {} : { test: binding.test.use.device }),
       file: configRelativeFile(configDir, binding.filePath),
     })
-    if ('refusal' in selected) throw new CliRunInputError([pc.red(selected.refusal)], 2)
+    if ('refusal' in selected) throw new CliRunInputError([stderrColors().red(selected.refusal)], 2)
     places.set(binding, selected.place)
   }
   return places
@@ -1736,7 +1836,7 @@ function placeSuiteDevice(input: {
       ]
     }),
   })
-  if ('refusal' in selected) throw new CliRunInputError([pc.red(selected.refusal)], 2)
+  if ('refusal' in selected) throw new CliRunInputError([stderrColors().red(selected.refusal)], 2)
   return selected.place
 }
 
@@ -1895,7 +1995,7 @@ function refuseRemoteSecretProblems(input: {
       if (!lines.includes(sentence)) lines.push(sentence)
     }
   }
-  if (lines.length > 0) throw new CliRunInputError(lines.map((line) => pc.red(line)), 2)
+  if (lines.length > 0) throw new CliRunInputError(lines.map((line) => stderrColors().red(line)), 2)
 }
 
 // Zero runnable tests from resolved files refuses loudly, never a green `0 of 0` run.
@@ -1906,9 +2006,9 @@ export function refuseZeroRunnableTests(
   if (bindings.length > 0) return
   throw new CliRunInputError(
     [
-      pc.red('Error: Resolved test file(s) but found 0 runnable tests.'),
-      ...files.map((file) => pc.red(`  ${file}`)),
-      pc.dim('Each test file must define at least one test (a top-level `name` + `steps`, or a `tests:` list).'),
+      stderrColors().red('Error: Resolved test file(s) but found 0 runnable tests.'),
+      ...files.map((file) => stderrColors().red(`  ${file}`)),
+      stderrColors().dim('Each test file must define at least one test (a top-level `name` + `steps`, or a `tests:` list).'),
     ],
     2,
   )
@@ -1924,7 +2024,7 @@ export function refuseZeroRunnableTests(
 export function requireReporterSelection(opts: RunOptions): ReporterSelection {
   const result = resolveReporterSelection(opts)
   if (result.error) {
-    throw new CliRunInputError([pc.red(`Error: ${result.error}`)], 2)
+    throw new CliRunInputError([stderrColors().red(`Error: ${result.error}`)], 2)
   }
   return result.selection!
 }
@@ -2020,7 +2120,7 @@ export async function resolveRunInvocationInputs(
     }
   } catch (err) {
     throw new CliRunInputError(
-      [pc.red(`Error: ${err instanceof Error ? err.message : String(err)}`)],
+      [stderrColors().red(`Error: ${err instanceof Error ? err.message : String(err)}`)],
       2,
     )
   }
@@ -2037,7 +2137,7 @@ export async function resolveRunInvocationInputs(
   const resolvedEnvFilePath: string | null = workspacePaths.envFile.absolutePath
   if (!existsSync(workspacePaths.envFile.absolutePath)) {
     throw new CliRunInputError(
-      [pc.red(`Error: Env file not found: ${workspacePaths.envFile.absolutePath}`)],
+      [stderrColors().red(`Error: Env file not found: ${workspacePaths.envFile.absolutePath}`)],
       1,
     )
   }
@@ -2046,7 +2146,11 @@ export async function resolveRunInvocationInputs(
     envFileVars = parseEnvFile(rawEnvFileContent)
   } catch {
     throw new CliRunInputError(
-      [pc.red(`Error: Env file could not be read: ${workspacePaths.envFile.absolutePath}`)],
+      [
+        stderrColors().red(
+          `Error: Env file could not be read: ${workspacePaths.envFile.absolutePath}`,
+        ),
+      ],
       1,
     )
   }
@@ -2056,7 +2160,10 @@ export async function resolveRunInvocationInputs(
 
   const hooksFilePath = workspacePaths.hooksFile.absolutePath
   if (!existsSync(hooksFilePath)) {
-    throw new CliRunInputError([pc.red(`Error: Hooks file not found: ${hooksFilePath}`)], 1)
+    throw new CliRunInputError(
+      [stderrColors().red(`Error: Hooks file not found: ${hooksFilePath}`)],
+      1,
+    )
   }
   try {
     const { parseHooksFile } = await import('@vostride/agent-qa-core')
@@ -2064,8 +2171,8 @@ export async function resolveRunInvocationInputs(
     if (errors.length > 0) {
       throw new CliRunInputError(
         [
-          pc.red('Hooks configuration errors:'),
-          ...errors.map((err: string) => pc.red(`  - ${err}`)),
+          stderrColors().red('Hooks configuration errors:'),
+          ...errors.map((err: string) => stderrColors().red(`  - ${err}`)),
         ],
         1,
       )
@@ -2082,8 +2189,8 @@ export async function resolveRunInvocationInputs(
     if (err instanceof CliRunInputError) throw err
     throw new CliRunInputError(
       [
-        pc.red(`Error: Hooks file could not be read: ${hooksFilePath}`),
-        ...(err instanceof Error && err.message ? [pc.dim(err.message)] : []),
+        stderrColors().red(`Error: Hooks file could not be read: ${hooksFilePath}`),
+        ...(err instanceof Error && err.message ? [stderrColors().dim(err.message)] : []),
       ],
       1,
     )
@@ -2105,7 +2212,7 @@ export async function resolveRunInvocationInputs(
       discoveredSuiteFiles = selected.suites
     } catch (err) {
       throw new CliRunInputError(
-        [pc.red(`Error: ${err instanceof Error ? err.message : String(err)}`)],
+        [stderrColors().red(`Error: ${err instanceof Error ? err.message : String(err)}`)],
         1,
       )
     }
@@ -2114,8 +2221,8 @@ export async function resolveRunInvocationInputs(
       const patternKind = patterns.every((pattern) => classifyRunPattern(pattern) === 'suite') ? 'suite' : 'test'
       throw new CliRunInputError(
         [
-          pc.red(`Error: No ${patternKind} files found matching patterns:`),
-          ...patterns.map((p) => pc.red(`  ${p}`)),
+          stderrColors().red(`Error: No ${patternKind} files found matching patterns:`),
+          ...patterns.map((p) => stderrColors().red(`  ${p}`)),
         ],
         2,
       )
@@ -2126,8 +2233,8 @@ export async function resolveRunInvocationInputs(
     if (discoveredSuiteFiles.length === 0) {
       throw new CliRunInputError(
         [
-          pc.red('Error: No suite files found matching workspace.suiteMatch'),
-          ...workspacePaths.suiteMatch.map((p) => pc.red(`  ${p}`)),
+          stderrColors().red('Error: No suite files found matching workspace.suiteMatch'),
+          ...workspacePaths.suiteMatch.map((p) => stderrColors().red(`  ${p}`)),
         ],
         2,
       )
@@ -2140,14 +2247,14 @@ export async function resolveRunInvocationInputs(
 
     if (discoveredTestFiles.length === 0 && discoveredSuiteFiles.length === 0) {
       throw new CliRunInputError(
-        [pc.red('Error: No test or suite files found. Check workspace.testMatch and workspace.suiteMatch in agent-qa.config.yaml')],
+        [stderrColors().red('Error: No test or suite files found. Check workspace.testMatch and workspace.suiteMatch in agent-qa.config.yaml')],
         2,
       )
     }
   } else {
     if (!workspacePaths.testMatch || workspacePaths.testMatch.length === 0) {
       throw new CliRunInputError(
-        [pc.red('Error: No testMatch patterns in config. Add workspace.testMatch to agent-qa.config.yaml.')],
+        [stderrColors().red('Error: No testMatch patterns in config. Add workspace.testMatch to agent-qa.config.yaml.')],
         2,
       )
     }
@@ -2156,8 +2263,8 @@ export async function resolveRunInvocationInputs(
     if (discoveredTestFiles.length === 0) {
       throw new CliRunInputError(
         [
-          pc.red('Error: No test files found matching workspace.testMatch'),
-          ...workspacePaths.testMatch.map((p) => pc.red(`  ${p}`)),
+          stderrColors().red('Error: No test files found matching workspace.testMatch'),
+          ...workspacePaths.testMatch.map((p) => stderrColors().red(`  ${p}`)),
         ],
         2,
       )
@@ -2426,7 +2533,7 @@ async function resolveSelectedAuthStateForRun(input: {
   } catch (err) {
     // A config refusal, not an exit, because a daemon serving a run reaches this helper.
     throw new CliRunInputError(
-      [pc.red(`Error: ${err instanceof Error ? err.message : String(err)}`)],
+      [stderrColors().red(`Error: ${err instanceof Error ? err.message : String(err)}`)],
       2,
     )
   }
@@ -2450,7 +2557,7 @@ function resolveAuthStateCapturePathsForRun(input: {
   } catch (err) {
     // Same class, same finding, same fix as its sibling above.
     throw new CliRunInputError(
-      [pc.red(`Error: ${err instanceof Error ? err.message : String(err)}`)],
+      [stderrColors().red(`Error: ${err instanceof Error ? err.message : String(err)}`)],
       2,
     )
   }
@@ -2491,6 +2598,12 @@ async function captureAuthStateForRun(input: {
   }
 }
 
+// The command's one `Run ID:` line per run: noted when the run starts, printed once.
+interface RunIdLine {
+  started(runId: string): void
+  print(): void
+}
+
 interface SuiteRunExit {
   readonly exitCode: number
   // A suite's remote refused it before its members started, which keeps the command's exit at 2.
@@ -2522,6 +2635,8 @@ async function executeSuites(
   loadPlugins: () => Promise<void>,
   refusalMemory: RemoteRefusalMemory,
   listDevicesHere: DevicesHereLister,
+  runIdLine: RunIdLine,
+  runLiveLine: RunLiveLine,
 ): Promise<SuiteRunExit> {
   const { parseSuiteFile, parseTestFile, patchTestForSuite } = await import('@vostride/agent-qa-core')
   // `startRun` is reached only through `createRunInvocationCore`, never bound here.
@@ -2574,10 +2689,13 @@ async function executeSuites(
   // One record per invocation, written whatever the config holds.
   const record = createRunRecord({
     attributes: runAttributes,
-    warn: (line) => printRunText(pc.yellow(line), (text) => console.warn(text)),
+    warn: (line) => printRunWarning(line),
   })
+  // A forced exit reaches no verdict and no `finally`, so it clears the spinner and prints the id.
   const forceExit = (code: number): never => {
     closeOwnRowAtForcedExit(record)
+    runLiveLine.stop()
+    runIdLine.print()
     process.exit(code)
   }
 
@@ -2610,6 +2728,7 @@ async function executeSuites(
   const executionContext = resolveRunExecutionContext()
   let exitCode: number
   let remoteRefusal: Error | undefined
+  let liveLine: ConsoleReporterOptions['liveLine']
   try {
     const reporterSelection = requireReporterSelection(opts)
     const produced = await produceSuiteRunMembers({
@@ -2657,6 +2776,7 @@ async function executeSuites(
     // NOTHING ASKS. This door builds no confirm channel and carries no session trust: a suite starts
     // at a terminal, on a piped stdio and in CI alike, whatever environment its targets declare.
 
+    liveLine = await runLiveLine.build(reporterSelection.console, effectiveLogLevel)
     const { runInProcessCliRun } = await import('../composition/in-process-run-execution.js')
 
     const outcome = await (runInProcessCliRun as typeof RunInProcessCliRun)(
@@ -2672,20 +2792,22 @@ async function executeSuites(
         runRecord: record,
         onSession: (session) => {
           activeRunSession = session
+          runIdLine.started(runId)
         },
         subscribers: ({ session, quarantined, mask }) => {
           analyticsHost?.bindMaskingContext({ mask })
           return attachRunSubscribers({
             session,
-            console: reporterSelection.console ? { verbose: false, logLevel: effectiveLogLevel } : false,
+            console: reporterSelection.console
+              ? { verbose: false, ...(liveLine === undefined ? {} : { liveLine }) }
+              : false,
             junitOutputPath: reporterSelection.junit ? opts.junitOutput : undefined,
             extraSubscribers,
             // The same resolved set the run is assembled with, so reporters and verdict agree.
             quarantined,
           })
         },
-        warn: (message) =>
-          printRunText(pc.yellow(`  Quarantine: ${message}`), (text) => console.warn(text)),
+        warn: (message) => printRunWarning(`  Quarantine: ${message}`),
         postVerdictSignal: curationAbortController.signal,
         freezeVerdict: (verdict) => {
           clearGraceTimer()
@@ -2696,6 +2818,10 @@ async function executeSuites(
           return frozenExitCode
         },
         afterVerdict: async ({ exitCode: verdictExitCode, mask, postVerdict, postVerdictDeadlineMs }) => {
+          // Under the run's summary block and before its Knowledge line: the close-out lines that
+          // also named the run print with --verbose only.
+          runIdLine.print()
+          curationTailLog.level = effectiveLogLevel
           // One post-run tail serves both tail sites; only the in-process drain is detach-gated.
           const postRunTail = composeCliPostRunTail({
             postVerdict,
@@ -2736,6 +2862,8 @@ async function executeSuites(
     exitCode = outcome.exitCode
     remoteRefusal = produced.takeRemoteRefusal?.()
   } finally {
+    // A run that ends without its closing event must leave no spinner drawn.
+    liveLine?.stop()
     clearGraceTimer()
     shutdownController.dispose()
     process.removeListener('SIGINT', shutdownController.handleSignal)
@@ -2748,7 +2876,7 @@ async function executeSuites(
   await stopProcessAppium()
   if (remoteRefusal === undefined) return { exitCode, remoteRefused: false }
   printRunText(
-    pc.red(redactSecretValue(remoteRefusal.message, variableContext?.secretRedactor)),
+    stderrColors().red(redactSecretValue(remoteRefusal.message, variableContext?.secretRedactor)),
     (text) => console.error(text),
   )
   return { exitCode: shutdownRequested ? exitCode : 2, remoteRefused: true }
@@ -2809,7 +2937,7 @@ export async function produceMembersFromPatterns(
     if (parseResult.errors.length > 0) {
       throw new CliRunParseError(
         [
-          pc.red(`Found ${parseResult.errors.length} parse error(s):`),
+          stderrColors().red(`Found ${parseResult.errors.length} parse error(s):`),
           '',
           ...formatParseErrorLines(parseResult.errors),
         ],
@@ -2881,7 +3009,10 @@ export async function produceMembersFromPatterns(
 
   // Defense in depth: `resolveRunInvocationInputs` already refuses an empty split, so reaching here
   // means a door produced its own inputs and produced nothing to run.
-  throw new CliRunInputError([pc.red('Error: No test or suite files resolved for this run.')], 2)
+  throw new CliRunInputError(
+    [stderrColors().red('Error: No test or suite files resolved for this run.')],
+    2,
+  )
 }
 
 // Its own function because `--dry-run` stops on exactly this read-only parse.
@@ -3198,7 +3329,7 @@ export async function produceSuiteRunMembers(
     const suiteMembers: Array<Record<string, unknown>> = []
     for (const { test: relativePath, id: suiteEntryId } of suite.tests) {
       if (!isPathInsideDir(relativePath, configDir)) {
-        const refusalLines = [pc.red(`Path traversal rejected: ${relativePath}`)]
+        const refusalLines = [stderrColors().red(`Path traversal rejected: ${relativePath}`)]
         recordPreparationFailure({
           name: `Path traversal rejected in suite`,
           attributes: suiteFailureAttributes,
@@ -3216,7 +3347,7 @@ export async function produceSuiteRunMembers(
       const parseResult = preloaded?.parseResult ?? parseTestFile(fileContent, absolutePath)
       if (parseResult.errors.length > 0) {
         const refusalLines = [
-          pc.red(`Parse errors in ${relativePath}:`),
+          stderrColors().red(`Parse errors in ${relativePath}:`),
           ...formatParseErrorLines(parseResult.errors),
         ]
         const errorLines: string[] = []
@@ -3235,7 +3366,7 @@ export async function produceSuiteRunMembers(
         throw new CliRunInputError(refusalLines, 2)
       }
       if (parseResult.tests.length === 0) {
-        const refusalLines = [pc.red(`No test definition found in ${relativePath}`)]
+        const refusalLines = [stderrColors().red(`No test definition found in ${relativePath}`)]
         recordPreparationFailure({
           name: `No test definition in suite "${suite.name}"`,
           attributes: suiteFailureAttributes,
@@ -3252,13 +3383,13 @@ export async function produceSuiteRunMembers(
       // The suite owns the shared browser context; child authState can only repeat the same logical state.
       if (suiteAuthStateUse && childAuthStateUse && childAuthStateUse.name !== suiteAuthStateUse.name) {
         throw new CliRunInputError(
-          [pc.red(`Suite auth state "${suiteAuthStateUse.name}" conflicts with child test auth state "${childAuthStateUse.name}". Use one primary auth state per suite.`)],
+          [stderrColors().red(`Suite auth state "${suiteAuthStateUse.name}" conflicts with child test auth state "${childAuthStateUse.name}". Use one primary auth state per suite.`)],
           2,
         )
       }
       if (testDef['test-id'] && testDef['test-id'] !== suiteEntryId) {
         const mismatchMsg = `ID mismatch in suite "${suite.name}": test file ${relativePath} has test-id "${testDef['test-id']}" but suite entry specifies id "${suiteEntryId}"`
-        const refusalLines = [pc.red(mismatchMsg)]
+        const refusalLines = [stderrColors().red(mismatchMsg)]
         recordPreparationFailure({
           name: `ID mismatch in suite "${suite.name}"`,
           attributes: suiteFailureAttributes,
@@ -3304,7 +3435,9 @@ export async function produceSuiteRunMembers(
         members: testEntries,
         engine: browserEngine((mergedUse.browser as Record<string, unknown> | undefined)?.name),
       })
-      if ('refusal' in selected) throw new CliRunInputError([pc.red(selected.refusal)], 2)
+      if ('refusal' in selected) {
+        throw new CliRunInputError([stderrColors().red(selected.refusal)], 2)
+      }
       suitePlace = selected.place
     }
     const suiteRemote = suitePlace.kind === 'remote' ? suitePlace.remote : undefined
@@ -3374,7 +3507,7 @@ export async function produceSuiteRunMembers(
                 platform: suitePlatform as 'android' | 'ios',
                 targetName: suiteResolvedTarget.name,
                 deviceName,
-              }),
+              }, suiteRunMask),
             listDevicesHere: suiteDevicesHere,
           })
 
@@ -4590,7 +4723,7 @@ export async function produceDirectRunMembers(
                     platform: testMobileResolved.platform,
                     targetName: testResolvedTarget.name,
                     deviceName: testDeviceName,
-                  }),
+                  }, singleRunMask),
                 listDevicesHere: directDevicesHere,
               })
 
@@ -4936,7 +5069,11 @@ export async function produceDirectRunMembers(
   // Unreachable after the guard above, asserted here so no zero-member session can start.
   if (members.length === 0) {
     throw new CliRunInputError(
-      [pc.red('Error: Refusing to start a run with zero members (no runnable tests resolved).')],
+      [
+        stderrColors().red(
+          'Error: Refusing to start a run with zero members (no runnable tests resolved).',
+        ),
+      ],
       2,
     )
   }
@@ -5111,6 +5248,20 @@ export function createRunCommand(
       let _crashSecretRedactor: SecretRedactor | undefined
       // The run this invocation started, so a framework error names the id it recorded.
       let _startedRunId: string | undefined
+      // A run's id prints once: at its verdict, or on the error path if it never got there.
+      let _printedRunId: string | undefined
+      const printStartedRunId = (): void => {
+        if (_startedRunId === undefined || _printedRunId === _startedRunId) return
+        _printedRunId = _startedRunId
+        printRunId(_startedRunId)
+      }
+      const runIdLine: RunIdLine = {
+        started: (runId) => {
+          _startedRunId = runId
+        },
+        print: printStartedRunId,
+      }
+      const runLiveLine = createRunLiveLine()
       // Set by the direct half's first signal; read again by the catch.
       let shutdownRequested = false
 
@@ -5133,7 +5284,9 @@ export function createRunCommand(
         // the module owns computation, the door owns process termination.
         const modeFlags = [opts.test, opts.suite, opts.all].filter(Boolean).length
         if (modeFlags > 1) {
-          console.error(pc.red('Error: --test, --suite, and --all are mutually exclusive.'))
+          console.error(
+            stderrColors().red('Error: --test, --suite, and --all are mutually exclusive.'),
+          )
           await drainAnalytics()
           process.exit(1)
         }
@@ -5215,7 +5368,7 @@ export function createRunCommand(
 
         // Handle suite execution (early return)
         if (discoveredSuiteFiles.length > 0 && discoveredTestFiles.length === 0) {
-          const { exitCode } = await executeSuites(discoveredSuiteFiles, opts, config, globalOpts, configContent, effectiveLogLevel, { envFileVars, inlineVars, cliVars, rawEnvFileContent, resolvedEnvFilePath, userRunAttributes, ...runtimeSecrets }, resolvedHooks && sandboxOptions ? { resolvedHooks, sandboxOptions } : undefined, analytics, inputs.loadPlugins, runRefusalMemory, runDevicesHere)
+          const { exitCode } = await executeSuites(discoveredSuiteFiles, opts, config, globalOpts, configContent, effectiveLogLevel, { envFileVars, inlineVars, cliVars, rawEnvFileContent, resolvedEnvFilePath, userRunAttributes, ...runtimeSecrets }, resolvedHooks && sandboxOptions ? { resolvedHooks, sandboxOptions } : undefined, analytics, inputs.loadPlugins, runRefusalMemory, runDevicesHere, runIdLine, runLiveLine)
           await drainAnalytics() // The suite-only path's terminal exit.
           await exitAtNormalEnd(exitCode)
         }
@@ -5224,7 +5377,7 @@ export function createRunCommand(
         let suitesFailed = false
         let suitesRemoteRefused = false
         if (discoveredSuiteFiles.length > 0 && discoveredTestFiles.length > 0) {
-          const suiteRun = await executeSuites(discoveredSuiteFiles, opts, config, globalOpts, configContent, effectiveLogLevel, { envFileVars, inlineVars, cliVars, rawEnvFileContent, resolvedEnvFilePath, userRunAttributes, ...runtimeSecrets }, resolvedHooks && sandboxOptions ? { resolvedHooks, sandboxOptions } : undefined, analytics, inputs.loadPlugins, runRefusalMemory, runDevicesHere)
+          const suiteRun = await executeSuites(discoveredSuiteFiles, opts, config, globalOpts, configContent, effectiveLogLevel, { envFileVars, inlineVars, cliVars, rawEnvFileContent, resolvedEnvFilePath, userRunAttributes, ...runtimeSecrets }, resolvedHooks && sandboxOptions ? { resolvedHooks, sandboxOptions } : undefined, analytics, inputs.loadPlugins, runRefusalMemory, runDevicesHere, runIdLine, runLiveLine)
           suitesFailed = suiteRun.exitCode !== 0
           suitesRemoteRefused = suiteRun.remoteRefused
         }
@@ -5260,16 +5413,17 @@ export function createRunCommand(
         // One record for this path, written whatever the config holds.
         const record = createRunRecord({
           attributes: directAttributes,
-          warn: (line) => printRunText(pc.yellow(line), (text) => console.warn(text)),
+          warn: (line) => printRunWarning(line),
         })
         _crashRecord = record
         const configuredRunsDbPath = config.services?.dashboard?.dbPath
 
         if (parseResult.errors.length > 0) {
+          const colors = stderrColors()
           printRunText(
             [
-              pc.red(`Found ${parseResult.errors.length} parse error(s):\n`),
-              ...parseResult.errors.map((err) => formatParseError(err)),
+              colors.red(`Found ${parseResult.errors.length} parse error(s):\n`),
+              ...parseResult.errors.map((err) => formatParseError(err, { colors })),
             ].join('\n'),
             (text) => console.error(text),
           )
@@ -5396,8 +5550,11 @@ export function createRunCommand(
           graceTimer = undefined
         }
         // A second Ctrl+C force-exits 130 at once, whatever the grace timer or `done` is doing.
+        // It reaches no verdict and no `finally`, so it clears the spinner and prints the id.
         const forceExit = (code: number): never => {
           closeOwnRowAtForcedExit(record)
+          runLiveLine.stop()
+          runIdLine.print()
           process.exit(code)
         }
         const shutdownController = createShutdownController({
@@ -5461,6 +5618,7 @@ export function createRunCommand(
           ...(produced.remotePlugins === undefined ? {} : { remotePlugins: produced.remotePlugins }),
         }))
 
+        const liveLine = await runLiveLine.build(reporterSelection.console, effectiveLogLevel)
         const { runInProcessCliRun } = await import('../composition/in-process-run-execution.js')
         let singleExit: number
         try {
@@ -5480,7 +5638,7 @@ export function createRunCommand(
               runRecord: record,
               onSession: (session) => {
                 activeRunSession = session
-                _startedRunId = singleRunId
+                runIdLine.started(singleRunId)
                 logger?.setRunId(singleRunId)
               },
               subscribers: ({ session, quarantined, mask }) => {
@@ -5488,14 +5646,15 @@ export function createRunCommand(
                 // Bus subscribers replay then go live; `quarantined` is the run's assembled set.
                 return attachRunSubscribers({
                   session,
-                  console: reporterSelection.console ? { verbose: false, logLevel: effectiveLogLevel } : false,
+                  console: reporterSelection.console
+                    ? { verbose: false, ...(liveLine === undefined ? {} : { liveLine }) }
+                    : false,
                   junitOutputPath: reporterSelection.junit ? opts.junitOutput : undefined,
                   extraSubscribers: singleExtraSubscribers,
                   quarantined,
                 })
               },
-              warn: (message) =>
-                printRunText(pc.yellow(`  Quarantine: ${message}`), (text) => console.warn(text)),
+              warn: (message) => printRunWarning(`  Quarantine: ${message}`),
               // The post-verdict tail, run INSIDE the run's own safety scope so its curation egress
               // masks like every other. The `--all` fold happens on the freeze line below and is
               // untouched by this rework.
@@ -5515,6 +5674,9 @@ export function createRunCommand(
                 return frozenExitCode
               },
               afterVerdict: async ({ exitCode, mask, postVerdict, postVerdictDeadlineMs }) => {
+                // Under the run's summary block and before its Knowledge line, as the suite run.
+                runIdLine.print()
+                curationTailLog.level = effectiveLogLevel
                 // The shared tail; the shell already enqueued, so it only drains and finishes.
                 const postRunTail = composeCliPostRunTail({
                   postVerdict,
@@ -5555,6 +5717,7 @@ export function createRunCommand(
         } finally {
           // Keep both process signals live through the drain, then release them. The masking
           // context is disposed inside the drive, absolutely last within the run's own scope.
+          liveLine?.stop()
           clearGraceTimer()
           shutdownController.dispose()
           process.removeListener('SIGINT', shutdownController.handleSignal)
@@ -5586,7 +5749,7 @@ export function createRunCommand(
         // Exit 2 with the core's message: an id the caller may not name is refused; nothing ran.
         if (err instanceof RunIdNotMintedError || err instanceof RunIdAlreadyInUseError) {
           printRunText(
-            pc.red(redactSecretValue(err.message, _crashSecretRedactor)),
+            stderrColors().red(redactSecretValue(err.message, _crashSecretRedactor)),
             (text) => console.error(text),
           )
           errorReporter()?.capture(err)
@@ -5596,7 +5759,7 @@ export function createRunCommand(
         // A run this command cannot record is refused, exit 2, no id.
         if (err instanceof RunRecordUnavailableError) {
           printRunText(
-            pc.red(redactSecretValue(err.message, _crashSecretRedactor)),
+            stderrColors().red(redactSecretValue(err.message, _crashSecretRedactor)),
             (text) => console.error(text),
           )
           errorReporter()?.capture(err)
@@ -5605,7 +5768,7 @@ export function createRunCommand(
         }
         // A signal ends the plugin calls a remote waits on; the run was cancelled, not refused.
         if (isRemoteRefusal(err) && shutdownRequested) {
-          if (_startedRunId !== undefined) printRunId(_startedRunId)
+          printStartedRunId()
           try { _crashRecord?.close() } catch {}
           await drainAnalytics()
           process.exit(130)
@@ -5613,10 +5776,10 @@ export function createRunCommand(
         // A remote refused before its test started: its one sentence, exit 2.
         if (isRemoteRefusal(err)) {
           printRunText(
-            pc.red(redactSecretValue(err.message, _crashSecretRedactor)),
+            stderrColors().red(redactSecretValue(err.message, _crashSecretRedactor)),
             (text) => console.error(text),
           )
-          if (_startedRunId !== undefined) printRunId(_startedRunId)
+          printStartedRunId()
           try { _crashRecord?.close() } catch {}
           errorReporter()?.capture(err)
           await drainAnalytics()
@@ -5624,12 +5787,12 @@ export function createRunCommand(
         }
         const errMsg = err instanceof Error ? err.message : String(err)
         printRunText(
-          pc.red(frameworkErrorTerminalLine(errMsg, _crashSecretRedactor)),
+          stderrColors().red(frameworkErrorTerminalLine(errMsg, _crashSecretRedactor)),
           (text) => console.error(text),
         )
 
         // The record's flush closed a verdictless own row; the printed id is how to read the run.
-        if (_startedRunId !== undefined) printRunId(_startedRunId)
+        printStartedRunId()
 
         try { _crashRecord?.close() } catch {}
         errorReporter()?.capture(err)

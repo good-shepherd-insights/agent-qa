@@ -4,7 +4,9 @@ import { rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { Readable } from 'node:stream'
 import { isDeepStrictEqual } from 'node:util'
-import { renderPromotionLine } from '../curation/promotion-line.js'
+import { knowledgeSummaryOfDrain, knowledgeTaggedMessage } from '../curation/knowledge-summary.js'
+import { createTaggedCurationLog } from '../curation/tagged-curation-log.js'
+import { createRunLineReporter } from '../reporters/run-line-reporter.js'
 
 import type {
   ConfigReaderPort,
@@ -43,7 +45,7 @@ import {
 } from '@vostride/agent-qa-schema'
 
 import { analyticsRunId } from '@vostride/agent-qa-analytics'
-import { printRunText } from '@vostride/agent-qa-core/run-text-output'
+import { printLogLine } from '@vostride/agent-qa-core/run-text-output'
 
 import { analyticsEvent } from '../composition/analytics-host.js'
 import type { CliAnalyticsHost } from '../composition/analytics-host.js'
@@ -154,8 +156,10 @@ export type DaemonHostTraceStep =
   | 'registration-removed'
 
 export interface DaemonHostLogger {
-  info(message: string): void
-  error(message: string): void
+  info(message: string, tag?: string): void
+  error(message: string, tag?: string): void
+  // Optional: a logger without it gets each warning on the method it got it on before.
+  warn?(message: string, tag?: string): void
 }
 
 export interface EmbedderWorkerSpawnOptions {
@@ -254,6 +258,10 @@ export interface DaemonHostOperations {
   trace?(step: DaemonHostTraceStep): void
 }
 
+type DrainPromotion = NonNullable<
+  Awaited<ReturnType<DaemonHostOperations['drainQueue']>>['promotions']
+>[number]
+
 export interface DaemonHostOptions {
   /** The project's runtime root (`<config-dir>/.agent-qa`), always absolute. */
   agentQaRoot: string
@@ -276,13 +284,16 @@ export interface DaemonHostOptions {
   // Composed by `commands/daemon.ts`; absent, the emission sites below are no-ops.
   analytics?: CliAnalyticsHost
   logger?: DaemonHostLogger
+  // The door's log level; only `debug` adds the verbose lines.
+  logLevel?: string
   /** Test-only operations table. Production callers omit it. */
   operations?: Partial<DaemonHostOperations>
 }
 
-const DEFAULT_LOGGER: DaemonHostLogger = {
-  info: (message) => printRunText(message),
-  error: (message) => printRunText(message, (line) => console.error(line)),
+export const DEFAULT_DAEMON_LOGGER: DaemonHostLogger = {
+  info: (message, tag) => printLogLine({ tag: tag ?? 'daemon', message }),
+  error: (message, tag) => printLogLine({ tag: tag ?? 'daemon', level: 'error', message }),
+  warn: (message, tag) => printLogLine({ tag: tag ?? 'daemon', level: 'warn', message }),
 }
 
 async function waitForEmbedderWorkerReady(
@@ -516,8 +527,11 @@ async function composeDaemonRunExecution(input: {
     await import('../commands/run.js')
   const { runInProcessCliRun } = await import('../composition/in-process-run-execution.js')
   const analytics = input.analytics
-  const runSession =
-    analytics === undefined ? undefined : await import('../run-session-composition.js')
+  const runSession = await import('../run-session-composition.js')
+  const warnOfRun = (message: string): void => {
+    if (input.logger.warn === undefined) input.logger.info(message, 'run')
+    else input.logger.warn(message, 'run')
+  }
 
   // Reports `job_kind: 'run'` only; `duration_ms` stays absent because nothing here measured one.
   const recordRunOutcome = (
@@ -558,7 +572,7 @@ async function composeDaemonRunExecution(input: {
       const inputs = await resolveRunInvocationInputs({
         configPath,
         ...(request.patterns === undefined ? {} : { patterns: request.patterns }),
-        warn: (message: string) => input.logger.info(message),
+        warn: warnOfRun,
       })
 
       // Read ONCE per run, here, so the conditional spread and the value it spreads are the same
@@ -567,7 +581,7 @@ async function composeDaemonRunExecution(input: {
       // The record's incomplete line goes to the daemon's log, never stdout.
       const runRecord = createRunRecord({
         attributes: doorRunAttributes('cli'),
-        warn: (line: string) => input.logger.error(line),
+        warn: (line: string) => input.logger.error(line, 'run'),
       })
 
       let startedRunId: string | undefined
@@ -588,19 +602,26 @@ async function composeDaemonRunExecution(input: {
               : { postProcessing: { writerAuthority: daemonAuthority } }),
             onSession: (session) => { startedRunId = session.id as unknown as string },
             // Subscribed directly: `attachRunSubscribers`' wire reporter can print to stdout.
-            ...(jobAnalytics === undefined || runSession === undefined ? {} : {
-              subscribers: ({ session, runner, remotePlugins }) => {
-                const subscriber = runSession.buildAnalyticsRunSubscriber({
-                  analytics: jobAnalytics,
-                  triggerSource: 'daemon',
-                  ...(runner === undefined ? {} : { runner }),
-                  ...(remotePlugins === undefined ? {} : { remotePlugins }),
-                })
+            subscribers: ({ session, runner, remotePlugins, platforms }) => {
+              const subscriber = jobAnalytics === undefined
+                ? undefined
+                : runSession.buildAnalyticsRunSubscriber({
+                    analytics: jobAnalytics,
+                    triggerSource: 'daemon',
+                    ...(runner === undefined ? {} : { runner }),
+                    ...(remotePlugins === undefined ? {} : { remotePlugins }),
+                  })
+              if (subscriber !== undefined) {
                 session.subscribe(runSession.REPLAY_FROM_START, subscriber.handler)
-                return { flush: async () => { await subscriber.flush?.() } }
-              },
-            }),
-            warn: (message: string) => input.logger.info(message),
+              }
+              const runLines = createRunLineReporter({
+                ...(platforms === undefined ? {} : { platforms }),
+                print: (message) => { input.logger.info(message, 'run') },
+              })
+              session.subscribe(runSession.REPLAY_FROM_START, runLines.handler)
+              return { flush: async () => { await subscriber?.flush?.() } }
+            },
+            warn: warnOfRun,
           },
           request,
         )
@@ -614,9 +635,11 @@ async function composeDaemonRunExecution(input: {
       } catch (error) {
         if (startedRunId === undefined) throw error
         // A started run with a framework error left evidence; the composition decides the ack.
-        input.logger.error(
-          `Dispatched run ${startedRunId} failed: ${error instanceof Error ? error.message : String(error)}`,
+        // A driver's error can quote what it was sent, so the line is masked like the run's own.
+        const message = inputs.runtimeSecrets.secretRedactor.redactString(
+          error instanceof Error ? error.message : String(error),
         )
+        input.logger.error(`Dispatched run ${startedRunId} failed: ${message}`, 'run')
         recordRunOutcome(jobAnalytics, startedRunId, 'failed')
         return { runId: asRunId(startedRunId) }
       } finally {
@@ -637,7 +660,9 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
   LOCAL_DAEMON_CAPABILITIES.pinLocalHeadlessExecutionContext()
 
   const operations = { ...defaultOperations(), ...input.operations }
-  const logger = input.logger ?? DEFAULT_LOGGER
+  const logger = input.logger ?? DEFAULT_DAEMON_LOGGER
+  const logLevel = input.logLevel ?? 'warn'
+  const verbose = logLevel === 'debug'
   const instanceId = randomUUID()
   const recordDaemonEvent = (event: DaemonEvent): void => {
     try {
@@ -810,6 +835,7 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
   let resolveCompletion: ((code: number) => void) | undefined
   let shutdownPromise: Promise<void> | undefined
   let shutdownCompleted = false
+  let startLinePrinted = false
   let drainRequested = false
   let drainReceiptRequired = false
   let requestedDrainSessionId: string | undefined
@@ -884,6 +910,7 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
       } catch (error) {
         logger.error(
           `Embedder worker registration cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
+          'embedder',
         )
       }
       try {
@@ -891,6 +918,7 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
       } catch (error) {
         logger.error(
           `Embedder worker socket cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
+          'embedder',
         )
       }
     }
@@ -899,6 +927,7 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
     } catch (error) {
       logger.error(
         `Embedder capability reset failed: ${error instanceof Error ? error.message : String(error)}`,
+        'embedder',
       )
     }
 
@@ -921,6 +950,7 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
     } catch (error) {
       logger.error(
         `Embedder worker exit event failed: ${error instanceof Error ? error.message : String(error)}`,
+        'embedder',
       )
     } finally {
       runtime.resolveExit()
@@ -1205,7 +1235,7 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
     }
     embedderWorker = runtime
     child.once('error', (error) => {
-      logger.error(`Embedder worker spawn error: ${error.message}`)
+      logger.error(`Embedder worker spawn error: ${error.message}`, 'embedder')
     })
     child.once('close', (code, signal) => finishEmbedderWorkerExit(runtime, code, signal))
 
@@ -1342,6 +1372,7 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
       void stopEmbedderWorker('idle').catch((error) => {
         logger.error(
           `Embedder worker idle stop failed: ${error instanceof Error ? error.message : String(error)}`,
+          'embedder',
         )
       })
     }, EMBEDDER_WORKER_IDLE_MS)
@@ -1377,6 +1408,14 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
     let jobsProcessed = 0
     let failures = 0
     let quarantined = 0
+    // The session's running totals, for its one knowledge summary.
+    const drained = {
+      committed: 0,
+      evidenceCommitted: 0,
+      downgraded: 0,
+      requeued: 0,
+      promotions: [] as DrainPromotion[],
+    }
     let remainingAfter = remainingTotal(operations.countRemainingCurationWork(
       input.knowledgeRoot,
       { currentLeaseId: acquired.leaseId },
@@ -1423,6 +1462,7 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
         } catch (error) {
           logger.error(
             `Embedder worker start failed: ${error instanceof Error ? error.message : String(error)}`,
+            'embedder',
           )
         }
       }
@@ -1455,6 +1495,7 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
         failures += 1
         logger.error(
           `Daemon curation drain failed: ${error instanceof Error ? error.message : String(error)}`,
+          'knowledge',
         )
         remainingAfter = remainingTotal(operations.countRemainingCurationWork(
           input.knowledgeRoot,
@@ -1464,7 +1505,11 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
       } finally {
         if (worker !== undefined) armEmbedderWorkerIdleTimer(worker)
       }
-      for (const entry of report.promotions ?? []) logger.info(renderPromotionLine(entry))
+      drained.committed += report.committed
+      drained.evidenceCommitted += report.evidenceCommitted ?? 0
+      drained.downgraded += report.downgraded
+      drained.requeued += report.requeued
+      drained.promotions.push(...(report.promotions ?? []))
       jobsProcessed += report.jobsProcessed
       failures += report.failures
       quarantined += report.quarantined
@@ -1509,6 +1554,14 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
       jobsProcessed,
       remainingAfter,
     })
+    if (jobsProcessed > 0) {
+      const summary = knowledgeSummaryOfDrain({
+        executionContext: 'local-headless',
+        complete: drained.requeued === 0 && failures === 0,
+        drain: { kind: 'drained', ...drained },
+      })
+      logger.info(knowledgeTaggedMessage(summary, { verbose }), 'knowledge')
+    }
   }
 
   const serviceDrainRequests = async (): Promise<void> => {
@@ -1525,7 +1578,12 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
           await operations.recoverPendingPostVerdictContinuations({
             agentQaRoot: input.agentQaRoot, configPath: input.configPath,
             knowledgeRoot: input.knowledgeRoot, deadlineMs,
-            log: { warn: (message) => logger.error(message) },
+            log: {
+              warn: (message) => {
+                if (logger.warn === undefined) logger.error(message, 'post-run')
+                else logger.warn(message, 'post-run')
+              },
+            },
             onEnqueued: () => jobDispatcher?.wake(),
           })
         }
@@ -1555,6 +1613,7 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
       .catch((error) => {
         logger.error(
           `Daemon curation drain failed: ${error instanceof Error ? error.message : String(error)}`,
+          'knowledge',
         )
       })
       .finally(() => {
@@ -1760,6 +1819,13 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
         } catch {
           // Completion still settles if both the event sink and its logger fail.
         }
+        if (startLinePrinted) {
+          try {
+            logger.info('agent-qa daemon stopped')
+          } catch {
+            // A logger failure must not keep the shutdown from completing.
+          }
+        }
         shutdownCompleted = true
         resolveCompletion?.(exitCode)
       }
@@ -1907,13 +1973,17 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
         extractAnchors: exercisedAnchors,
       })
       if (reconcile.kind === 'skipped') {
-        logger.error('daemon: run-outcome projection not reconciled (no writer authority)')
-      } else if (reconcile.kind === 'rebuilt') {
+        logger.error(
+          'daemon: run-outcome projection not reconciled (no writer authority)',
+          'knowledge',
+        )
+      } else if (reconcile.kind === 'rebuilt' && verbose) {
         logger.info(
           'daemon: run-outcome projection rebuilt '
           + `(folded ${reconcile.report.folded}, `
           + `skipped ${reconcile.report.skippedHandoffs} handoff, `
           + `${reconcile.report.skippedArtifacts} artifact)`,
+          'knowledge',
         )
       }
     } catch (error) {
@@ -1924,6 +1994,7 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
         + ' partial, and the next reconcile rebuilds it; if it stopped before that, the family and'
         + ' its previous stamp are untouched. Continuing to serve. '
         + `(${error instanceof Error ? error.message : String(error)})`,
+        'knowledge',
       )
     }
 
@@ -1978,10 +2049,15 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
             author: await (authorPromise ??= Promise.resolve(factory())),
             authority: { leaseId: acquired.leaseId, epoch: acquired.epoch },
             ...(deadlineMs === undefined ? {} : { deadlineMs }),
-            log: {
-              warn: (message: string) => logger.error(message),
-              info: (message: string) => logger.info(message),
-            },
+            // A warning keeps the tag the log gave it; a logger with no `warn` gets it as before.
+            log: createTaggedCurationLog({
+              logLevel,
+              print: (line) => {
+                if (line.level !== 'warn') logger.info(line.message, line.tag)
+                else if (logger.warn === undefined) logger.error(line.message, 'knowledge')
+                else logger.warn(line.message, line.tag)
+              },
+            }),
           })
           // Same fields as the CLI binding; only a leg with the declared mask may claim the kind.
           return {
@@ -2014,6 +2090,7 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
       recordEvent: recordDaemonEvent,
       reportError: (error) => logger.error(
         `Daemon agent-job dispatch failed: ${error instanceof Error ? error.message : String(error)}`,
+        'jobs',
       ),
     })
 
@@ -2083,6 +2160,7 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
           } catch (error) {
             logger.error(
               `Embedder worker start failed: ${error instanceof Error ? error.message : String(error)}`,
+              'embedder',
             )
           }
         }
@@ -2148,6 +2226,7 @@ export async function runDaemonHost(input: DaemonHostOptions): Promise<number> {
     }, ENTITY_INDEX_SWEEP_INTERVAL_MS)
 
     logger.info(`agent-qa daemon started (pid ${process.pid}, epoch ${acquired.epoch})`)
+    startLinePrinted = true
 
     return await completion
   } catch (error) {

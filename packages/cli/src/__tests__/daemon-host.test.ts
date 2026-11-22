@@ -177,6 +177,7 @@ interface DaemonInvocation {
 async function invokeDaemon(
   deps: DaemonCommandDeps,
   args: readonly string[],
+  globalArgs: readonly string[] = ['--config', '/project/agent-qa.config.yaml'],
 ): Promise<DaemonInvocation> {
   const stdout: string[] = []
   const stderr: string[] = []
@@ -193,13 +194,14 @@ async function invokeDaemon(
     const program = new Command()
       .name('agent-qa')
       .option('--config <path>')
+      .option('--log-level <level>')
+      .option('--verbose')
+      .option('--quiet')
       .exitOverride()
     const daemon = createDaemonCommand(deps)
     daemon.exitOverride()
     program.addCommand(daemon)
-    await program.parseAsync(
-      ['node', 'agent-qa', '--config', '/project/agent-qa.config.yaml', 'daemon', ...args],
-    )
+    await program.parseAsync(['node', 'agent-qa', ...globalArgs, 'daemon', ...args])
     return {
       stdout: stdout.join('\n'),
       stderr: stderr.join('\n'),
@@ -552,6 +554,75 @@ describe('runDaemonHost — the entity-index sweep', () => {
   })
 })
 
+describe('runDaemonHost — the line it prints when it stops', () => {
+  const STOPPED = 'agent-qa daemon stopped'
+
+  function startedHost(name: string, info: (message: string, tag?: string) => void) {
+    const paths = makePaths(name)
+    const harness = hostHarness()
+    const running = runDaemonHost({
+      agentQaRoot: paths.agentQaRoot,
+      knowledgeRoot: paths.knowledgeRoot,
+      config: TEST_CONFIG,
+      model: () => TEST_MODEL,
+      operations: harness.operations,
+      logger: { info, error: vi.fn() },
+    })
+    return { paths, harness, running }
+  }
+
+  it('prints one daemon line, after its start line, when a signal stops it', async () => {
+    const lines: Array<[string, string | undefined]> = []
+    const host = startedHost('stop-line', (message, tag) => { lines.push([message, tag]) })
+    await waitUntil(
+      () => lines.some(([message]) => message.startsWith('agent-qa daemon started')),
+      'the daemon did not print its start line',
+    )
+    expect(lines.map(([message]) => message)).not.toContain(STOPPED)
+
+    host.harness.signal('SIGTERM')
+    await expect(host.running).resolves.toBe(0)
+
+    expect(lines.filter(([message]) => message === STOPPED)).toEqual([[STOPPED, undefined]])
+    expect(lines.at(-1)).toEqual([STOPPED, undefined])
+    expect(existsSync(join(host.paths.agentQaRoot, DAEMON_REGISTRATION_FILE))).toBe(false)
+  })
+
+  it('prints no stop line for a host that never started', async () => {
+    const first = startedHost('stop-line-refused', vi.fn())
+    await waitUntil(
+      () => existsSync(join(first.paths.agentQaRoot, DAEMON_REGISTRATION_FILE)),
+      'first daemon registration was not written',
+    )
+    const info = vi.fn()
+
+    await expect(runDaemonHost({
+      agentQaRoot: first.paths.agentQaRoot,
+      knowledgeRoot: first.paths.knowledgeRoot,
+      config: TEST_CONFIG,
+      model: () => TEST_MODEL,
+      logger: { info, error: vi.fn() },
+    })).resolves.toBe(1)
+
+    expect(info).not.toHaveBeenCalled()
+    first.harness.signal('SIGTERM')
+    await expect(first.running).resolves.toBe(0)
+  })
+
+  it('stops all the same when its logger throws on the stop line', async () => {
+    let started = false
+    const host = startedHost('stop-line-throws', (message) => {
+      if (message.startsWith('agent-qa daemon started')) started = true
+      if (message === STOPPED) throw new Error('the terminal is gone')
+    })
+    await waitUntil(() => started, 'the daemon did not print its start line')
+
+    host.harness.signal('SIGTERM')
+    await expect(host.running).resolves.toBe(0)
+    expect(existsSync(join(host.paths.agentQaRoot, DAEMON_REGISTRATION_FILE))).toBe(false)
+  })
+})
+
 describe('runDaemonHost — standing leaseholder tracer', () => {
   it('pins posture, recovers under the minted epoch, composes once, beats, and stops cleanly', async () => {
     const paths = makePaths('tracer')
@@ -798,6 +869,74 @@ describe('runDaemonHost — execution-posture pin', () => {
       harness.signal('SIGTERM')
       await expect(running).resolves.toBe(0)
     })
+  })
+})
+
+describe('a daemon start that fails', () => {
+  it('prints Daemon error on stderr as the time, the daemon tag and the message', async () => {
+    const paths = makePaths('start-fails')
+    const deps = daemonCommandDeps(paths)
+
+    const result = await invokeDaemon(deps, [])
+
+    expect(deps.runHost).not.toHaveBeenCalled()
+    expect(result.exitCode).toBe(1)
+    const failures = result.stderr.split('\n').filter((line) => line.includes('Daemon error'))
+    expect(failures, result.stderr).toEqual([
+      expect.stringMatching(/^\d\d:\d\d:\d\d {2}daemon {5}Daemon error: \S/u),
+    ])
+    expect(result.stdout).not.toContain('Daemon error')
+  })
+})
+
+describe('the log level a daemon start hands its host', () => {
+  function projectWithConfig(label: string, services = ''): ReturnType<typeof makePaths> {
+    const paths = makePaths(label)
+    writeFileSync(
+      paths.configPath,
+      'workspace:\n'
+        + '  testMatch: [tests/**/*.yaml]\n'
+        + '  suiteMatch: [suites/**/*.suite.yaml]\n'
+        + '  hooksFile: hooks.yaml\n'
+        + '  envFile: .env\n'
+        + '  secretsFile: .env.secrets.local\n'
+        + services,
+    )
+    writeFileSync(join(paths.root, 'hooks.yaml'), 'hooks: []\n')
+    writeFileSync(join(paths.root, '.env'), '')
+    writeFileSync(join(paths.root, '.env.secrets.local'), '')
+    return paths
+  }
+
+  async function startedLevel(
+    paths: ReturnType<typeof makePaths>,
+    flags: readonly string[],
+  ): Promise<unknown> {
+    const deps = daemonCommandDeps(paths)
+    const result = await invokeDaemon(deps, [], ['--config', paths.configPath, ...flags])
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(deps.runHost).toHaveBeenCalledTimes(1)
+    return vi.mocked(deps.runHost).mock.calls[0]?.[0].logLevel
+  }
+
+  it('is debug with --verbose and silent with --quiet', async () => {
+    const paths = projectWithConfig('level-flags')
+
+    expect(await startedLevel(paths, ['--verbose'])).toBe('debug')
+    expect(await startedLevel(paths, ['--quiet'])).toBe('silent')
+  })
+
+  it('is warn with no flag and no configured level', async () => {
+    const paths = projectWithConfig('level-default')
+
+    expect(await startedLevel(paths, [])).toBe('warn')
+  })
+
+  it('is the project services.logging.level with no flag, and --log-level wins over it', async () => {
+    const paths = projectWithConfig('level-configured', 'services:\n  logging:\n    level: info\n')
+
+    expect(await startedLevel(paths, [])).toBe('info')
+    expect(await startedLevel(paths, ['--log-level', 'error'])).toBe('error')
   })
 })
 
@@ -3318,6 +3457,7 @@ describe('runDaemonHost — the run-outcome projection reconcile', () => {
         },
       },
       logger: { info, error: vi.fn() },
+      logLevel: 'debug',
     })
     await waitUntil(
       () => existsSync(join(paths.agentQaRoot, DAEMON_REGISTRATION_FILE)),
@@ -3347,10 +3487,50 @@ describe('runDaemonHost — the run-outcome projection reconcile', () => {
     expect(calls[0]!.tracesAtCall).not.toContain('local-agent-composed')
     expect(calls[0]!.tracesAtCall).not.toContain('jobs-opened')
 
-    // A rebuild of the derived index is never silent — the tail's own rule, on the second host.
-    expect(info).toHaveBeenCalledWith(
-      expect.stringContaining('folded 2, skipped 0 handoff, 1 artifact'),
-    )
+    // With --verbose the rebuild of the derived index is logged, under the knowledge tag.
+    expect(info.mock.calls).toContainEqual([
+      'daemon: run-outcome projection rebuilt (folded 2, skipped 0 handoff, 1 artifact)',
+      'knowledge',
+    ])
+  })
+
+  it('logs a rebuild only at the debug level, and a skipped reconcile as an error at every level', async () => {
+    for (const reconcile of ['rebuilt', 'skipped'] as const) {
+      const paths = makePaths(`reconcile-default-${reconcile}`)
+      const harness = hostHarness()
+      const info = vi.fn()
+      const error = vi.fn()
+
+      const running = runDaemonHost({
+        agentQaRoot: paths.agentQaRoot,
+        knowledgeRoot: paths.knowledgeRoot,
+        config: TEST_CONFIG,
+        model: () => TEST_MODEL,
+        operations: {
+          ...harness.operations,
+          reconcileRunOutcomesProjection: () => reconcile === 'rebuilt'
+            ? { kind: 'rebuilt', report: { folded: 2, skippedHandoffs: 0, skippedArtifacts: 1 } }
+            : { kind: 'skipped', reason: 'no-writer-authority' },
+        },
+        logger: { info, error },
+        logLevel: 'warn',
+      })
+      await waitUntil(
+        () => existsSync(join(paths.agentQaRoot, DAEMON_REGISTRATION_FILE)),
+        'daemon registration was not written',
+      )
+      harness.signal('SIGTERM')
+      await expect(running).resolves.toBe(0)
+
+      const projectionLines = (calls: unknown[][]): unknown[][] =>
+        calls.filter((call) => String(call[0]).includes('run-outcome projection'))
+      expect(projectionLines(info.mock.calls), reconcile).toEqual([])
+      expect(projectionLines(error.mock.calls), reconcile).toEqual(
+        reconcile === 'rebuilt'
+          ? []
+          : [['daemon: run-outcome projection not reconciled (no writer authority)', 'knowledge']],
+      )
+    }
   })
 
   it('serves past a throwing reconcile, with one logged error', async () => {

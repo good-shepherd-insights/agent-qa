@@ -62,7 +62,7 @@ function fixture(over: Record<string, unknown> = {}) {
   const input = { runDir: root, handoff: { runId: RUN_ID, schemaVersion: CURRENT_HANDOFF_SCHEMA_VERSION, buildOrdinal: 42,
     executionContext: 'local-headless', scope: { tier: 'product', key: 'storefront' } },
     knowledgeRoot: join(root, 'knowledge'), agentQaRoot: root,
-    authority: { leaseId: 'lease', epoch: 1 }, log: { warn: vi.fn(), info }, operations,
+    authority: { leaseId: 'lease', epoch: 1 }, log: { warn: vi.fn(), detail: info }, operations,
   } as unknown as tailModule.CurateCompletedRunInput
   return { root, input, drainQueue, info, canaryDetail }
 }
@@ -158,11 +158,45 @@ describe('curation tail snapshot', () => {
     expect(await folded).not.toHaveProperty('snapshot')
     expect(writeCurationTailReceipt).toHaveBeenCalledTimes(1)
     expect(writeCurationTailReceipt.mock.calls[0]![1]).not.toHaveProperty('snapshot')
-    const warn = f.input.log.warn as ReturnType<typeof vi.fn>
-    expect(warn).toHaveBeenCalledTimes(1)
-    expect(warn).toHaveBeenCalledWith(
-      'curation snapshot could not be validated and was not recorded; committed bundles are unaffected')
-    expect(String(warn.mock.calls[0]![0])).not.toMatch(/record-|observation-|replacement/)
+    expect(f.input.log.warn).not.toHaveBeenCalled()
+    const snapshotLines = f.info.mock.calls
+      .map(([message]) => String(message))
+      .filter((message) => message.startsWith('curation snapshot'))
+    expect(snapshotLines).toEqual([
+      'curation snapshot could not be validated and was not recorded; committed bundles are unaffected'])
+    expect(snapshotLines[0]).not.toMatch(/record-|observation-|replacement/)
+  })
+
+  it('reports no knowledge summary for a fold answered from a matching receipt', async () => {
+    const f = fixture()
+    await tailModule.curateCompletedRun(f.input)
+    const summary = vi.fn()
+    const again = await tailModule.curateCompletedRun({ ...f.input, log: { ...f.input.log, summary } })
+    expect(again).toMatchObject({ complete: true, snapshot })
+    expect(f.drainQueue).toHaveBeenCalledTimes(1)
+    expect(summary).not.toHaveBeenCalled()
+  })
+
+  it('throws before it reports a knowledge summary when the receipt cannot be written', async () => {
+    const f = fixture()
+    const summary = vi.fn()
+    const input = { ...f.input, log: { ...f.input.log, summary }, operations: { ...f.input.operations,
+      readCurationTailReceipt: () => undefined,
+      writeCurationTailReceipt: () => { throw new Error('disk full') } } } as tailModule.CurateCompletedRunInput
+    await expect(tailModule.curateCompletedRun(input)).rejects.toThrow('disk full')
+    expect(summary).not.toHaveBeenCalled()
+  })
+
+  it('reports an unfinished fold with nothing counted when its drain never reported', async () => {
+    const f = fixture()
+    const summary = vi.fn()
+    const input = { ...f.input, log: { ...f.input.log, summary }, operations: { ...f.input.operations,
+      runSafetyScope: async () => undefined } } as unknown as tailModule.CurateCompletedRunInput
+    expect(await tailModule.curateCompletedRun(input)).toMatchObject({ complete: false })
+    expect(f.drainQueue).not.toHaveBeenCalled()
+    expect(summary).toHaveBeenCalledOnce()
+    expect(summary).toHaveBeenCalledWith({ runId: RUN_ID, learned: 0, held: 0, proposed: 0, items: [],
+      unfinished: { notWritten: 0, resume: 'resumes on the next run' } })
   })
 
   it('CURATE-CAPABILITY-SNAPSHOT terminal preserves complete snapshot through the real tail adapter', async () => {
@@ -218,7 +252,7 @@ describe('curation tail snapshot', () => {
       await enqueueThroughTheStep({ runId: zeroRun, agentQaRoot: root, configPath, composeHost: () => composeHost() })
       const tail = runPostRunTail({ runId: zeroRun, agentQaRoot: root, configPath,
         knowledgeConfig: { dir: 'knowledge' }, configDir: root,
-        log: { warn: () => undefined, info: () => undefined },
+        log: { warn: () => undefined, detail: () => undefined },
         operations: { resolveKnowledgeRoot: () => knowledge, runCurationTail: async () => undefined,
           composeHost } as unknown as PostRunTailOperations } as never)
       await tail.drain()

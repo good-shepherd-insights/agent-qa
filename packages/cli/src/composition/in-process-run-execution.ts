@@ -28,6 +28,7 @@ import {
   type PostVerdictHandoff,
 } from '../curation/post-verdict-step.js'
 import { REPLAY_FROM_START, attachRunSubscribers } from '../run-session-composition.js'
+import type { ConsoleReporterOptions } from '../reporters/console-reporter.js'
 import {
   isMintedCliRunId,
   mintCliRunId,
@@ -90,6 +91,8 @@ export interface RunSubscriberAttachInput {
   readonly runner?: string
   // The analytics ids of the plugins the producer's places use.
   readonly remotePlugins?: readonly string[]
+  // The platforms the producer's places drive, so a door's run lines can name them.
+  readonly platforms?: readonly string[]
 }
 
 /** What a door's post-verdict tail is handed, INSIDE the run's own safety scope. */
@@ -327,6 +330,7 @@ export async function runInProcessCliRun(
         ...(produced.onMemberSnapshot === undefined ? {} : { onMemberSnapshot: produced.onMemberSnapshot }),
         ...(runner === undefined ? {} : { runner }),
         ...(produced.remotePlugins === undefined ? {} : { remotePlugins: produced.remotePlugins }),
+        ...(produced.platforms === undefined ? {} : { platforms: produced.platforms }),
       })
       // Subscribed directly, never through `attachRunSubscribers`: its wire reporter can print to
       // stdout, which is the protocol on the MCP stdio server and `fn --json`.
@@ -512,7 +516,7 @@ export async function runInProcessCliRun(
  * reach ONE attach helper rather than each writing the argument fold themselves.
  */
 export function cliRunSubscribers(input: {
-  readonly console?: { verbose: boolean; logLevel: string } | false
+  readonly console?: ConsoleReporterOptions | false
   readonly junitOutputPath?: string | undefined
   readonly extraSubscribers?: Parameters<typeof attachRunSubscribers>[0]['extraSubscribers']
 }): (attach: RunSubscriberAttachInput) => { flush(): Promise<void> } {

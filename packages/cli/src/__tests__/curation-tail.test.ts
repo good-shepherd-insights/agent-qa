@@ -37,6 +37,7 @@ import {
 } from '@vostride/agent-qa-schema'
 import { describe, expect, it, vi } from 'vitest'
 
+import { curationTailLog } from '../commands/run.js'
 import {
   CURATION_TAIL_RECEIPT_FILE,
   CURATION_TAIL_RECEIPT_SCHEMA_VERSION,
@@ -448,8 +449,9 @@ function handedOffDrainReport() {
 }
 
 describe('runCurationTail post-verdict fold', () => {
-  it('prints every promotion in report order', async () => {
+  it('sends no promotion line, and its summary lists the gate decisions in report order', async () => {
     const info = vi.fn()
+    const summary = vi.fn()
     const drainQueue = vi.fn(async (_options: object) => ({
       ...handedOffDrainReport(),
       promotions: [
@@ -458,15 +460,17 @@ describe('runCurationTail post-verdict fold', () => {
       ],
     }))
     await runCurationTail(baseOptions(successfulOperations({ drainQueue }), {
-      log: { warn: vi.fn(), info },
+      log: { warn: vi.fn(), detail: info, summary },
     }))
     // The drain is handed no proposals root.
     expect(drainQueue.mock.calls[0]![0]).not.toHaveProperty('agentQaRoot')
     expect(info.mock.calls.map(([message]) => message).filter(message => message.startsWith('curation: '))).toEqual([
       'curation: handed to daemon (pid 4242)',
-      'curation: c1 promoted via deterministic-verdict-floor',
-      'curation: c2 held: no-confirmed-evidence',
     ])
+    expect(summary.mock.calls.map(([reported]) => reported.items)).toEqual([[
+      { outcome: 'learned', id: 'c1', reason: 'deterministic-verdict-floor' },
+      { outcome: 'held', id: 'c2', reason: 'no-confirmed-evidence' },
+    ]])
   })
   it('loads the handoff, emits candidates and canary outcomes in one scope, then drains', async () => {
     const order: string[] = []
@@ -723,7 +727,7 @@ describe('runCurationTail post-verdict fold', () => {
 
       await runCurationTail(baseOptions(operations, {
         agentQaRoot: realAgentQaRoot,
-        log: { warn: vi.fn(), info },
+        log: { warn: vi.fn(), detail: info },
       }))
 
       expect(JSON.parse(
@@ -742,7 +746,7 @@ describe('runCurationTail post-verdict fold', () => {
 
       await runCurationTail(baseOptions(operations, {
         agentQaRoot: realAgentQaRoot,
-        log: { warn: vi.fn(), info },
+        log: { warn: vi.fn(), detail: info },
       }))
 
       expect(emitCurationCandidates).toHaveBeenCalledOnce()
@@ -789,10 +793,11 @@ describe('runCurationTail post-verdict fold', () => {
       drainQueue: vi.fn(async () => handedOffDrainReport()),
     })
 
-    await runCurationTail(baseOptions(operations, { log: { warn, info } }))
+    await runCurationTail(baseOptions(operations, { log: { warn, detail: info } }))
 
     expect(writeCurationTailReceipt).not.toHaveBeenCalled()
-    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/curation incomplete/i))
+    expect(info).toHaveBeenCalledWith(expect.stringMatching(/curation incomplete/i))
+    expect(warn).not.toHaveBeenCalled()
     expect(info.mock.calls
       .map(([message]) => String(message))
       .filter((message) => message.startsWith('curation: ')))
@@ -805,7 +810,7 @@ describe('runCurationTail post-verdict fold', () => {
     const operations = successfulOperations({ writeCurationTailReceipt })
 
     await runCurationTail(baseOptions(operations, {
-      log: { warn: vi.fn(), info },
+      log: { warn: vi.fn(), detail: info },
     }))
 
     expect(writeCurationTailReceipt).toHaveBeenCalledWith(
@@ -937,9 +942,10 @@ describe('runCurationTail post-verdict fold', () => {
   })
 
   it.each(['emit', 'canary-emit', 'drain'] as const)(
-    'swallows a %s failure and warns that incomplete curation resumes on the next run',
+    'swallows a %s failure and says on detail that incomplete curation resumes on the next run',
     async (failureStage) => {
       const warn = vi.fn()
+      const detail = vi.fn()
       const operations = successfulOperations({
         emitCurationCandidates() {
           if (failureStage === 'emit') throw new Error('emit failed')
@@ -986,11 +992,14 @@ describe('runCurationTail post-verdict fold', () => {
       })
 
       await expect(
-        runCurationTail(baseOptions(operations, { log: { warn } })),
+        runCurationTail(baseOptions(operations, { log: { warn, detail } })),
       ).resolves.toBeUndefined()
-      expect(warn).toHaveBeenCalledOnce()
-      expect(warn.mock.calls[0]?.[0]).toMatch(/curation incomplete/i)
-      expect(warn.mock.calls[0]?.[0]).toMatch(CI_CURATION_RESUME)
+      expect(warn).not.toHaveBeenCalled()
+      const incomplete = detail.mock.calls
+        .map(([message]) => String(message))
+        .filter((message) => /curation incomplete/i.test(message))
+      expect(incomplete).toHaveLength(1)
+      expect(incomplete[0]).toMatch(CI_CURATION_RESUME)
     },
   )
 
@@ -1004,6 +1013,7 @@ describe('runCurationTail post-verdict fold', () => {
     'drain-aborted',
   ] as const)('withholds the durable receipt for a structured %s result', async (condition) => {
     const warn = vi.fn()
+    const detail = vi.fn()
     const writeCurationTailReceipt = vi.fn()
     const operations = successfulOperations({
       writeCurationTailReceipt,
@@ -1058,11 +1068,15 @@ describe('runCurationTail post-verdict fold', () => {
     })
 
     await expect(
-      runCurationTail(baseOptions(operations, { log: { warn } })),
+      runCurationTail(baseOptions(operations, { log: { warn, detail } })),
     ).resolves.toBeUndefined()
 
     expect(writeCurationTailReceipt).not.toHaveBeenCalled()
-    expect(warn).toHaveBeenCalledWith(expect.stringMatching(CI_CURATION_RESUME))
+    expect(warn).not.toHaveBeenCalled()
+    const incomplete = detail.mock.calls
+      .map(([message]) => String(message))
+      .find((message) => /curation incomplete/i.test(message))
+    expect(incomplete).toMatch(CI_CURATION_RESUME)
     const diagnostic = {
       'candidate-refused': 'candidate-refused=1',
       'candidate-cap-exceeded': 'candidate-cap-exceeded=1',
@@ -1072,7 +1086,7 @@ describe('runCurationTail post-verdict fold', () => {
       'drain-requeued': 'drain-requeued=1',
       'drain-aborted': 'drain-kind=aborted',
     }[condition]
-    expect(warn.mock.calls[0]?.[0]).toContain(diagnostic)
+    expect(incomplete).toContain(diagnostic)
   })
 
   it('replays a prior failed canary drop once and receipts successful siblings idempotently', async () => {
@@ -1093,6 +1107,7 @@ describe('runCurationTail post-verdict fold', () => {
     let completedRunDirs = [oldDir]
     let oldAttempts = 0
     const warn = vi.fn()
+    const detail = vi.fn()
     const drainQueue = vi.fn(successfulOperations().drainQueue)
     const operations = successfulOperations({
       loadCompletedRunHandoff(file) {
@@ -1147,15 +1162,16 @@ describe('runCurationTail post-verdict fold', () => {
 
     await runCurationTail(baseOptions(operations, {
       runId: oldRunId,
-      log: { warn },
+      log: { warn, detail },
     }))
     expect(receipts.has(oldDir)).toBe(false)
-    expect(warn).toHaveBeenCalledWith(expect.stringMatching(CI_CURATION_RESUME))
+    expect(detail).toHaveBeenCalledWith(expect.stringMatching(CI_CURATION_RESUME))
+    expect(warn).not.toHaveBeenCalled()
 
     completedRunDirs = [oldDir, newDir]
     await runCurationTail(baseOptions(operations, {
       runId: newRunId,
-      log: { warn },
+      log: { warn, detail },
     }))
 
     expect(receipts.has(oldDir)).toBe(true)
@@ -1171,7 +1187,7 @@ describe('runCurationTail post-verdict fold', () => {
 
     await runCurationTail(baseOptions(operations, {
       runId: newRunId,
-      log: { warn },
+      log: { warn, detail },
     }))
     expect(canaryRuns).toEqual([oldRunId, oldRunId, newRunId])
     expect(drainQueue).toHaveBeenCalledTimes(3)
@@ -1193,6 +1209,7 @@ describe('runCurationTail post-verdict fold', () => {
       tests: [{}],
     }
     const warn = vi.fn()
+    const detail = vi.fn()
     const emitCurationCandidates = vi.fn(
       successfulOperations().emitCurationCandidates,
     )
@@ -1214,7 +1231,7 @@ describe('runCurationTail post-verdict fold', () => {
       writeCurationTailReceipt,
     })
 
-    await runCurationTail(baseOptions(operations, { log: { warn } }))
+    await runCurationTail(baseOptions(operations, { log: { warn, detail } }))
 
     expect(
       emitCurationCandidates.mock.calls.filter(
@@ -1236,11 +1253,11 @@ describe('runCurationTail post-verdict fold', () => {
       validRunDir,
       expect.objectContaining({ runId }),
     )
-    expect(warn).toHaveBeenCalledOnce()
-    expect(warn).toHaveBeenCalledWith(
+    expect(warn.mock.calls).toEqual([[
       `Skipping post-verdict knowledge curation for ${malformedRunDir}: handoff is malformed.`,
-    )
-    expect(warn).not.toHaveBeenCalledWith(expect.stringMatching(/curation incomplete/i))
+    ]])
+    expect(detail).not.toHaveBeenCalledWith(expect.stringContaining('handoff is malformed'))
+    expect(detail).not.toHaveBeenCalledWith(expect.stringMatching(/curation incomplete/i))
   })
 
   it.each(malformedSiblingCases)(
@@ -1257,6 +1274,7 @@ describe('runCurationTail post-verdict fold', () => {
       const malformedDocument = completeHandoffForGuard(malformedRunId)
       mutate(malformedDocument)
       const warn = vi.fn()
+      const detail = vi.fn()
       const emitCurationCandidates = vi.fn(
         successfulOperations().emitCurationCandidates,
       )
@@ -1278,7 +1296,7 @@ describe('runCurationTail post-verdict fold', () => {
         writeCurationTailReceipt,
       })
 
-      await runCurationTail(baseOptions(operations, { log: { warn } }))
+      await runCurationTail(baseOptions(operations, { log: { warn, detail } }))
 
       expect(
         emitCurationCandidates.mock.calls.filter(
@@ -1300,11 +1318,11 @@ describe('runCurationTail post-verdict fold', () => {
         validRunDir,
         expect.objectContaining({ runId }),
       )
-      expect(warn).toHaveBeenCalledOnce()
-      expect(warn).toHaveBeenCalledWith(
+      expect(warn.mock.calls).toEqual([[
         `Skipping post-verdict knowledge curation for ${malformedRunDir}: handoff is malformed.`,
-      )
-      expect(warn).not.toHaveBeenCalledWith(
+      ]])
+      expect(detail).not.toHaveBeenCalledWith(expect.stringContaining('handoff is malformed'))
+      expect(detail).not.toHaveBeenCalledWith(
         expect.stringContaining(`curation incomplete for ${malformedRunId}`),
       )
     },
@@ -1345,6 +1363,7 @@ describe('runCurationTail post-verdict fold', () => {
 describe('run-outcome projection under the extended tail receipt', () => {
   it('isolates a run-outcome fold failure: counted, logged, and never blocking the drain', async () => {
     const warn = vi.fn()
+    const detail = vi.fn()
     const writeCurationTailReceipt = vi.fn()
     const drainQueue = vi.fn(successfulOperations().drainQueue)
     const operations = successfulOperations({
@@ -1356,12 +1375,13 @@ describe('run-outcome projection under the extended tail receipt', () => {
     })
 
     await expect(
-      runCurationTail(baseOptions(operations, { log: { warn } })),
+      runCurationTail(baseOptions(operations, { log: { warn, detail } })),
     ).resolves.toBeUndefined()
 
     expect(drainQueue).toHaveBeenCalledOnce()
     expect(writeCurationTailReceipt).not.toHaveBeenCalled()
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('projection-failed=1'))
+    expect(detail).toHaveBeenCalledWith(expect.stringContaining('projection-failed=1'))
+    expect(warn).not.toHaveBeenCalled()
   })
 
   it('skips the projection fold too for an already-receipted handoffDigest — the one extended receipt', async () => {
@@ -1503,7 +1523,7 @@ describe('run-outcome projection under the extended tail receipt', () => {
     })
 
     const authority = { leaseId: 'held-post-run-lease', epoch: 12 }
-    await runCurationTail(baseOptions(operations, { authority, log: { warn: vi.fn(), info } }))
+    await runCurationTail(baseOptions(operations, { authority, log: { warn: vi.fn(), detail: info } }))
     expect(operations.acquireWriterLease).not.toHaveBeenCalled()
     expect(operations.releaseLease).not.toHaveBeenCalled()
 
@@ -1535,23 +1555,26 @@ describe('run-outcome projection under the extended tail receipt', () => {
     expect(operations.releaseLease).toHaveBeenCalledExactlyOnceWith({ knowledgeRoot, leaseId: 'sweep-lease' })
   })
 
-  it('warns on the no-authority skip and continues without releasing another holder', async () => {
+  it('says on detail that the projection was not reconciled and continues without releasing another holder', async () => {
     const warn = vi.fn()
+    const detail = vi.fn()
     const operations = successfulOperations({
       acquireWriterLease: vi.fn(() => ({ kind: 'held' as const, holder: handedOffDrainReport().holder })),
       reconcileRunOutcomesProjection: vi.fn(() => ({ kind: 'skipped' as const, reason: 'no-writer-authority' as const })),
     })
-    await runCurationTail(baseOptions(operations, { log: { warn } }))
+    await runCurationTail(baseOptions(operations, { log: { warn, detail } }))
     expect(operations.reconcileRunOutcomesProjection).toHaveBeenCalledWith(expect.not.objectContaining({
       authority: expect.anything(),
     }))
-    expect(warn).toHaveBeenCalledWith('curation: run-outcome projection not reconciled (no writer authority)')
+    expect(detail).toHaveBeenCalledWith('curation: run-outcome projection not reconciled (no writer authority)')
+    expect(warn).not.toHaveBeenCalled()
     expect(operations.releaseLease).not.toHaveBeenCalled()
     expect(operations.foldRunOutcomes).toHaveBeenCalledOnce()
   })
 
   it('isolates a throwing reconcile: warned, and every per-run fold still happens', async () => {
     const warn = vi.fn()
+    const detail = vi.fn()
     const foldRunOutcomes = vi.fn(successfulOperations().foldRunOutcomes)
     const drainQueue = vi.fn(successfulOperations().drainQueue)
     const writeCurationTailReceipt = vi.fn()
@@ -1565,12 +1588,13 @@ describe('run-outcome projection under the extended tail receipt', () => {
     })
 
     await expect(
-      runCurationTail(baseOptions(operations, { log: { warn } })),
+      runCurationTail(baseOptions(operations, { log: { warn, detail } })),
     ).resolves.toBeUndefined()
 
     expect(operations.releaseLease).toHaveBeenCalledExactlyOnceWith({ knowledgeRoot, leaseId: 'sweep-lease' })
 
     // A throw before any delete leaves the family intact, one after leaves it unstamped.
+    expect(warn).toHaveBeenCalledOnce()
     expect(warn).toHaveBeenCalledWith(
       expect.stringContaining('the run-outcome projection reconcile did not complete'),
     )
@@ -1587,6 +1611,7 @@ describe('run-outcome projection under the extended tail receipt', () => {
     )
     // The injected message is absent from the static text above, so this cannot pass vacuously.
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('reconcile failed'))
+    expect(detail).not.toHaveBeenCalledWith(expect.stringContaining('reconcile'))
     expect(foldRunOutcomes).toHaveBeenCalledOnce()
     expect(drainQueue).toHaveBeenCalledOnce()
     expect(writeCurationTailReceipt).toHaveBeenCalledOnce()
@@ -1664,8 +1689,9 @@ describe('verdict-first CLI tail wiring', () => {
     expect(drainQueue).toHaveBeenCalledOnce()
   })
 
-  it('warns naming every drain noop while still completing the tail', async () => {
+  it('sends a line naming every drain noop to detail while still completing the tail', async () => {
     const warn = vi.fn()
+    const detail = vi.fn()
     const writeCurationTailReceipt = vi.fn()
     const base = successfulOperations()
     const operations = successfulOperations({
@@ -1683,24 +1709,25 @@ describe('verdict-first CLI tail wiring', () => {
       },
     })
 
-    await runCurationTail(baseOptions(operations, { log: { warn } }))
+    await runCurationTail(baseOptions(operations, { log: { warn, detail } }))
 
-    const noopWarning = warn.mock.calls
+    const noopLine = detail.mock.calls
       .map(([message]) => String(message))
       .find((message) => /noop/i.test(message))
-    expect(noopWarning).toBeDefined()
-    expect(noopWarning).toContain('cand-a')
-    expect(noopWarning).toContain('procedure-body-unparseable')
-    expect(noopWarning).toContain('cand-b')
-    expect(noopWarning).toContain('evidence-token-consumed')
+    expect(noopLine).toBeDefined()
+    expect(noopLine).toContain('cand-a')
+    expect(noopLine).toContain('procedure-body-unparseable')
+    expect(noopLine).toContain('cand-b')
+    expect(noopLine).toContain('evidence-token-consumed')
+    expect(warn).not.toHaveBeenCalled()
     // The complete predicate does NOT gate on noops: legitimate reasons (dedup) must never
     // wedge a healthy tail into the incomplete retry loop.
-    expect(warn).not.toHaveBeenCalledWith(expect.stringMatching(/curation incomplete/i))
+    expect(detail).not.toHaveBeenCalledWith(expect.stringMatching(/curation incomplete/i))
     expect(writeCurationTailReceipt).toHaveBeenCalledOnce()
   })
 
   it('renders the empty-delta cause inside the noop parenthetical', async () => {
-    const warn = vi.fn()
+    const detail = vi.fn()
     const base = successfulOperations()
     const operations = successfulOperations({
       async drainQueue(options) {
@@ -1720,19 +1747,19 @@ describe('verdict-first CLI tail wiring', () => {
       },
     })
 
-    await runCurationTail(baseOptions(operations, { log: { warn } }))
+    await runCurationTail(baseOptions(operations, { log: { warn: vi.fn(), detail } }))
 
-    const noopWarning = warn.mock.calls
+    const noopLine = detail.mock.calls
       .map(([message]) => String(message))
       .find((message) => /noop/i.test(message))
-    expect(noopWarning).toBeDefined()
+    expect(noopLine).toBeDefined()
     // The cause renders inside the existing trailing parenthetical.
-    expect(noopWarning).toContain('cand-a (delta-noop: fallback-malformed)')
-    expect(noopWarning).toContain('cand-b (evidence-token-consumed)')
+    expect(noopLine).toContain('cand-a (delta-noop: fallback-malformed)')
+    expect(noopLine).toContain('cand-b (evidence-token-consumed)')
   })
 
-  it('keeps the count-anchored warn prefix the ladder extractor parses', async () => {
-    const warn = vi.fn()
+  it('states the noop count once, at the start of the noop line', async () => {
+    const detail = vi.fn()
     const base = successfulOperations()
     const operations = successfulOperations({
       async drainQueue(options) {
@@ -1751,20 +1778,19 @@ describe('verdict-first CLI tail wiring', () => {
       },
     })
 
-    await runCurationTail(baseOptions(operations, { log: { warn } }))
+    await runCurationTail(baseOptions(operations, { log: { warn: vi.fn(), detail } }))
 
-    const noopWarning = warn.mock.calls
+    const noopLine = detail.mock.calls
       .map(([message]) => String(message))
       .find((message) => /noop/i.test(message))
-    expect(noopWarning).toBeDefined()
-    // The count-anchored pattern `demo/init/scripts/ladder-evidence.mjs` embeds in its self-check.
-    const matches = [...String(noopWarning).matchAll(/drain produced (\d+) commit noop\(s\)[^\n]*/g)]
+    expect(noopLine).toBeDefined()
+    const matches = [...String(noopLine).matchAll(/drain produced (\d+) commit noop\(s\)[^\n]*/g)]
     expect(matches).toHaveLength(1)
     expect(Number(matches[0]![1])).toBe(1)
   })
 
   it('adds a drain-noops entry to incompleteDetails when the tail is already incomplete', async () => {
-    const warn = vi.fn()
+    const detail = vi.fn()
     const base = successfulOperations()
     const operations = successfulOperations({
       async drainQueue(options) {
@@ -1781,9 +1807,9 @@ describe('verdict-first CLI tail wiring', () => {
       },
     })
 
-    await runCurationTail(baseOptions(operations, { log: { warn } }))
+    await runCurationTail(baseOptions(operations, { log: { warn: vi.fn(), detail } }))
 
-    const incomplete = warn.mock.calls
+    const incomplete = detail.mock.calls
       .map(([message]) => String(message))
       .find((message) => /curation incomplete/i.test(message))
     expect(incomplete).toBeDefined()
@@ -1847,7 +1873,7 @@ describe('per-run candidate summary line', () => {
       })),
     })
 
-    await runCurationTail(baseOptions(operations, { log: { warn, info } }))
+    await runCurationTail(baseOptions(operations, { log: { warn, detail: info } }))
 
     const line = summaryLineFrom(info)
     expect(line).toBe(
@@ -1859,7 +1885,7 @@ describe('per-run candidate summary line', () => {
       .map(([message]) => String(message))
       .filter((message) => message.startsWith('Knowledge curation candidates for ')))
       .toHaveLength(1)
-    // Additive beside the ladder extractor: the line matches NEITHER harness regex.
+    // The candidates line carries neither the noop count nor the drain-noops counter.
     expect([...String(line).matchAll(/drain produced (\d+) commit noop\(s\)/g)]).toHaveLength(0)
     expect([...String(line).matchAll(/drain-noops=(\d+)/g)]).toHaveLength(0)
   })
@@ -1868,7 +1894,7 @@ describe('per-run candidate summary line', () => {
     const warn = vi.fn()
     const info = vi.fn()
 
-    await runCurationTail(baseOptions(successfulOperations(), { log: { warn, info } }))
+    await runCurationTail(baseOptions(successfulOperations(), { log: { warn, detail: info } }))
 
     expect(summaryLineFrom(info)).toBe(
       `Knowledge curation candidates for ${runId}: procedure 0 projected.`,
@@ -1897,11 +1923,12 @@ describe('per-run candidate summary line', () => {
       })),
     })
 
-    await runCurationTail(baseOptions(operations, { log: { warn, info } }))
+    await runCurationTail(baseOptions(operations, { log: { warn, detail: info } }))
 
     const line = summaryLineFrom(info)
     expect(line).toContain(`procedure 1 projected (1 coalesced: ${procedureId})`)
-    expect(warn).not.toHaveBeenCalledWith(expect.stringMatching(/curation incomplete/i))
+    expect(info).not.toHaveBeenCalledWith(expect.stringMatching(/curation incomplete/i))
+    expect(warn).not.toHaveBeenCalled()
     expect(writeCurationTailReceipt).toHaveBeenCalledOnce()
   })
 
@@ -1940,7 +1967,7 @@ describe('per-run candidate summary line', () => {
       })),
     })
 
-    await runCurationTail(baseOptions(operations, { log: { warn, info } }))
+    await runCurationTail(baseOptions(operations, { log: { warn, detail: info } }))
 
     const line = summaryLineFrom(info)
     expect(line).toBeDefined()
@@ -1973,13 +2000,8 @@ describe('per-run candidate summary line', () => {
     )
   })
 
-  it('wires an info channel on the production tail logger (run.ts)', () => {
-    const source = readFileSync(
-      fileURLToPath(new URL('../commands/run.ts', import.meta.url)),
-      'utf8',
-    )
-
-    expect(source).toContain('info(message: string): void')
+  it('the tail logger of the run command has a detail member', () => {
+    expect(typeof curationTailLog.detail).toBe('function')
   })
 })
 
@@ -2042,7 +2064,7 @@ describe('the quarantine disposition line', () => {
         escalatedNotQuarantined: [],
         refusedLines: [],
       }),
-      { log: { warn, info } },
+      { log: { warn, detail: info } },
     ))
 
     expect(info.mock.calls.map(([message]) => String(message))
@@ -2062,7 +2084,7 @@ describe('the quarantine disposition line', () => {
         escalatedNotQuarantined: [],
         refusedLines: [],
       }),
-      { log: { warn: vi.fn(), info } },
+      { log: { warn: vi.fn(), detail: info } },
     ))
 
     expect(info).toHaveBeenCalledWith(
@@ -2083,7 +2105,7 @@ describe('the quarantine disposition line', () => {
         escalatedNotQuarantined: [sighting],
         refusedLines: [],
       }),
-      { log: { warn, info } },
+      { log: { warn, detail: info } },
     ))
 
     expect(info).toHaveBeenCalledWith(
@@ -2127,7 +2149,7 @@ describe('the quarantine disposition line', () => {
         escalatedNotQuarantined: [unauthoredSighting(cls)],
         refusedLines: [],
       }),
-      { log: { warn, info: vi.fn() } },
+      { log: { warn, detail: vi.fn() } },
     ))
 
     const withheld = warn.mock.calls
@@ -2183,7 +2205,7 @@ describe('the quarantine disposition line', () => {
 
     await runCurationTail(baseOptions(
       withQuarantine({ kind: 'ledger-unreadable', reason: 'schemaVersion 99 is newer' }),
-      { log: { warn, info: vi.fn() } },
+      { log: { warn, detail: vi.fn() } },
     ))
 
     expect(warn).toHaveBeenCalledWith(
@@ -2197,11 +2219,390 @@ describe('the quarantine disposition line', () => {
 
     await runCurationTail(baseOptions(
       withQuarantine({ kind: 'not-evaluated', reason: 'already-applied' }),
-      { log: { warn, info } },
+      { log: { warn, detail: info } },
     ))
 
     expect([...info.mock.calls, ...warn.mock.calls]
       .map(([message]) => String(message))
       .filter((message) => message.toLowerCase().includes('quarantine'))).toEqual([])
+  })
+})
+
+const LOCAL_RESUME = 'resumes on the next run'
+const CI_RESUME = "resumes only if this workspace's .agent-qa/ is kept and a later local run picks it up"
+
+function drainedReport(over: Record<string, unknown> = {}) {
+  return {
+    ...handedOffDrainReport(),
+    kind: 'drained' as const,
+    writerPass: { kind: 'not-requested' as const },
+    gc: { kind: 'not-run' as const },
+    ...over,
+  }
+}
+
+describe('the knowledge summary a fold reports', () => {
+  it('reports what a complete local fold learned and held, once, and sends no promotion or count line', async () => {
+    const summary = vi.fn()
+    const detail = vi.fn()
+    const promotions = [
+      { candidateId: 'c1', promotionPath: 'deterministic-verdict-floor' as const },
+      { candidateId: 'c2', promotionHoldReason: 'no-element-observation' as const },
+      { candidateId: 'c3', promotionPath: 'user-sovereign' as const },
+      { candidateId: 'c4', promotionHoldReason: 'no-confirmed-evidence' as const },
+      { candidateId: 'c5', promotionHoldReason: 'no-element-observation' as const },
+    ]
+    const operations = successfulOperations({
+      loadCompletedRunHandoff: () => handoff('local-headless'),
+      drainQueue: vi.fn(async () => drainedReport({ committed: 5, promotions })),
+    })
+
+    const warn = vi.fn()
+    await runCurationTail(baseOptions(operations, { log: { warn, detail, summary } }))
+
+    expect(summary).toHaveBeenCalledOnce()
+    expect(summary).toHaveBeenCalledWith({
+      runId,
+      learned: 5,
+      held: 3,
+      proposed: 0,
+      items: [
+        { outcome: 'learned', id: 'c1', reason: 'deterministic-verdict-floor' },
+        { outcome: 'held', id: 'c2', reason: 'no-element-observation' },
+        { outcome: 'learned', id: 'c3', reason: 'user-sovereign' },
+        { outcome: 'held', id: 'c4', reason: 'no-confirmed-evidence' },
+        { outcome: 'held', id: 'c5', reason: 'no-element-observation' },
+      ],
+    })
+    const lines = [...detail.mock.calls, ...warn.mock.calls].map(([message]) => String(message))
+    expect(lines.filter((line) => /promoted via| held: |learned change\(s\)|kept proposed/u.test(line)))
+      .toEqual([])
+    expect(lines.filter((line) => /\bc[1-5]\b/u.test(line))).toEqual([])
+  })
+
+  it('counts a change kept proposed in ci as proposed, not learned', async () => {
+    const summary = vi.fn()
+    const operations = successfulOperations({
+      drainQueue: vi.fn(async () => drainedReport({ committed: 1, downgraded: 1 })),
+    })
+
+    await runCurationTail(baseOptions(operations, { log: { warn: vi.fn(), summary } }))
+
+    expect(summary).toHaveBeenCalledOnce()
+    expect(summary).toHaveBeenCalledWith({ runId, learned: 0, held: 0, proposed: 1, items: [] })
+  })
+
+  it('reports a fold handed to a daemon as handed to the daemon', async () => {
+    const summary = vi.fn()
+    const detail = vi.fn()
+    const operations = successfulOperations({ drainQueue: vi.fn(async () => handedOffDrainReport()) })
+
+    await runCurationTail(baseOptions(operations, { log: { warn: vi.fn(), detail, summary } }))
+
+    expect(summary).toHaveBeenCalledOnce()
+    expect(summary).toHaveBeenCalledWith({
+      runId,
+      learned: 0,
+      held: 0,
+      proposed: 0,
+      items: [],
+      instead: 'handed to the daemon',
+    })
+    expect(detail).toHaveBeenCalledWith('curation: handed to daemon (pid 4242)')
+  })
+
+  it.each([
+    ['local-headless', LOCAL_RESUME],
+    ['ci', CI_RESUME],
+  ] as const)('reports an unfinished %s fold with the changes not written', async (context, resume) => {
+    const summary = vi.fn()
+    const warn = vi.fn()
+    const operations = successfulOperations({
+      loadCompletedRunHandoff: () => handoff(context),
+      drainQueue: vi.fn(async () => drainedReport({ requeued: 1, remaining: 1 })),
+    })
+
+    const detail = vi.fn()
+    await runCurationTail(baseOptions(operations, { log: { warn, detail, summary } }))
+
+    expect(summary).toHaveBeenCalledOnce()
+    expect(summary).toHaveBeenCalledWith({
+      runId,
+      learned: 0,
+      held: 0,
+      proposed: 0,
+      items: [],
+      unfinished: { notWritten: 1, resume },
+    })
+    expect(warn).not.toHaveBeenCalled()
+    const incomplete = detail.mock.calls
+      .map(([message]) => String(message))
+      .filter((message) => message.startsWith('Post-verdict knowledge curation incomplete for '))
+    expect(incomplete).toHaveLength(1)
+    expect(incomplete[0]).toContain('drain-requeued=1')
+  })
+
+  it('works with a log that has only warn', async () => {
+    const warn = vi.fn()
+    const operations = successfulOperations({
+      drainQueue: vi.fn(async () => drainedReport({
+        committed: 1,
+        promotions: [{ candidateId: 'c1', promotionPath: 'deterministic-verdict-floor' as const }],
+      })),
+    })
+
+    await expect(runCurationTail(baseOptions(operations, { log: { warn } }))).resolves.toBeUndefined()
+    expect(warn).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['commit noops', { noops: 1, noopDetails: [{ candidateId: 'cand-a', reason: 'delta-noop' }] }],
+    ['a snapshot that was not recorded', { snapshotFoldFailed: true }],
+    ['a fold that did not finish', { requeued: 1, remaining: 1 }],
+  ] as const)('hands a log that has only warn nothing for %s', async (_label, over) => {
+    const warn = vi.fn()
+    const operations = successfulOperations({
+      drainQueue: vi.fn(async () => drainedReport(over)),
+    })
+
+    await expect(runCurationTail(baseOptions(operations, { log: { warn } }))).resolves.toBeUndefined()
+    expect(warn).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['commit noops', { noops: 1, noopDetails: [{ candidateId: 'cand-a', reason: 'delta-noop' }] },
+      'Knowledge curation drain produced 1 commit noop(s) for run-curation-tail: cand-a (delta-noop).'],
+    ['a snapshot that was not recorded', { snapshotFoldFailed: true },
+      'curation snapshot could not be validated and was not recorded; committed bundles are unaffected'],
+  ] as const)('sends the sentence for %s to detail with its text unchanged', async (_label, over, sentence) => {
+    const warn = vi.fn()
+    const detail = vi.fn()
+    const operations = successfulOperations({
+      drainQueue: vi.fn(async () => drainedReport(over)),
+    })
+
+    await runCurationTail(baseOptions(operations, { log: { warn, detail } }))
+
+    expect(detail).toHaveBeenCalledWith(sentence)
+    expect(warn).not.toHaveBeenCalled()
+  })
+})
+
+function unfinishedSummary(forRunId: string, resume: string) {
+  return {
+    runId: forRunId,
+    learned: 0,
+    held: 0,
+    proposed: 0,
+    items: [],
+    unfinished: { notWritten: 0, resume },
+  }
+}
+
+describe('the knowledge summary a sweep reports', () => {
+  it.each([
+    ['local-headless', LOCAL_RESUME],
+    ['ci', CI_RESUME],
+    ['cloud', CI_RESUME],
+  ] as const)('reports the current %s run unfinished when the knowledge root cannot be resolved', async (context, resume) => {
+    const summary = vi.fn()
+    const warn = vi.fn()
+    const operations = successfulOperations({
+      loadCompletedRunHandoff: () => handoff(context),
+      resolveKnowledgeRoot: () => { throw new Error('fixture root failure') },
+    })
+
+    const detail = vi.fn()
+    await runCurationTail(baseOptions(operations, { log: { warn, detail, summary } }))
+
+    expect(summary.mock.calls).toEqual([[unfinishedSummary(runId, resume)]])
+    expect(warn).not.toHaveBeenCalled()
+    expect(detail.mock.calls).toEqual([[
+      `Post-verdict knowledge curation incomplete for ${runId}; `
+      + (context === 'local-headless' ? 'it will resume on the next run.' : `it ${CI_RESUME}.`),
+    ]])
+  })
+
+  it.each([
+    ['local-headless', LOCAL_RESUME],
+    ['ci', CI_RESUME],
+    ['cloud', CI_RESUME],
+  ] as const)('reports a %s run whose fold throws as unfinished, for that run', async (context, resume) => {
+    const siblingRunId = '000-sibling-run'
+    const currentRunDir = join(agentQaRoot, RUNS_SUBDIR, slugBranch(runId))
+    const siblingRunDir = join(agentQaRoot, RUNS_SUBDIR, slugBranch(siblingRunId))
+    const sibling = { ...handoff(context), runId: siblingRunId } as CompletedRunHandoff
+    const summary = vi.fn()
+    const warn = vi.fn()
+    const operations = successfulOperations({
+      loadCompletedRunHandoff: (file) => file === join(siblingRunDir, HANDOFF_FILE)
+        ? sibling
+        : handoff(context),
+      listCompletedRunDirs: () => [siblingRunDir, currentRunDir],
+      emitCurationCandidates: vi.fn((input: { handoff: CompletedRunHandoff }) => {
+        if (input.handoff.runId === siblingRunId) throw new Error('emit failed')
+        return { enqueued: 0, coalesced: 0, capExceeded: 0, refused: 0, details: [] }
+      }),
+    })
+
+    const detail = vi.fn()
+    await runCurationTail(baseOptions(operations, { log: { warn, detail, summary } }))
+
+    expect(summary.mock.calls).toEqual([
+      [unfinishedSummary(siblingRunId, resume)],
+      [{ runId, learned: 0, held: 0, proposed: 0, items: [] }],
+    ])
+    expect(warn).not.toHaveBeenCalled()
+    expect(detail.mock.calls.filter(([message]) => /curation incomplete/iu.test(String(message)))).toEqual([[
+      `Post-verdict knowledge curation incomplete for ${siblingRunId}; `
+      + (context === 'local-headless' ? 'it will resume on the next run.' : `it ${CI_RESUME}.`),
+    ]])
+  })
+
+  it('reports only the folds\' summaries when every fold finishes', async () => {
+    const siblingRunId = '000-sibling-run'
+    const currentRunDir = join(agentQaRoot, RUNS_SUBDIR, slugBranch(runId))
+    const siblingRunDir = join(agentQaRoot, RUNS_SUBDIR, slugBranch(siblingRunId))
+    const summary = vi.fn()
+    const operations = successfulOperations({
+      loadCompletedRunHandoff: (file) => file === join(siblingRunDir, HANDOFF_FILE)
+        ? { ...handoff(), runId: siblingRunId } as CompletedRunHandoff
+        : handoff(),
+      listCompletedRunDirs: () => [siblingRunDir, currentRunDir],
+    })
+
+    await runCurationTail(baseOptions(operations, { log: { warn: vi.fn(), summary } }))
+
+    expect(summary.mock.calls).toEqual([
+      [{ runId: siblingRunId, learned: 0, held: 0, proposed: 0, items: [] }],
+      [{ runId, learned: 0, held: 0, proposed: 0, items: [] }],
+    ])
+  })
+
+  it('reports no summary when the current run\'s handoff is missing or malformed', async () => {
+    const summary = vi.fn()
+    const warn = vi.fn()
+    const operations = successfulOperations({
+      loadCompletedRunHandoff: () => { throw new Error('missing handoff') },
+    })
+
+    await runCurationTail(baseOptions(operations, { log: { warn, summary } }))
+
+    expect(summary).not.toHaveBeenCalled()
+    expect(warn.mock.calls).toEqual([[
+      'Skipping post-verdict knowledge curation: the completed run handoff is missing or malformed.',
+    ]])
+  })
+
+  it('hands a log that has only warn nothing when the sweep cannot finish', async () => {
+    const warn = vi.fn()
+    const unresolvable = successfulOperations({
+      resolveKnowledgeRoot: () => { throw new Error('fixture root failure') },
+    })
+    const throwing = successfulOperations({
+      emitCurationCandidates: () => { throw new Error('emit failed') },
+    })
+
+    await expect(runCurationTail(baseOptions(unresolvable, { log: { warn } }))).resolves.toBeUndefined()
+    await expect(runCurationTail(baseOptions(throwing, { log: { warn } }))).resolves.toBeUndefined()
+
+    expect(warn).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['refused', () => ({ kind: 'not-held' as const })],
+    ['failed', () => { throw new Error('fixture release failure') }],
+  ] as const)('warns that the reconcile lease release %s', async (outcome, releaseLease) => {
+    const warn = vi.fn()
+    const detail = vi.fn()
+    const operations = successfulOperations({ releaseLease: vi.fn(releaseLease) as never })
+
+    await runCurationTail(baseOptions(operations, { log: { warn, detail } }))
+
+    expect(warn.mock.calls).toEqual([[
+      `curation: run-outcome projection writer lease release ${outcome}`,
+    ]])
+    expect(detail).not.toHaveBeenCalledWith(expect.stringContaining('lease release'))
+  })
+
+  it('warns that it skips a sibling run its context hands back', async () => {
+    const siblingRunId = '000-sibling-run'
+    const currentRunDir = join(agentQaRoot, RUNS_SUBDIR, slugBranch(runId))
+    const siblingRunDir = join(agentQaRoot, RUNS_SUBDIR, slugBranch(siblingRunId))
+    const warn = vi.fn()
+    const detail = vi.fn()
+    const operations = successfulOperations({
+      loadCompletedRunHandoff: (file) => file === join(siblingRunDir, HANDOFF_FILE)
+        ? { ...handoff(), runId: siblingRunId } as CompletedRunHandoff
+        : handoff(),
+      listCompletedRunDirs: () => [siblingRunDir, currentRunDir],
+      resolveRunCurationContext: vi.fn(async () => ({ handBack: 'fixture hand-back reason' })) as never,
+    })
+
+    await runCurationTail(baseOptions(operations, { log: { warn, detail } }))
+
+    expect(warn.mock.calls).toEqual([[
+      `Skipping post-verdict knowledge curation for ${siblingRunDir}: fixture hand-back reason`,
+    ]])
+    expect(detail).not.toHaveBeenCalledWith(expect.stringContaining('fixture hand-back reason'))
+  })
+
+  it('warns a log that has only warn of failures, skipped runs and the quarantine', async () => {
+    const siblingRunId = '000-sibling-run'
+    const currentRunDir = join(agentQaRoot, RUNS_SUBDIR, slugBranch(runId))
+    const siblingRunDir = join(agentQaRoot, RUNS_SUBDIR, slugBranch(siblingRunId))
+    const warn = vi.fn()
+    const operations = successfulOperations({
+      loadCompletedRunHandoff: (file) => {
+        if (file === join(siblingRunDir, HANDOFF_FILE)) throw new Error('malformed sibling')
+        return handoff()
+      },
+      listCompletedRunDirs: () => [siblingRunDir, currentRunDir],
+      reconcileRunOutcomesProjection: vi.fn(() => ({ kind: 'skipped' as const, reason: 'no-writer-authority' as const })),
+      releaseLease: vi.fn(() => ({ kind: 'not-held' as const })) as never,
+      foldRunOutcomes: vi.fn(() => ({
+        kind: 'applied' as const,
+        tests: 1,
+        quarantine: {
+          kind: 'evaluated' as const,
+          append: { kind: 'appended' as const, lines: 1 },
+          events: [],
+          flagged: [],
+          escalatedNotQuarantined: [{
+            product: 'shop-web',
+            filePath: 'suite/checkout.test.ts',
+            testName: 'checkout completes',
+            fingerprint: 'fp::app_bug',
+            verdictClass: 'app_bug' as const,
+            producer: 'analyze-run' as const,
+            occurrenceOrdinals: 4,
+            windowOrdinals: 5,
+          }],
+          refusedLines: [{ lineNumber: 3, reason: 'fixture unreadable' }],
+        },
+      })) as never,
+      drainQueue: vi.fn(async () => drainedReport({
+        noops: 1,
+        noopDetails: [{ candidateId: 'cand-a', reason: 'delta-noop' }],
+        requeued: 1,
+        remaining: 1,
+      })),
+    })
+
+    await expect(runCurationTail(baseOptions(operations, { log: { warn } }))).resolves.toBeUndefined()
+    await expect(runCurationTail(baseOptions(successfulOperations({
+      loadCompletedRunHandoff: () => { throw new Error('missing handoff') },
+    }), { log: { warn } }))).resolves.toBeUndefined()
+
+    expect(warn.mock.calls.map(([message]) => String(message))).toEqual([
+      'curation: run-outcome projection writer lease release refused',
+      `Skipping post-verdict knowledge curation for ${siblingRunDir}: handoff is malformed.`,
+      expect.stringContaining(
+        'Quarantine withheld for checkout completes (suite/checkout.test.ts): ',
+      ),
+      expect.stringContaining(`Quarantine ledger has 1 unreadable line(s) for ${runId}: `),
+      'Skipping post-verdict knowledge curation: '
+      + 'the completed run handoff is missing or malformed.',
+    ])
   })
 })

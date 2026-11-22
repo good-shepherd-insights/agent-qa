@@ -48,7 +48,11 @@ import type { CanaryCreditCounters } from './canary-credit.js'
 import { NON_SIGNAL_CLASSES } from './emit-canary-outcomes.js'
 import { emitCurationCandidates, type EmitReport } from './emit-candidates.js'
 import { exercisedAnchors } from './handoff-anchors.js'
-import { renderPromotionLine } from './promotion-line.js'
+import {
+  knowledgeResumeWords,
+  knowledgeSummaryOfDrain,
+  type KnowledgeSummary,
+} from './knowledge-summary.js'
 import { resolveRunCurationContext } from './run-curation-context.js'
 import { ciResumeClause } from './resume-limit.js'
 
@@ -82,8 +86,10 @@ export type CurationTailModelDeps = Pick<
 
 export interface CurationTailLogger {
   warn(message: string): void
-  // Carries the per-run candidate summary line: diagnosis, never control flow.
-  info?(message: string): void
+  // A line for `--verbose`; the tag names its module when it is not `knowledge`. Lines of
+  // diagnosis, never control flow.
+  detail?(message: string, tag?: string): void
+  summary?(summary: KnowledgeSummary): void
 }
 
 export interface CurationTailOperations {
@@ -330,29 +336,12 @@ function candidateSummaryLine(runId: string, report: EmitReport): string {
   return `Knowledge curation candidates for ${runId}: ${segments.join('; ')}.`
 }
 
-// `committed` includes downgraded changes, so the recorded share is `committed - downgraded`.
-export function curationOutcomeLine(input: {
-  readonly executionContext: ExecutionContext | undefined
-  readonly committed: number
-  readonly downgraded: number
-}): string | undefined {
-  if (input.committed <= 0) return undefined
-  const proposed = Math.min(Math.max(input.downgraded, 0), input.committed)
-  const recorded = input.committed - proposed
-  if (input.executionContext === 'ci' || input.executionContext === 'cloud') {
-    return `curation: ${recorded} learned change(s) recorded, ${proposed} kept proposed `
-      + `(${input.executionContext} runs never promote learned knowledge)`
-  }
-  return `curation: ${recorded} learned change(s) applied, ${proposed} kept proposed `
-    + '(local runs apply learned knowledge to the knowledge root)'
-}
-
-/** Fixed text: the warning names no row content. */
-const SNAPSHOT_NOT_RECORDED_WARNING =
+/** Fixed text: the line names no row content. */
+const SNAPSHOT_NOT_RECORDED_LINE =
   'curation snapshot could not be validated and was not recorded; committed bundles are unaffected'
 
 // The context is the run's persisted one; in `ci` and `cloud` the line states the resume limit.
-function incompleteWarning(
+function incompleteLine(
   runId: string,
   executionContext: ExecutionContext | undefined,
   details?: string,
@@ -369,6 +358,21 @@ export function unexpectedCurationTailWarning(executionContext: ExecutionContext
   return resumeClause !== undefined
     ? `Post-verdict knowledge curation incomplete; it ${resumeClause}.`
     : 'Post-verdict knowledge curation incomplete; it will resume on the next run.'
+}
+
+// Work this process started and could not finish, with nothing counted.
+function unfinishedKnowledgeSummary(
+  runId: string,
+  executionContext: ExecutionContext | undefined,
+): KnowledgeSummary {
+  return {
+    runId,
+    learned: 0,
+    held: 0,
+    proposed: 0,
+    items: [],
+    unfinished: { notWritten: 0, resume: knowledgeResumeWords(executionContext) },
+  }
 }
 
 /** The author `drainQueue` accepts, named off the capability so no second import declares it. */
@@ -403,7 +407,7 @@ export interface CurateCompletedRunReport {
   /** Whether the receipt was written, i.e. whether this run needs folding again. */
   complete: boolean
   drainKind: 'drained' | 'handed-off' | 'aborted'
-  /** The same field list the incomplete warning renders; present only when incomplete. */
+  /** The same field list the incomplete line renders; present only when incomplete. */
   incompleteDetails?: string
 }
 
@@ -440,6 +444,7 @@ function remedyFor(crossing: {
 }
 
 // Silent unless lifecycle events land, an escalation is class-gated or the ledger read is refused.
+// Its warnings stay warnings: each tells the user a test can keep failing the build.
 function logQuarantineDisposition(
   runId: string,
   // Typed through the fold capability, because this package does not depend on knowledge-local.
@@ -455,7 +460,7 @@ function logQuarantineDisposition(
   const entered = outcome.events.filter((event) => event.kind === 'entered').length
   const released = outcome.events.filter((event) => event.kind === 'released-auto').length
   if (entered > 0 || released > 0 || outcome.escalatedNotQuarantined.length > 0) {
-    log.info?.(
+    log.detail?.(
       `quarantine: ${String(entered)} entered, ${String(released)} released-auto, `
       + `${String(outcome.escalatedNotQuarantined.length)} escalated-not-quarantined `
       + `(${String(outcome.flagged.length)} flagged)`,
@@ -504,6 +509,7 @@ export async function curateCompletedRun(
   let complete = false
   let completedReceipt: CurationTailReceipt | undefined
   let incompleteDetails: string | undefined
+  let drainReport: Parameters<typeof knowledgeSummaryOfDrain>[0]['drain'] | undefined
   let projectionFailed = false
   const tailStartedAtMs = Date.now()
   // One budget for the whole tail: a caller hands in its deadline and the drain gets what is left.
@@ -522,8 +528,9 @@ export async function curateCompletedRun(
         knowledgeRoot: input.knowledgeRoot,
         ...(input.mask === undefined ? {} : { mask: input.mask }),
       })
-      // Visibility never gates: the summary line sits beside the noop warn and the complete check.
-      input.log.info?.(candidateSummaryLine(receiptIdentity.runId, candidates))
+      // Visibility never gates: the candidates line sits beside the noop line and the complete
+      // check.
+      input.log.detail?.(candidateSummaryLine(receiptIdentity.runId, candidates))
       // Candidate and canary drops share this scope and crash boundary.
       const reader = operations.openKnowledgeReader({ knowledgeRoot: input.knowledgeRoot })
       const canaries = await operations.emitCanaryOutcomes({
@@ -573,27 +580,20 @@ export async function curateCompletedRun(
         ...(budgetMs === undefined ? {} : { budgetMs }),
         ...(input.signal === undefined ? {} : { signal: input.signal }),
       })
+      drainReport = drain
       curated = drain.committed
       deprecated = drain.deprecated ?? 0
       if (drain.kind === 'handed-off') {
         drainKind = 'handed-off'
-        input.log.info?.(`curation: handed to daemon (pid ${drain.holder.pid})`)
+        input.log.detail?.(`curation: handed to daemon (pid ${drain.holder.pid})`)
       } else if (drain.kind === 'drained') {
         drainKind = 'drained'
         const elapsedSeconds = Math.max(0, Math.floor((Date.now() - tailStartedAtMs) / 1_000))
-        input.log.info?.(`curation: drained inline (${elapsedSeconds}s)`)
+        input.log.detail?.(`curation: drained inline (${elapsedSeconds}s)`)
       }
-      for (const entry of drain.promotions ?? []) input.log.info?.(renderPromotionLine(entry))
-      const outcomeLine = curationOutcomeLine({
-        executionContext: input.handoff.executionContext,
-        committed: drain.committed - (drain.evidenceCommitted ?? 0),
-        downgraded: drain.downgraded,
-      })
-      if (outcomeLine !== undefined) input.log.info?.(outcomeLine)
       // A commit noop is visible but never fatal, or evidence-token dedup would wedge the tail.
       if (drain.noops > 0) {
-        // The count-anchored prefix stays byte-identical for the ladder extractor.
-        input.log.warn(
+        input.log.detail?.(
           `Knowledge curation drain produced ${drain.noops} commit noop(s) for ${receiptIdentity.runId}: ${drain.noopDetails
             .map((noop) =>
               `${noop.candidateId} (${noop.reason}${
@@ -619,7 +619,7 @@ export async function curateCompletedRun(
           : CurationSnapshotSchema.safeParse(drain.snapshot)
         if ((drain.kind === 'drained' && drain.snapshotFoldFailed === true)
           || (validated !== undefined && !validated.success)) {
-          input.log.warn(SNAPSHOT_NOT_RECORDED_WARNING)
+          input.log.detail?.(SNAPSHOT_NOT_RECORDED_LINE)
         }
         completedReceipt = {
           ...receiptIdentity,
@@ -648,7 +648,18 @@ export async function curateCompletedRun(
   )
 
   if (!complete || completedReceipt === undefined) {
-    input.log.warn(incompleteWarning(receiptIdentity.runId, input.handoff.executionContext, incompleteDetails))
+    // The summary's second line tells the user; the counters are for `--verbose`.
+    input.log.detail?.(
+      incompleteLine(receiptIdentity.runId, input.handoff.executionContext, incompleteDetails),
+    )
+    input.log.summary?.(drainReport === undefined
+      ? unfinishedKnowledgeSummary(receiptIdentity.runId, input.handoff.executionContext)
+      : knowledgeSummaryOfDrain({
+          runId: receiptIdentity.runId,
+          executionContext: input.handoff.executionContext,
+          complete: false,
+          drain: drainReport,
+        }))
     return {
       curated,
       deprecated,
@@ -660,8 +671,16 @@ export async function curateCompletedRun(
   operations.writeCurationTailReceipt(input.runDir, completedReceipt)
   if (completedReceipt.snapshot !== undefined) {
     const breakdown = completedReceipt.snapshot.breakdown
-    input.log.info?.(`curation: ${CURATION_BREAKDOWN_BUCKETS.map(bucket =>
+    input.log.detail?.(`curation: ${CURATION_BREAKDOWN_BUCKETS.map(bucket =>
       `${bucket} ${breakdown[bucket]}`).join(', ')}`)
+  }
+  if (drainReport !== undefined) {
+    input.log.summary?.(knowledgeSummaryOfDrain({
+      runId: receiptIdentity.runId,
+      executionContext: input.handoff.executionContext,
+      complete: true,
+      drain: drainReport,
+    }))
   }
   if (completedReceipt.drainKind === 'handed-off') {
     void operations.nudgeDaemon(
@@ -713,7 +732,10 @@ export async function runCurationTail(opts: RunCurationTailOptions): Promise<voi
       currentRunDir,
     ])].sort()
   } catch {
-    opts.log.warn(incompleteWarning(String(currentHandoff.runId), currentHandoff.executionContext))
+    opts.log.detail?.(incompleteLine(String(currentHandoff.runId), currentHandoff.executionContext))
+    opts.log.summary?.(
+      unfinishedKnowledgeSummary(String(currentHandoff.runId), currentHandoff.executionContext),
+    )
     return
   }
 
@@ -735,9 +757,9 @@ export async function runCurationTail(opts: RunCurationTailOptions): Promise<voi
       extractAnchors: exercisedAnchors,
     })
     if (reconcile.kind === 'skipped') {
-      opts.log.warn('curation: run-outcome projection not reconciled (no writer authority)')
+      opts.log.detail?.('curation: run-outcome projection not reconciled (no writer authority)')
     } else if (reconcile.kind === 'rebuilt') {
-      opts.log.info?.(
+      opts.log.detail?.(
         'curation: run-outcome projection rebuilt at version '
         + `${LOCAL_CURATION_CAPABILITIES.runOutcomesProjectionVersion} `
         + `(folded ${reconcile.report.folded}, `
@@ -774,7 +796,9 @@ export async function runCurationTail(opts: RunCurationTailOptions): Promise<voi
         ? currentHandoff
         : operations.loadCompletedRunHandoff(join(runDir, HANDOFF_FILE))
     } catch {
-      opts.log.warn(`Skipping post-verdict knowledge curation for ${runDir}: handoff is malformed.`)
+      opts.log.warn(
+        `Skipping post-verdict knowledge curation for ${runDir}: handoff is malformed.`,
+      )
       continue
     }
 
@@ -790,7 +814,9 @@ export async function runCurationTail(opts: RunCurationTailOptions): Promise<voi
           drainerKnowledgeRoot: knowledgeRoot,
         })
         if ('handBack' in context) {
-          opts.log.warn(`Skipping post-verdict knowledge curation for ${runDir}: ${context.handBack}`)
+          opts.log.warn(
+            `Skipping post-verdict knowledge curation for ${runDir}: ${context.handBack}`,
+          )
           continue
         }
         runMask = context.mask
@@ -818,7 +844,10 @@ export async function runCurationTail(opts: RunCurationTailOptions): Promise<voi
         continue
       }
     } catch {
-      opts.log.warn(incompleteWarning(receiptIdentity.runId, currentHandoff.executionContext))
+      opts.log.detail?.(incompleteLine(receiptIdentity.runId, currentHandoff.executionContext))
+      opts.log.summary?.(
+        unfinishedKnowledgeSummary(receiptIdentity.runId, currentHandoff.executionContext),
+      )
       if (opts.signal?.aborted === true) return
     }
   }
