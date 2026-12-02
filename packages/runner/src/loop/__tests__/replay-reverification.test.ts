@@ -15,13 +15,13 @@ import type {
   ProcedureMatch,
   ScreenState,
 } from '@vostride/agent-qa-schema'
-import type { Action, ActionResult, PlatformAdapter } from '../../platform.js'
+import type { Action, ActionResult, PlatformAdapter } from '@vostride/agent-qa-ctrl/adapter'
 import type { ActionPlanCache, CachedPlanValue } from '../../cache/port.js'
 import type { KnowledgeHintReader } from '../../knowledge-hint-reader.js'
 import { executeStep } from '../index.js'
 import type { LoopPorts, ProcedureFlowCarry } from '../ports.js'
 import type { ActionPlan, Planner, PlanResult, VerificationResult, Verifier } from '../types.js'
-import { makeScreenState } from '../../testing/screen-fixtures.js'
+import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
 import { scriptedVerification } from '../../testing/condition-verdicts.js'
 import { makeActionPlan, makeStepContext } from './loop-harness.js'
 import { noCautions, servedBrief } from './fixtures/served-trace.js'

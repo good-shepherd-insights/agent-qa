@@ -7,8 +7,8 @@ import type {
 import type { HookDefinition, HookResult } from './types.js'
 import type { HookExecutorPort } from '../run/ports.js'
 import type { SecretRedactorPort } from '../loop/ports.js'
-import type { RuntimeAuthStateConfig } from '../platform.js'
-import type { SecretStore } from '../loop/secrets.js'
+import type { RuntimeAuthStateConfig } from '@vostride/agent-qa-ctrl/adapter'
+import type { SecretStore } from '@vostride/agent-qa-ctrl'
 import { stripReservedAuthStateHookEnv } from './auth-env.js'
 
 /** Structural secret source (SecretStore satisfies it) — used to resolve container secretEnv. */

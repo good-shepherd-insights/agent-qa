@@ -1,14 +1,14 @@
 import { describe, it, expect, vi } from 'vitest'
 import type { ScreenState } from '@vostride/agent-qa-schema'
-import type { PlatformAdapter, Action } from '../../platform.js'
+import type { PlatformAdapter, Action } from '@vostride/agent-qa-ctrl/adapter'
 import type { LoopPorts, ScreenshotCompressor } from '../ports.js'
 import type { ActionPlanCache, CacheablePlannedAction, CachedPlanValue } from '../../cache/port.js'
 import type { Planner, StepContext, Verifier } from '../types.js'
 import { executeStep } from '../index.js'
-import { SecretRedactor, SecretStore } from '../secrets.js'
+import { SecretRedactor, SecretStore } from '@vostride/agent-qa-ctrl'
 import { projectLegacyTrace } from '../evidence.js'
-import { createTimeoutAbortReason } from '../abort.js'
-import { makeScreenState } from '../../testing/screen-fixtures.js'
+import { createTimeoutAbortReason } from '@vostride/agent-qa-ctrl'
+import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
 import { scriptedVerification } from '../../testing/condition-verdicts.js'
 import {
   makeActionPlan,

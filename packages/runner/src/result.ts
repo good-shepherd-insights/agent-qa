@@ -1,5 +1,10 @@
 import type { RecordingEntry, StepEvidence } from '@vostride/agent-qa-schema'
-import type { Action } from './platform.js'
+import type {
+  AccessibilityViolation,
+  ConsoleLogEntry,
+  NetworkLogEntry,
+} from '@vostride/agent-qa-ctrl/adapter'
+import type { Action } from '@vostride/agent-qa-ctrl/adapter'
 
 export type StepStatus = 'passed' | 'failed' | 'healed' | 'skipped' | 'cancelled'
 export type TestStatus = 'passed' | 'failed' | 'skipped' | 'cancelled'
@@ -81,38 +86,6 @@ export interface StepPhaseEvent {
   action?: unknown
   success?: boolean
   duration?: number
-}
-
-export interface AccessibilityViolation {
-  ruleId: string
-  impact: 'minor' | 'moderate' | 'serious' | 'critical'
-  description: string
-  help: string
-  helpUrl: string
-  nodes: Array<{
-    html: string
-    target: string[]
-  }>
-}
-
-export interface ConsoleLogEntry {
-  level: string
-  text: string
-  location?: { url: string; lineNumber: number; columnNumber: number }
-  timestamp: number
-}
-
-export interface NetworkLogEntry {
-  url: string
-  method: string
-  status: number
-  requestHeaders: Record<string, string>
-  responseHeaders: Record<string, string>
-  body?: string
-  requestBody?: string
-  startTime: number
-  endTime: number
-  timing?: Record<string, number>
 }
 
 export interface StepResult {

@@ -22,9 +22,10 @@ import type {
 import type { TestResult } from '../result.js'
 import type { EvidenceArtifactStorePort, LoopEventEmitPort, SecretRedactorPort } from '../loop/ports.js'
 import type { HookDefinition, HookResult } from '../hooks/types.js'
-import type { LiveStreamCapability, RuntimeAuthStateConfig } from '../platform.js'
+import type { LiveStreamCapability, RuntimeAuthStateConfig } from '@vostride/agent-qa-ctrl/adapter'
 import type { LanguageModel } from 'ai'
 import type { Planner, Verifier } from '../loop/types.js'
+import type { RunTimerPort } from '@vostride/agent-qa-ctrl/adapter'
 
 /** Structurally compatible with model-owner reports; no provider implementation dependency. */
 export interface StepModelCallReport {
@@ -159,17 +160,7 @@ export interface RunArtifactStorePort {
   finalize(patch: RunArtifactFinalizeInput): void
 }
 
-/**
- * Injectable timer seam for the bus heartbeat, the frame hub's bounds and the post-verdict bound.
- * `schedule(delayMs, fn)` arms a one-shot and returns a cancel handle; `now()` supplies the
- * envelope `ts`. The default impl wraps global setTimeout/clearTimeout (unref'd so it never
- * keeps the process alive); unit pins inject a deterministic fake — no real timers, no watch
- * mode.
- */
-export interface RunTimerPort {
-  schedule(delayMs: number, fn: () => void): () => void
-  now(): number
-}
+export type { RunTimerPort } from '@vostride/agent-qa-ctrl/adapter'
 
 // A failed member skips the rest of its `failFastGroup`; the shell derives the index itself.
 export interface RunMemberDescriptor {

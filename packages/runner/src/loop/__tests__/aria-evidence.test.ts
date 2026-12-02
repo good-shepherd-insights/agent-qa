@@ -9,8 +9,8 @@ import { executeStep } from '../index.js'
 import type { EvidenceArtifactStorePort, LoopPorts } from '../ports.js'
 import { createRunEventBus } from '../../run/bus.js'
 import { createMemberEventSink } from '../../run/event-sink.js'
-import { makeScreenState } from '../../testing/screen-fixtures.js'
-import { SecretRedactor, SecretStore } from '../secrets.js'
+import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
+import { SecretRedactor, SecretStore } from '@vostride/agent-qa-ctrl'
 import { makeActionPlan, makeAdapter, makePlanner, makeStepContext, makeVerifier } from './loop-harness.js'
 
 function fixture(tree = 'before synthetic-run-secret', declared: Record<string, string> = { RUN_SECRET: 'synthetic-run-secret' }) {

@@ -5,8 +5,8 @@ import type {
   ConditionRecord,
   ConditionVerdictsEvidence,
 } from '@vostride/agent-qa-schema'
-import type { Action } from '../../platform.js'
-import { makeScreenState } from '../../testing/screen-fixtures.js'
+import type { Action } from '@vostride/agent-qa-ctrl/adapter'
+import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
 import { buildVerifierCitationSources } from '../prompts.js'
 import {
   admitsNotDone,
@@ -19,7 +19,7 @@ import type { CitationSources, JudgeConditionsInput } from '../requested-conditi
 import type { RecordedAction, VerifierStepRecord } from '../step-record.js'
 import type { ConditionJudgment, VerificationResult } from '../types.js'
 import { LLMVerifier } from '../verifier.js'
-import { SecretRedactor, SecretStore } from '../secrets.js'
+import { SecretRedactor, SecretStore } from '@vostride/agent-qa-ctrl'
 import { makeFakeTokenAccounting } from './loop-harness.js'
 
 vi.mock('ai', async (importActual) => {

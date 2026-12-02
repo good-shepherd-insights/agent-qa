@@ -20,7 +20,7 @@ import type {
 } from '@vostride/agent-qa-schema'
 import { APP_OBSERVED_DATA_CLOSE, APP_OBSERVED_DATA_OPEN } from '@vostride/agent-qa-safety'
 import type { KnowledgeHintReader } from '../../knowledge-hint-reader.js'
-import type { Action, PlatformAdapter } from '../../platform.js'
+import type { Action, PlatformAdapter } from '@vostride/agent-qa-ctrl/adapter'
 import type {
   ActionPlanCache,
   CacheablePlannedAction,
@@ -31,8 +31,8 @@ import { buildVolatileTier } from '../prompts.js'
 import type { RecordLedger } from '../record-ledger.js'
 import type { LoopPorts, ProcedureFlowCarry, WorkingMemoryPort } from '../ports.js'
 import type { ActionPlan, Planner, StepContext } from '../types.js'
-import { SecretRedactor, SecretStore } from '../secrets.js'
-import { makeScreenState } from '../../testing/screen-fixtures.js'
+import { SecretRedactor, SecretStore } from '@vostride/agent-qa-ctrl'
+import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
 import { makeActionPlan, makeAdapter, makeStepContext, makeVerifier } from './loop-harness.js'
 import { noCautions, servedBrief, servedCautions } from './fixtures/served-trace.js'
 

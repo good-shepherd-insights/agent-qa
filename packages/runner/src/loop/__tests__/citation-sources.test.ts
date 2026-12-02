@@ -2,8 +2,8 @@
 
 import { describe, expect, it } from 'vitest'
 import type { CitationSource } from '@vostride/agent-qa-schema'
-import type { Action } from '../../platform.js'
-import { makeScreenState } from '../../testing/screen-fixtures.js'
+import type { Action } from '@vostride/agent-qa-ctrl/adapter'
+import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
 import { buildVerificationPrompt, buildVerifierCitationSources } from '../prompts.js'
 import { judgeConditions } from '../requested-conditions.js'
 import type { RecordedAction, RecordedRead, VerifierStepRecord } from '../step-record.js'

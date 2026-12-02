@@ -13,10 +13,10 @@ import type {
   ScreenState,
 } from '@vostride/agent-qa-schema'
 
-import type { Action } from '../../platform.js'
-import { makeScreenState } from '../../testing/screen-fixtures.js'
-import { settle } from '../../loop/settle.js'
-import { redactSecretValue, SecretRedactor, SecretStore } from '../../loop/secrets.js'
+import type { Action } from '@vostride/agent-qa-ctrl/adapter'
+import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
+import { settle } from '@vostride/agent-qa-ctrl'
+import { redactSecretValue, SecretRedactor, SecretStore } from '@vostride/agent-qa-ctrl'
 
 import { buildCacheableStepInput } from '../key.js'
 import { buildCachedPlanValue, toGroundedLocator } from '../value.js'

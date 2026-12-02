@@ -2,23 +2,23 @@ import { describe, it, expect } from 'vitest'
 
 import type { ScreenState } from '@vostride/agent-qa-schema'
 
-import type { PlatformAdapter, Action, ActionResult } from '../../platform.js'
+import type { PlatformAdapter, Action, ActionResult } from '@vostride/agent-qa-ctrl/adapter'
 import type { LoopPorts } from '../ports.js'
 
-import { compareFillReread } from '../../compound/fill-verify.js'
+import { compareFillReread } from '@vostride/agent-qa-ctrl'
 import {
   runUntilVisibleLoop,
   type ScrollPrimitives,
   type SwipeSignal,
   type Direction,
-} from '../../compound/scroll-until-visible.js'
-import type { InterimNode } from '../../screen-builder.js'
-import { resolveAppName } from '../../compound/app-resolution.js'
+} from '@vostride/agent-qa-ctrl'
+import type { InterimNode } from '@vostride/agent-qa-ctrl'
+import { resolveAppName } from '@vostride/agent-qa-ctrl'
 import { executeStep } from '../index.js'
 import { buildAgentScreenState } from './screen-fixtures.js'
 import { makeActionPlan, makeStepContext, makeVerifier, makePlanner } from './loop-harness.js'
-import { ToolRegistry } from '../../tools/registry.js'
-import { registerAllActions } from '../../tools/actions/index.js'
+import { ToolRegistry } from '@vostride/agent-qa-ctrl'
+import { registerAllActions } from '@vostride/agent-qa-ctrl'
 
 function node(name: string, opts: Partial<InterimNode> = {}): InterimNode {
   return { role: 'text', name, ...opts }

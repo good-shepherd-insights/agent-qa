@@ -1,6 +1,6 @@
 {
   "name": "@vostride/agent-qa-runner",
-  "version": "0.3.12",
+  "version": "0.3.13",
   "private": false,
   "description": "Provider-neutral runner contracts and platform-adapter boundary types for agent-qa.",
   "keywords": [
@@ -53,6 +53,7 @@
     "regen:sequential-baseline": "vitest run src/run/__tests__/run-shell.concurrency.test.ts -u"
   },
   "dependencies": {
+    "@vostride/agent-qa-ctrl": "workspace:*",
     "@vostride/agent-qa-safety": "workspace:*",
     "@vostride/agent-qa-schema": "workspace:*",
     "ai": "7.0.159",

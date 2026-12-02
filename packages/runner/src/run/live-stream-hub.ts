@@ -6,25 +6,16 @@ import type {
   LiveFrameSubscription,
   LiveStreamDeclaration,
 } from '@vostride/agent-qa-schema'
-import type { LiveStreamCapability } from '../platform.js'
+import type { LiveStreamCapability } from '@vostride/agent-qa-ctrl/adapter'
 import type { RunTimerPort } from './ports.js'
+import { defaultLiveStreamTimer } from '@vostride/agent-qa-ctrl/adapter'
 
 /** How long a handle's stream keeps running after its LAST viewer detaches. */
 export const LIVE_STREAM_STOP_GRACE_MS = 2_000
 /** How long the hub waits for every subscriber to ack a frame before acking on their behalf. */
 export const LIVE_STREAM_ACK_BOUND_MS = 250
 
-// Unref'd, so a pending grace never holds the process open; shared with the snapshot producer.
-export function defaultLiveStreamTimer(): RunTimerPort {
-  return {
-    schedule(delayMs: number, fn: () => void): () => void {
-      const handle = setTimeout(fn, delayMs) as unknown as { unref?: () => void }
-      handle.unref?.()
-      return () => clearTimeout(handle as unknown as ReturnType<typeof setTimeout>)
-    },
-    now: () => Date.now(),
-  }
-}
+export { defaultLiveStreamTimer }
 
 export interface CreateLiveStreamHubOptions {
   timer?: RunTimerPort

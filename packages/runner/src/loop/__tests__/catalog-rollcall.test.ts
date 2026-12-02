@@ -1,11 +1,11 @@
 import { describe, it, expect } from 'vitest'
 import type { Platform } from '@vostride/agent-qa-schema'
 
-import { ToolRegistry } from '../../tools/registry.js'
-import { EXPOSURE } from '../../tools/registry.js'
-import { registerAllActions } from '../../tools/actions/index.js'
+import { ToolRegistry } from '@vostride/agent-qa-ctrl'
+import { EXPOSURE } from '@vostride/agent-qa-ctrl'
+import { registerAllActions } from '@vostride/agent-qa-ctrl'
 import { toolCallToActionPlan } from '../../tools/builder.js'
-import type { PlatformAdapter, Action, ActionResult } from '../../platform.js'
+import type { PlatformAdapter, Action, ActionResult } from '@vostride/agent-qa-ctrl/adapter'
 import type { LoopPorts } from '../ports.js'
 import type { ActionPlan } from '../types.js'
 import { executeStep } from '../index.js'
@@ -189,7 +189,7 @@ describe('catalog roll-call', () => {
   })
 
   it('every registered id on every legal platform either mints or dispatches', async () => {
-    const { MINT_VERBS } = await import('../../compound/dispatch-mint.js')
+    const { MINT_VERBS } = await import('@vostride/agent-qa-ctrl')
     const mintSet = new Set<string>(MINT_VERBS as readonly string[])
 
     const unhandled: string[] = []

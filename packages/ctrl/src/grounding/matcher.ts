@@ -1,0 +1,117 @@
+// Names are opaque match keys; two or more survivors stay ambiguous, never a pick.
+
+import { normalizeAccessibleName } from '@vostride/agent-qa-schema'
+import type { ElementInfo, Ref } from '@vostride/agent-qa-schema'
+
+// A pre-normalized `nameNormalized` passes untouched, so a legitimate trailing digit survives.
+export interface DescriptorInput {
+  role?: string
+  name?: string
+  nameNormalized?: string
+  // Reserved: any present value rejects the descriptor as `near-unsupported`.
+  near?: unknown
+}
+
+// The only place element hierarchy enters matching.
+export interface PriorContext {
+  target: ElementInfo
+  elements: readonly ElementInfo[]
+}
+
+/**
+ * The single matcher input object: the descriptor, the fresh observation elements, and
+ * an optional prior context for hierarchy disambiguation.
+ */
+export interface DescriptorMatchInput {
+  descriptor: DescriptorInput
+  elements: readonly ElementInfo[]
+  prior?: PriorContext
+}
+
+/**
+ * The matcher's discriminated result. `ambiguous` carries the surviving candidate refs
+ * (never a pick); `rejected` carries the structured pre-rung rejection reason.
+ */
+export type MatchResult =
+  | { kind: 'resolved'; ref: Ref }
+  | { kind: 'no-match' }
+  | { kind: 'ambiguous'; candidates: Ref[] }
+  | { kind: 'rejected'; reason: 'name-missing' | 'near-unsupported' }
+
+/** A structural ancestor-chain link: role + nameNormalized, ref-free. */
+type ChainLink = string
+
+function ancestorChain(start: ElementInfo, elements: readonly ElementInfo[]): ChainLink[] {
+  const chain: ChainLink[] = []
+  const seen = new Set<string>()
+  let parentRef = start.hierarchy?.parentRef
+  while (parentRef !== undefined && !seen.has(parentRef)) {
+    seen.add(parentRef)
+    const parent = elements.find((element) => element.ref === parentRef)
+    if (parent === undefined) break
+    chain.push(`${parent.role}\0${parent.nameNormalized}`)
+    parentRef = parent.hierarchy?.parentRef
+  }
+  return chain
+}
+
+function chainsEqual(a: ChainLink[], b: ChainLink[]): boolean {
+  if (a.length !== b.length) return false
+  return a.every((link, index) => link === b[index])
+}
+
+/**
+ * Resolve a descriptor against a fresh observation via the ratified precedence ladder.
+ * See the module header for the full contract.
+ */
+export function matchDescriptor(input: DescriptorMatchInput): MatchResult {
+  const { descriptor, elements, prior } = input
+
+  // Pre-rung rejections — before any rung runs.
+  const nameNormalized = resolveNameKey(descriptor)
+  if (nameNormalized === undefined) return { kind: 'rejected', reason: 'name-missing' }
+  if (descriptor.near !== undefined) return { kind: 'rejected', reason: 'near-unsupported' }
+
+  const survivors = firstNonEmptyRung(descriptor.role, nameNormalized, elements)
+  if (survivors.length === 0) return { kind: 'no-match' }
+
+  // No position selects.
+  if (survivors.length === 1) return { kind: 'resolved', ref: survivors[0].ref }
+
+  // Two or more survivors: try hierarchy disambiguation, else stay ambiguous.
+  if (prior !== undefined) {
+    const priorChain = ancestorChain(prior.target, prior.elements)
+    const disambiguated = survivors.filter((candidate) =>
+      chainsEqual(ancestorChain(candidate, elements), priorChain),
+    )
+    if (disambiguated.length === 1) return { kind: 'resolved', ref: disambiguated[0].ref }
+  }
+
+  return { kind: 'ambiguous', candidates: survivors.map((element) => element.ref) }
+}
+
+// A pre-normalized `nameNormalized` passes untouched; a raw `name` is normalized once.
+function resolveNameKey(descriptor: DescriptorInput): string | undefined {
+  if (descriptor.nameNormalized !== undefined) return descriptor.nameNormalized
+  if (descriptor.name !== undefined) return normalizeAccessibleName(descriptor.name)
+  return undefined
+}
+
+function firstNonEmptyRung(
+  role: string | undefined,
+  nameNormalized: string,
+  elements: readonly ElementInfo[],
+): ElementInfo[] {
+  // Rung 1: role + nameNormalized exact.
+  const rung1 = elements.filter(
+    (element) => element.role === role && element.nameNormalized === nameNormalized,
+  )
+  if (rung1.length > 0) return rung1
+
+  // Rung 2: nameNormalized exact (role ignored).
+  const rung2 = elements.filter((element) => element.nameNormalized === nameNormalized)
+  if (rung2.length > 0) return rung2
+
+  // Rung 3: normalized-substring.
+  return elements.filter((element) => element.nameNormalized.includes(nameNormalized))
+}

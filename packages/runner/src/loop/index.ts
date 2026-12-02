@@ -58,25 +58,30 @@ import type {
   WorkingMemoryEntry,
 } from '@vostride/agent-qa-schema'
 import { wrapAppObservedData } from '@vostride/agent-qa-safety'
-import type { Action, ActionResult, ExecuteOptions, OperationCaptureSupport } from '../platform.js'
+import type {
+  Action,
+  ActionResult,
+  ExecuteOptions,
+  OperationCaptureSupport,
+} from '@vostride/agent-qa-ctrl/adapter'
 import type { StepResult, StepTrace, SubActionTrace, TokenUsage } from '../result.js'
-import { stampCaptureMode, type CaptureStamp } from '../screen-builder.js'
+import { stampCaptureMode, type CaptureStamp } from '@vostride/agent-qa-ctrl'
 import { normalizePointerActionForStep } from '../tools/pointer-action-normalization.js'
-import { defaultRegistry } from '../tools/registry.js'
+import { defaultRegistry } from '@vostride/agent-qa-ctrl'
 import { classifyStep } from '../cache/classify.js'
 import { buildCacheableStepInput } from '../cache/key.js'
 import { buildCachedPlanValue } from '../cache/value.js'
 import { deterministicDescriptorMatcher } from '../cache/reground.js'
-import { groundActionPlan, requiresElementRef } from '../grounding/gate.js'
-import { judgeStatedTarget, renderTargetMismatch } from '../grounding/stated-target.js'
-import { rowTextOf } from '../grounding/row-text.js'
-import { strictMatch } from '../grounding/strict-match.js'
+import { groundActionPlan, requiresElementRef } from '@vostride/agent-qa-ctrl'
+import { judgeStatedTarget, renderTargetMismatch } from '@vostride/agent-qa-ctrl'
+import { rowTextOf } from '@vostride/agent-qa-ctrl'
+import { strictMatch } from '@vostride/agent-qa-ctrl'
 import type {
   StatedTarget,
   StatedTargetLane,
   StatedTargets,
   TargetIdentity,
-} from '../grounding/stated-target.js'
+} from '@vostride/agent-qa-ctrl'
 import type { CachedPlanValue } from '../cache/port.js'
 import type { CarriedArtifacts, LoopPorts } from './ports.js'
 import { guardActionData } from './blob-guard.js'
@@ -92,12 +97,12 @@ import type {
 } from './types.js'
 import { VISUAL_CLAIM_WITHOUT_SCREENSHOT } from './types.js'
 import { PlanningLimitReachedError, PlanningTurnError } from './planner.js'
-import { withAbort, getTimeoutAbortReason } from './abort.js'
+import { withAbort, getTimeoutAbortReason } from '@vostride/agent-qa-ctrl'
 import {
   literalSecretMarkerRefusal,
   redactSecretValue,
   resolveSecretTemplatesInValue,
-} from './secrets.js'
+} from '@vostride/agent-qa-ctrl'
 import {
   buildVerifierCitationSources,
   captureServedPromptTurn,
@@ -117,8 +122,8 @@ import {
 import { EvidenceRecorder, collapseAnnotation, persistAriaEvidence, projectLegacyTrace } from './evidence.js'
 import type { RecordSubActionInput } from './evidence.js'
 import { maskToolExchanges } from './mask-exchanges.js'
-import { settle } from './settle.js'
-import { desiredStateSatisfied } from '../compound/idempotency.js'
+import { settle } from '@vostride/agent-qa-ctrl'
+import { desiredStateSatisfied } from '@vostride/agent-qa-ctrl'
 import {
   readUniqueValueMeta,
   readFillRereadMeta,
@@ -132,10 +137,14 @@ import {
   readShellActionMeta,
   CLIPBOARD_TEXT_LIMIT,
   CLIPBOARD_TRUNCATION_MARKER,
-} from '../compound/metadata.js'
-import type { ClipboardWriteMeta } from '../compound/metadata.js'
-import { mintReportedValue, mintUniqueValue, defaultUniqueValueGenerator } from '../compound/dispatch-mint.js'
-import { compareAssertValue, type AssertValueResult } from '../compound/assert-value.js'
+} from '@vostride/agent-qa-ctrl'
+import type { ClipboardWriteMeta } from '@vostride/agent-qa-ctrl'
+import {
+  mintReportedValue,
+  mintUniqueValue,
+  defaultUniqueValueGenerator,
+} from '@vostride/agent-qa-ctrl'
+import { compareAssertValue, type AssertValueResult } from '@vostride/agent-qa-ctrl'
 import { createRecordLedger } from './record-ledger.js'
 import { StepLimitMeter } from './step-limits.js'
 

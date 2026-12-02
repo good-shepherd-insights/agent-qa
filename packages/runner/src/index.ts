@@ -1,40 +1,89 @@
 export type {
-  PlatformAdapter,
-  ActionsFor,
-  Action,
-  ActionResult,
-  PlatformConfig,
-  BrowserConfig,
-  DeviceConfig,
-  TimeoutConfig,
-  RuntimeAuthStateConfig,
-  LiveStreamCapability,
-  RecordingStart,
-  RecordingStop,
-  RecordingCapability,
-  OperationCaptureSupport,
-  ExecuteOptions,
-} from './platform.js'
-export type {
   KnowledgeHintReader,
   ServedCautions,
   ServedRunBrief,
 } from './knowledge-hint-reader.js'
-export { assertNever } from './platform.js'
-export * from './remote.js'
-export * from './remote-heartbeat.js'
+// Temporary re-exports of names that moved to the ctrl package; gone once nothing imports
+// them through the runner.
+export {
+  assertNever,
+  createRemoteHeartbeat,
+  createRemoteRefusalMemory,
+  createRemoteSessionRegistry,
+  createSnapshotLiveStream,
+  DEFAULT_REMOTE_CONNECT_TIMEOUT_MS,
+  DEFAULT_REMOTE_UPLOAD_TIMEOUT_MS,
+  imageSizeOf,
+  isPluginRemote,
+  LIVE_KEEPALIVE_QUIET_MS,
+  LIVE_SNAPSHOT_INTERVAL_MS,
+  liveStreamFor,
+  MIN_PLUGIN_CONNECT_MS,
+  PLUGIN_RELEASE_BOUND_MS,
+  releasingOnce,
+  REMOTE_HEARTBEAT_INTERVAL_MS,
+  REMOTE_HEARTBEAT_TIMEOUT_MS,
+  REMOTE_RELEASE_BOUND_MS,
+  RemoteRefusalError,
+} from '@vostride/agent-qa-ctrl/adapter'
+export type {
+  AccessibilityViolation,
+  Action,
+  ActionResult,
+  ActionsFor,
+  BrowserConfig,
+  ConsoleLogEntry,
+  DeviceConfig,
+  ExecuteOptions,
+  IOSDeviceType,
+  LiveStreamCapability,
+  LiveStreamRegistration,
+  NetworkLogEntry,
+  OperationCaptureSupport,
+  PlatformAdapter,
+  PlatformConfig,
+  RecordingCapability,
+  RecordingStart,
+  RecordingStop,
+  RemoteBrowserConfig,
+  RemoteBrowserProtocol,
+  RemoteDeviceConfig,
+  RemoteFailureKind,
+  RemoteHeartbeat,
+  RemoteHeartbeatCounts,
+  RemoteHeartbeatOptions,
+  RemoteLease,
+  RemoteLeaseAnswer,
+  RemoteLeaseEnded,
+  RemoteLeaseOutcome,
+  RemoteLeaseRequest,
+  RemoteLeaseSource,
+  RemotePlaceEvidence,
+  RemotePluginBrowserConfig,
+  RemotePluginDeviceConfig,
+  RemotePluginEvidence,
+  RemotePluginOrigin,
+  RemotePluginRef,
+  RemoteProgress,
+  RemoteProtocol,
+  RemoteRefusalMemory,
+  RemoteSessionRegistry,
+  RemoteUnsupported,
+  RuntimeAuthStateConfig,
+  TimeoutConfig,
+} from '@vostride/agent-qa-ctrl/adapter'
 // Lets runner consumers build branded refs without a direct schema dependency.
 export { asRef } from '@vostride/agent-qa-schema'
 export type { Ref } from '@vostride/agent-qa-schema'
 
-export { buildScreenState, renderScreenTree, stampCaptureMode } from './screen-builder.js'
+export { buildScreenState, renderScreenTree, stampCaptureMode } from '@vostride/agent-qa-ctrl'
 export type {
   InterimNode,
   BuildScreenStateInput,
   BuildScreenStateResult,
   RefBinding,
   CaptureStamp,
-} from './screen-builder.js'
+} from '@vostride/agent-qa-ctrl'
 
 export {
   judgeStatedTarget,
@@ -42,16 +91,92 @@ export {
   rowContains,
   rowTextOf,
   wordTokens,
-} from './grounding/index.js'
-export type { StatedTarget, StatedTargets } from './grounding/index.js'
+} from '@vostride/agent-qa-ctrl'
+export type { StatedTarget, StatedTargets } from '@vostride/agent-qa-ctrl'
 
-// Pure compound helpers the adapters import through the runner barrel.
-export * from './compound/index.js'
-export { compareSavedFile, FILE_DIFFERENCE_WINDOW } from './compound/file-compare.js'
-export type { SavedFileComparison, SavedFileExpectation } from './compound/file-compare.js'
+export {
+  readFillRereadMeta,
+  readScrollUntilVisibleMeta,
+  readOpenAppMeta,
+  readReportedValueMeta,
+  readUniqueValueMeta,
+  readAiJudgmentMeta,
+  readAssertValueOutcomeMeta,
+  readFillRefusalMeta,
+  readFillVerdictMeta,
+  readFillSubmitMeta,
+  readShellActionMeta,
+  readDownloadMeta,
+  readClipboardMeta,
+  SCROLL_OUTCOMES_WRITTEN,
+  SCROLL_OUTCOMES_READ_ONLY,
+  readIdempotentNoopMeta,
+  CLIPBOARD_TEXT_LIMIT,
+  CLIPBOARD_TRUNCATION_MARKER,
+  compareFillReread,
+  FILL_SEPARATORS,
+  desiredStateSatisfied,
+  swipeSignalFromOffsets,
+  scrollerSetSwipeSignal,
+  documentSwipeSignal,
+  runUntilVisibleLoop,
+  runDirectionScroll,
+  runToEndScroll,
+  MAX_TO_END_SWIPES,
+  resolveAppName,
+  DEFAULT_FUZZY_THRESHOLD,
+  DEFAULT_FUZZY_MARGIN,
+  DEFAULT_EDIT_DISTANCE_BOUND,
+  DEFAULT_CANDIDATE_COUNT,
+  mintReportedValue,
+  mintUniqueValue,
+  defaultUniqueValueGenerator,
+  MINT_VERBS,
+  compareAssertValue,
+} from '@vostride/agent-qa-ctrl'
+export type {
+  FillRereadMeta,
+  ScrollEndedBy,
+  ScrollUntilVisibleMeta,
+  OpenAppMeta,
+  IdempotentNoopMeta,
+  ReportedValueMeta,
+  UniqueValueMeta,
+  AiJudgmentMeta,
+  AssertValueOutcomeMeta,
+  FillRefusalMeta,
+  FillSubmitMeta,
+  ShellActionMeta,
+  FillVerdictMeta,
+  ClipboardWriteMeta,
+  FillVerifyInput,
+  FillVerifyResult,
+  DesiredState,
+  DesiredStateAction,
+  Direction,
+  SwipeSignal,
+  TargetVisibility,
+  ScrollPrimitives,
+  UntilVisibleParams,
+  ScrollLoopResult,
+  ScrollOffsets,
+  DocumentScrollOffsets,
+  DirectionScrollParams,
+  AppRegistryEntry,
+  ScorerOptions,
+  AppResolution,
+  MintVerb,
+  ReportValueInput,
+  UniqueValueInput,
+  UniqueValueGenerator,
+  AssertValueInput,
+  AssertValueResult,
+} from '@vostride/agent-qa-ctrl'
+export { compareSavedFile, FILE_DIFFERENCE_WINDOW } from '@vostride/agent-qa-ctrl'
+export type { SavedFileComparison, SavedFileExpectation } from '@vostride/agent-qa-ctrl'
 
-export { makeScreenState, makeInterimNodes } from './testing/screen-fixtures.js'
-export type { InterimFixture, InterimFixtureKind } from './testing/screen-fixtures.js'
+export { makeScreenState, makeInterimNodes } from '@vostride/agent-qa-ctrl/testing'
+export type { InterimFixture, InterimFixtureKind } from '@vostride/agent-qa-ctrl/testing'
 export {
   metVerification,
   notMetVerification,
@@ -59,8 +184,8 @@ export {
   toVerificationResult,
 } from './testing/condition-verdicts.js'
 export type { ScriptedVerdict } from './testing/condition-verdicts.js'
-export { screenConformanceCases } from './testing/conformance.js'
-export type { ConformanceInput, ScreenConformanceCase } from './testing/conformance.js'
+export { screenConformanceCases } from '@vostride/agent-qa-ctrl/testing'
+export type { ConformanceInput, ScreenConformanceCase } from '@vostride/agent-qa-ctrl/testing'
 
 export type {
   StepStatus,
@@ -70,9 +195,6 @@ export type {
   SubActionTrace,
   StepTrace,
   StepPhaseEvent,
-  AccessibilityViolation,
-  ConsoleLogEntry,
-  NetworkLogEntry,
   StepResult,
   TestResult,
 } from './result.js'
@@ -85,8 +207,8 @@ export {
   createTimeoutAbortReason,
   getTimeoutAbortReason,
   withAbort,
-} from './loop/abort.js'
-export type { AgentAbortScope, AgentTimeoutAbortReason } from './loop/abort.js'
+} from '@vostride/agent-qa-ctrl'
+export type { AgentAbortScope, AgentTimeoutAbortReason } from '@vostride/agent-qa-ctrl'
 export type {
   ActionPlan,
   PlannerConfig,
@@ -217,7 +339,7 @@ export type {
   StorageStatePort,
   StorageStateReference,
   StorageStateBlob,
-} from './storage-state/port.js'
+} from '@vostride/agent-qa-ctrl'
 
 // The in-memory event bus and the run-layer port contracts, declared interface-first.
 export { createRunEventBus, ReplayIncompleteError } from './run/bus.js'
@@ -230,15 +352,6 @@ export {
   LIVE_STREAM_STOP_GRACE_MS,
 } from './run/live-stream-hub.js'
 export type { LiveStreamHub, CreateLiveStreamHubOptions } from './run/live-stream-hub.js'
-// The labelled 1s snapshot producer behind the same capability contract.
-export {
-  createSnapshotLiveStream,
-  imageSizeOf,
-  LIVE_KEEPALIVE_QUIET_MS,
-  LIVE_SNAPSHOT_INTERVAL_MS,
-  liveStreamFor,
-} from './run/snapshot-live-stream.js'
-export type { LiveStreamRegistration } from './run/snapshot-live-stream.js'
 export type {
   BaselineProbeResult,
   ConfigDigests,
@@ -339,8 +452,8 @@ export {
   redactSecretValue,
   containsRedactedSecretMarker,
   literalSecretMarkerRefusal,
-} from './loop/secrets.js'
-export type { MaskExtra, SecretTemplate, SecretFileMetadata } from './loop/secrets.js'
+} from '@vostride/agent-qa-ctrl'
+export type { MaskExtra, SecretTemplate, SecretFileMetadata } from '@vostride/agent-qa-ctrl'
 
 // Re-exporting runs registerAllActions on defaultRegistry; nothing here shrinks the tool slice.
 export {
@@ -350,6 +463,6 @@ export {
   toolCallToActionPlan,
 } from './tools/index.js'
 export type { ToolDefinition, ToolCategory } from './tools/index.js'
-export { EXPOSURE } from './tools/registry.js'
+export { EXPOSURE } from '@vostride/agent-qa-ctrl'
 export { normalizePointerActionForStep } from './tools/pointer-action-normalization.js'
-export { convertKeysForPlatform, isMacPlatform } from './tools/actions/key-conversion.js'
+export { convertKeysForPlatform, isMacPlatform } from '@vostride/agent-qa-ctrl'

@@ -1,0 +1,36 @@
+import type { OwnershipContract } from '@vostride/agent-qa-arch'
+
+export const AGENT_QA_CTRL_PACKAGE_NAME = '@vostride/agent-qa-ctrl'
+export const AGENT_QA_CTRL_PACKAGE_DIR = 'packages/ctrl'
+export const AGENT_QA_CTRL_PACKAGE_CLASSES = ['storageNeutral', 'modelFree'] as const
+export const AGENT_QA_CTRL_ALLOWED_RESPONSIBILITIES = [
+  'the remote heartbeat that platform adapters run against a remote session',
+  'key conversion for platform adapters',
+  'the platform-adapter port with its action, result, config and capability types, the console, network and accessibility entry types, remote leases, the remote session registry and refusal memory, and the snapshot live stream',
+  'the tool registry, the bare action schemas and the grounding error',
+  'the storage-state port that a save and a restore of storage state go through',
+  'deterministic grounding: the matcher, the gate, row text, strict match and the stated-target check',
+  'pure screen-state construction: the shared builder that assembles adapter observe output into schema screen contracts',
+  'the screen conformance cases and screen fixtures offered to tests',
+  'pure compound helpers: action metadata readers, fill re-read, desired state, scroll loops, app-name resolution, value mints, value assertions and saved-file comparison',
+  'settling the screen and the abort and timeout helpers of a step or a test',
+  'secret templates, their resolution and the redaction of declared secrets',
+] as const
+export const AGENT_QA_CTRL_FORBIDDEN_RESPONSIBILITIES = [
+  'naming a model package (ai, @ai-sdk/*, @vostride/agent-qa-model) or calling a model provider',
+  'filesystem, database, or node:* access, and process access beyond reading the host platform for key conversion',
+  'concrete platform-adapter implementations',
+  'any dependency on the runner, in sources, tests or devDependencies',
+] as const
+export const AGENT_QA_CTRL_EXTERNAL_DEPENDENCIES = ['zod'] as const
+export const AGENT_QA_CTRL_INTERNAL_DEPENDENCIES = ['@vostride/agent-qa-schema'] as const
+
+export const AGENT_QA_CTRL_OWNERSHIP_CONTRACT = {
+  packageName: AGENT_QA_CTRL_PACKAGE_NAME,
+  packageDir: AGENT_QA_CTRL_PACKAGE_DIR,
+  packageClasses: AGENT_QA_CTRL_PACKAGE_CLASSES,
+  allowedResponsibilities: AGENT_QA_CTRL_ALLOWED_RESPONSIBILITIES,
+  forbiddenResponsibilities: AGENT_QA_CTRL_FORBIDDEN_RESPONSIBILITIES,
+  externalDependencies: AGENT_QA_CTRL_EXTERNAL_DEPENDENCIES,
+  internalDependencies: AGENT_QA_CTRL_INTERNAL_DEPENDENCIES,
+} as const satisfies OwnershipContract

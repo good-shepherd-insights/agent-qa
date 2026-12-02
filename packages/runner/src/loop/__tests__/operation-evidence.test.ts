@@ -6,21 +6,21 @@ import type {
   StepEvidence,
   SubActionEvidence,
 } from '@vostride/agent-qa-schema'
-import type { Action, ActionResult, PlatformAdapter } from '../../platform.js'
-import { makeScreenState } from '../../testing/screen-fixtures.js'
+import type { Action, ActionResult, PlatformAdapter } from '@vostride/agent-qa-ctrl/adapter'
+import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
 import { scriptedVerification } from '../../testing/condition-verdicts.js'
 import {
   CLIPBOARD_TEXT_LIMIT,
   CLIPBOARD_TRUNCATION_MARKER,
   readClipboardMeta,
   readDownloadMeta,
-} from '../../compound/metadata.js'
+} from '@vostride/agent-qa-ctrl'
 import { executeStep } from '../index.js'
 import type { LoopEventEmitPort, LoopPorts } from '../ports.js'
 import { buildVerificationPrompt, composeTurnMessages, renderOperationEvidence } from '../prompts.js'
 import { renderStepRecord, type VerifierStepRecord } from '../step-record.js'
 import type { ActionPlan, Planner, StepContext, Verifier } from '../types.js'
-import { SecretRedactor, SecretStore } from '../secrets.js'
+import { SecretRedactor, SecretStore } from '@vostride/agent-qa-ctrl'
 import { makeActionPlan, makeAdapter, makeStepContext } from './loop-harness.js'
 
 const REPORT: DownloadEvidence = {

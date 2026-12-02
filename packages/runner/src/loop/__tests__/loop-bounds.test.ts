@@ -3,8 +3,15 @@ import { describe, it, expect } from 'vitest'
 import type { LoopPorts } from '../ports.js'
 import type { Planner } from '../types.js'
 import { executeStep } from '../index.js'
-import { createTimeoutAbortReason } from '../abort.js'
-import { makeActionPlan, makeAdapter, makePlanner, makeStepContext } from './loop-harness.js'
+import { createTimeoutAbortReason } from '@vostride/agent-qa-ctrl'
+import {
+  makeActionPlan,
+  makeAdapter,
+  makePlanner,
+  makeStepContext,
+  makeVerifier,
+} from './loop-harness.js'
+import type { FakeAdapterOptions } from './loop-harness.js'
 
 function ports(overrides: Partial<LoopPorts> & Pick<LoopPorts, 'adapter' | 'planner'>): LoopPorts {
   return overrides
@@ -89,4 +96,137 @@ describe('loop bounds', () => {
     expect(result.status).toBe('failed')
     expect(result.error).toBe('Step timed out after 30ms')
   })
+})
+
+// Settles after a tick so the loop is already waiting on it, then aborts the run if asked.
+function throwing(message: string, abort?: () => void): () => Promise<never> {
+  return async () => {
+    await Promise.resolve()
+    abort?.()
+    throw new Error(message)
+  }
+}
+
+interface ThrowingPort {
+  port: string
+  message: string
+  ports: (fail: () => Promise<never>) => LoopPorts
+}
+
+// Observes normally until the first action is dispatched; every observe after that fails.
+function observeFailingOnceExecuted(fail: () => Promise<never>, options?: FakeAdapterOptions) {
+  const adapter = makeAdapter(options)
+  const observe = adapter.observe.bind(adapter)
+  const execute = adapter.execute.bind(adapter)
+  let executed = 0
+  adapter.execute = async (action, executeOptions) => {
+    executed++
+    return execute(action, executeOptions)
+  }
+  adapter.observe = async () => (executed === 0 ? observe() : fail())
+  return adapter
+}
+
+const THROWING_PORTS: ThrowingPort[] = [
+  {
+    port: "the adapter's observe",
+    message: 'The page closed while it was observed',
+    ports: (fail) => ports({
+      adapter: observeFailingOnceExecuted(fail),
+      planner: makePlanner([makeActionPlan({ stepComplete: false })]),
+    }),
+  },
+  {
+    port: "the adapter's observe that looks for a lost element again",
+    message: 'The page closed while the element was looked for again',
+    ports: (fail) => ports({
+      adapter: observeFailingOnceExecuted(fail, {
+        executeResults: [{
+          success: false,
+          error: 'binding-lost: ref e2 is no longer on the page; nothing was sent',
+          metadata: { binding: { outcome: 'binding-lost', ref: 'e2', inputSent: false } },
+        }],
+      }),
+      planner: makePlanner([makeActionPlan({ stepComplete: false })]),
+    }),
+  },
+  {
+    port: "the adapter's observe before verification",
+    message: 'The page closed before the step was verified',
+    ports: (fail) => ports({
+      adapter: observeFailingOnceExecuted(fail),
+      planner: makePlanner([makeActionPlan({ stepComplete: true })]),
+      verifier: makeVerifier(),
+    }),
+  },
+  {
+    port: 'the screenshot compressor',
+    message: 'The screenshot could not be compressed',
+    ports: (fail) => ports({
+      adapter: makeAdapter({ screenshot: async () => Buffer.from('raw') }),
+      planner: makePlanner(),
+      compressor: { compress: fail, dimensions: async () => ({ width: 1280, height: 720 }) },
+      vision: { effectiveResolution: 1024, screenshotSize: 100_000 },
+      visionGate: { attachImage: true, captureMode: 'full', promptNote: '' },
+    }),
+  },
+  {
+    port: "the screenshot compressor's dimensions",
+    message: 'The screenshot could not be measured',
+    ports: (fail) => ports({
+      adapter: makeAdapter({ screenshot: async () => Buffer.from('raw') }),
+      planner: makePlanner(),
+      compressor: {
+        compress: async (buffer) => ({ buffer, imageWidth: 1280, imageHeight: 720 }),
+        dimensions: fail,
+      },
+      visionGate: { attachImage: true, captureMode: 'full', promptNote: '' },
+    }),
+  },
+  {
+    port: 'the verifier',
+    message: 'The verifier lost its connection',
+    ports: (fail) => ports({ adapter: makeAdapter(), planner: makePlanner(), verifier: { verify: fail } }),
+  },
+]
+
+describe('a port that throws while the run is aborted, and the same throw with no abort', () => {
+  for (const { port, message, ports: portsFor } of THROWING_PORTS) {
+    it(`${port} throwing after a cancel ends the step as cancelled, with its evidence`, async () => {
+      const controller = new AbortController()
+      const result = await executeStep(
+        'Click Log in',
+        {
+          ...portsFor(throwing(message, () => controller.abort())),
+          abortSignal: controller.signal,
+        },
+        makeStepContext(),
+      )
+      expect(result.status).toBe('cancelled')
+      expect(result.error).toBe('The run was cancelled before this step finished.')
+      expect(result.evidence?.conditionVerdicts?.ending).toBe('cancelled')
+    })
+
+    it(`${port} throwing after a timeout abort ends the step as failed with the timeout's message`, async () => {
+      const controller = new AbortController()
+      const reason = createTimeoutAbortReason('step', 250)
+      const result = await executeStep(
+        'Click Log in',
+        {
+          ...portsFor(throwing(message, () => controller.abort(reason))),
+          abortSignal: controller.signal,
+        },
+        makeStepContext(),
+      )
+      expect(result.status).toBe('failed')
+      expect(result.error).toBe(reason.message)
+      expect(result.evidence?.conditionVerdicts?.ending).toBe('timeout')
+    })
+
+    it(`${port} throwing with no abort rejects executeStep with that error`, async () => {
+      await expect(
+        executeStep('Click Log in', portsFor(throwing(message)), makeStepContext()),
+      ).rejects.toThrow(message)
+    })
+  }
 })

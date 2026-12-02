@@ -2,20 +2,20 @@ import { describe, it, expect } from 'vitest'
 
 import type { ScreenState } from '@vostride/agent-qa-schema'
 
-import type { PlatformAdapter, Action, ActionResult } from '../../platform.js'
+import type { PlatformAdapter, Action, ActionResult } from '@vostride/agent-qa-ctrl/adapter'
 import type { LoopPorts } from '../ports.js'
 import type { AiJudgment, Verifier, VerifyResult, ActionPlan } from '../types.js'
 import { scriptedVerification } from '../../testing/condition-verdicts.js'
 import type { ActionPlanCache } from '../../cache/port.js'
 
 import { executeStep } from '../index.js'
-import { makeScreenState } from '../../testing/screen-fixtures.js'
+import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
 import { makeStepContext, makePlanner, makeActionPlan, makeVerifier } from './loop-harness.js'
-import { ToolRegistry } from '../../tools/registry.js'
-import { registerAllActions } from '../../tools/actions/index.js'
-import { compareAssertValue } from '../../compound/assert-value.js'
-import { readReportedValueMeta } from '../../compound/metadata.js'
-import { MINT_VERBS } from '../../compound/dispatch-mint.js'
+import { ToolRegistry } from '@vostride/agent-qa-ctrl'
+import { registerAllActions } from '@vostride/agent-qa-ctrl'
+import { compareAssertValue } from '@vostride/agent-qa-ctrl'
+import { readReportedValueMeta } from '@vostride/agent-qa-ctrl'
+import { MINT_VERBS } from '@vostride/agent-qa-ctrl'
 
 const cfg = { maxActions: 4, maxPlanningTurns: 4, previousStepCount: 0 }
 

@@ -5,12 +5,16 @@ import { createRunEventBus } from '../bus.js'
 import { createMemberEventSink } from '../event-sink.js'
 import { runMemberTest, type MemberRunConfig, type MemberTest } from '../member-runner.js'
 import { fakeModel, makeActionPlan, makeAdapter, makePlanner } from '../../loop/__tests__/loop-harness.js'
-import type { AccessibilityViolation, ConsoleLogEntry, NetworkLogEntry } from '../../result.js'
+import type {
+  AccessibilityViolation,
+  ConsoleLogEntry,
+  NetworkLogEntry,
+} from '@vostride/agent-qa-ctrl/adapter'
 import { projectNetworkEvidence } from '../network-evidence-policy.js'
 import { executeStep } from '../../loop/index.js'
 import type { LoopPorts } from '../../loop/ports.js'
-import { redactSecretValue, SecretRedactor, SecretStore } from '../../loop/secrets.js'
-import { makeScreenState } from '../../testing/screen-fixtures.js'
+import { redactSecretValue, SecretRedactor, SecretStore } from '@vostride/agent-qa-ctrl'
+import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
 import { VariableStore } from '../../variables/store.js'
 import { createStepReadFinalizer } from '../step-read-finalization.js'
 import { deriveMemberOutcome } from '../verdict.js'

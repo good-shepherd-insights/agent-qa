@@ -4,8 +4,16 @@ import type { LanguageModel } from 'ai'
 import type { StepModelScopeFactory, StepModelScopeKey } from './ports.js'
 import { computeToolSchemaDigest, RecordingEntrySchema } from '@vostride/agent-qa-schema'
 import type { DeclaredModelProfile, RecordingEntry } from '@vostride/agent-qa-schema'
-import type { Action, ActionResult, PlatformAdapter, RecordingCapability, RecordingStop, RuntimeAuthStateConfig } from '../platform.js'
-import type { AccessibilityViolation, StepResult, TestResult } from '../result.js'
+import type {
+  Action,
+  ActionResult,
+  PlatformAdapter,
+  RecordingCapability,
+  RecordingStop,
+  RuntimeAuthStateConfig,
+} from '@vostride/agent-qa-ctrl/adapter'
+import type { AccessibilityViolation } from '@vostride/agent-qa-ctrl/adapter'
+import type { StepResult, TestResult } from '../result.js'
 import type {
   CarriedArtifacts,
   EvidenceArtifactStorePort,
@@ -18,9 +26,9 @@ import type {
   WorkingMemoryPort,
 } from '../loop/ports.js'
 import type { ActionPlanCache } from '../cache/port.js'
-import type { StorageStatePort } from '../storage-state/port.js'
+import type { StorageStatePort } from '@vostride/agent-qa-ctrl'
 import type { KnowledgeHintReader } from '../knowledge-hint-reader.js'
-import type { UniqueValueGenerator } from '../compound/dispatch-mint.js'
+import type { UniqueValueGenerator } from '@vostride/agent-qa-ctrl'
 import type {
   ExtractionMethod,
   Planner,
@@ -35,8 +43,8 @@ import { VariableStore } from '../variables/store.js'
 import { interpolateVariables, interpolateVariablesWithProvenance, findUnresolvedTemplates } from '../variables/interpolate.js'
 import { createExtractor } from '../variables/extractor.js'
 import { CANCELLED_MESSAGE, executeStep as defaultExecuteStep } from '../loop/index.js'
-import { withAbort, createTimeoutAbortReason, getTimeoutAbortReason } from '../loop/abort.js'
-import { redactSecretValue } from '../loop/secrets.js'
+import { withAbort, createTimeoutAbortReason, getTimeoutAbortReason } from '@vostride/agent-qa-ctrl'
+import { redactSecretValue } from '@vostride/agent-qa-ctrl'
 import { parseHookInline, stripHookInline, parseRunJSInline, parseAppiumInline } from './inline-steps.js'
 import { generateFailureSummary } from './failure-summary.js'
 import { describeBoundSurface } from '../tools/builder.js'

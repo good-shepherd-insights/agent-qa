@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import type { Action, PlatformAdapter } from '../../platform.js'
-import { makeScreenState } from '../../testing/screen-fixtures.js'
+import type { Action, PlatformAdapter } from '@vostride/agent-qa-ctrl/adapter'
+import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
 import { executeStep } from '../index.js'
 import type { LoopPorts } from '../ports.js'
-import { SecretRedactor, SecretStore } from '../secrets.js'
+import { SecretRedactor, SecretStore } from '@vostride/agent-qa-ctrl'
 import { makeActionPlan, makePlanner, makeStepContext, makeVerifier } from './loop-harness.js'
 
 const PASSWORD = 'hunter2-correct-horse'

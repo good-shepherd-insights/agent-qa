@@ -9,12 +9,12 @@ import {
   sha256hexBytes,
 } from '@vostride/agent-qa-schema'
 import type { ArtifactRef, CacheKey, ElementInfo, ScreenState } from '@vostride/agent-qa-schema'
-import type { Action, ActionResult, PlatformAdapter } from '../../platform.js'
+import type { Action, ActionResult, PlatformAdapter } from '@vostride/agent-qa-ctrl/adapter'
 import type { ActionPlanCache, CachedPlanValue } from '../../cache/port.js'
 import type { EvidenceArtifactStorePort, LoopPorts } from '../ports.js'
 import type { ActionPlan, Planner, PlanResult, Verifier } from '../types.js'
 import { executeStep } from '../index.js'
-import { makeScreenState } from '../../testing/screen-fixtures.js'
+import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
 import { scriptedVerification } from '../../testing/condition-verdicts.js'
 import { makeActionPlan, makeStepContext, makeVerifier } from './loop-harness.js'
 

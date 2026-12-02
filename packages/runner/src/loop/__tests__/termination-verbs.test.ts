@@ -1,16 +1,16 @@
 import { describe, it, expect } from 'vitest'
 import type { ScreenState, WorkingMemoryEntry } from '@vostride/agent-qa-schema'
-import type { PlatformAdapter, Action, ActionResult } from '../../platform.js'
+import type { PlatformAdapter, Action, ActionResult } from '@vostride/agent-qa-ctrl/adapter'
 import type { LoopPorts, WorkingMemoryPort } from '../ports.js'
 import type { ActionPlan } from '../types.js'
 import { executeStep } from '../index.js'
-import { makeScreenState } from '../../testing/screen-fixtures.js'
+import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
 import { makeStepContext, makePlanner, makeActionPlan } from './loop-harness.js'
-import { ToolRegistry } from '../../tools/registry.js'
-import { registerAllActions } from '../../tools/actions/index.js'
+import { ToolRegistry } from '@vostride/agent-qa-ctrl'
+import { registerAllActions } from '@vostride/agent-qa-ctrl'
 import { toolCallToActionPlan } from '../../tools/builder.js'
-import { SecretStore, SecretRedactor } from '../secrets.js'
-import { readReportedValueMeta, readUniqueValueMeta } from '../../compound/metadata.js'
+import { SecretStore, SecretRedactor } from '@vostride/agent-qa-ctrl'
+import { readReportedValueMeta, readUniqueValueMeta } from '@vostride/agent-qa-ctrl'
 
 // ---------------------------------------------------------------------------
 // Local harness helpers (per-file convention, mirrors idempotency.test.ts)
@@ -63,7 +63,7 @@ function recordingWorkingMemory(): WorkingMemoryPort & { calls: CaptureCall[] } 
 
 async function importDispatchMint(): Promise<Record<string, unknown>> {
   return import(
-    '../../compound/dispatch-mint.js'
+    '@vostride/agent-qa-ctrl'
   )
 }
 

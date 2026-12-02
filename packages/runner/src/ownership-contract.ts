@@ -4,10 +4,9 @@ export const AGENT_QA_RUNNER_PACKAGE_NAME = '@vostride/agent-qa-runner'
 export const AGENT_QA_RUNNER_PACKAGE_DIR = 'packages/runner'
 export const AGENT_QA_RUNNER_PACKAGE_CLASSES = ['providerNeutral', 'storageNeutral'] as const
 export const AGENT_QA_RUNNER_ALLOWED_RESPONSIBILITIES = [
-  'provider-neutral and storage-neutral platform-adapter port contracts for runner execution',
+  'temporary named re-exports of names that moved to the ctrl package',
   'run-artifact, reporter-event, and trace type contracts for the runner execution boundary',
   'read-only L2 knowledge-hint reader contract with no mutation surface',
-  'pure screen-state construction — the shared builder that assembles adapter observe output into schema screen contracts',
   'the step-execution loop state machine (observe → plan → execute → verify → self-heal) and its neutral loop ports (cache, screenshot compressor, secret) re-derived into runner',
   'the planned-actions-as-tools registry and planning-turn orchestration over an injected LanguageModel handle via the neutral orchestration SDK',
   'evidence recording (SubActionEvidence/StepEvidence, §A8) produced by construction as the loop runs',
@@ -19,7 +18,11 @@ export const AGENT_QA_RUNNER_FORBIDDEN_RESPONSIBILITIES = [
   'concrete platform-adapter or store implementations',
 ] as const
 export const AGENT_QA_RUNNER_EXTERNAL_DEPENDENCIES = ['ai', 'zod'] as const
-export const AGENT_QA_RUNNER_INTERNAL_DEPENDENCIES = ['@vostride/agent-qa-safety', '@vostride/agent-qa-schema'] as const
+export const AGENT_QA_RUNNER_INTERNAL_DEPENDENCIES = [
+  '@vostride/agent-qa-ctrl',
+  '@vostride/agent-qa-safety',
+  '@vostride/agent-qa-schema',
+] as const
 
 export const AGENT_QA_RUNNER_OWNERSHIP_CONTRACT = {
   packageName: AGENT_QA_RUNNER_PACKAGE_NAME,

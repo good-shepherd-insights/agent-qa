@@ -1,11 +1,11 @@
 import { asRef } from '@vostride/agent-qa-schema'
 import type { CacheKey, ElementInfo, ScreenState } from '@vostride/agent-qa-schema'
-import type { Action, ActionResult, PlatformAdapter } from '../../../platform.js'
+import type { Action, ActionResult, PlatformAdapter } from '@vostride/agent-qa-ctrl/adapter'
 import type { ActionPlanCache, CachedPlanValue } from '../../../cache/port.js'
 import type { LoopPorts } from '../../ports.js'
 import type { ActionPlan, Planner, PlanResult, Verifier } from '../../types.js'
 import { executeStep } from '../../index.js'
-import { makeScreenState } from '../../../testing/screen-fixtures.js'
+import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
 import { makeActionPlan, makeStepContext, makeVerifier } from '../loop-harness.js'
 
 export const STEP = 'Save the contact details'

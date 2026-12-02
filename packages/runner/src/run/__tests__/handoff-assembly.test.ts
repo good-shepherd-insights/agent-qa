@@ -28,8 +28,8 @@ import {
   skippedPerTestOutcome,
 } from '../handoff-assembly.js'
 import { makeEmptyServedBrief } from '../../loop/evidence.js'
-import { SecretRedactor, SecretStore } from '../../loop/secrets.js'
-import { makeScreenState } from '../../testing/screen-fixtures.js'
+import { SecretRedactor, SecretStore } from '@vostride/agent-qa-ctrl'
+import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
 import { startRun } from '../shell.js'
 
 const scope: ScopeKey = { tier: 'suite', key: 'checkout' }

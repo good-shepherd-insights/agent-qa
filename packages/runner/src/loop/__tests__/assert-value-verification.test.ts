@@ -2,8 +2,8 @@
 
 import { describe, expect, it } from 'vitest'
 import type { ScreenState } from '@vostride/agent-qa-schema'
-import type { Action, ActionResult, PlatformAdapter } from '../../platform.js'
-import { makeScreenState } from '../../testing/screen-fixtures.js'
+import type { Action, ActionResult, PlatformAdapter } from '@vostride/agent-qa-ctrl/adapter'
+import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
 import { executeStep } from '../index.js'
 import type { LoopPorts } from '../ports.js'
 import type { ConditionJudgment, VerificationResult, Verifier } from '../types.js'

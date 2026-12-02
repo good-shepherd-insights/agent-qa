@@ -9,8 +9,8 @@ import type {
   OpenDialogAccount,
   Platform,
 } from '@vostride/agent-qa-schema'
-import { compareSavedFile } from '../compound/file-compare.js'
-import type { Action } from '../platform.js'
+import { compareSavedFile } from '@vostride/agent-qa-ctrl'
+import type { Action } from '@vostride/agent-qa-ctrl/adapter'
 import { readLine, type RecordedAction, type RecordedRead } from './step-record.js'
 import type { ConditionJudgment, DialogAccount } from './types.js'
 

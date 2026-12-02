@@ -54,10 +54,13 @@ import type {
   Viewport,
   WorkingMemoryEntry,
 } from '@vostride/agent-qa-schema'
-import type { Action as PlatformAction, ActionResult as PlatformActionResult } from '../platform.js'
+import type {
+  Action as PlatformAction,
+  ActionResult as PlatformActionResult,
+} from '@vostride/agent-qa-ctrl/adapter'
 import type { StepAnnotation, SubActionTrace } from '../result.js'
 import type { EvidenceArtifactStorePort, SecretRedactorPort } from './ports.js'
-import { redactSecretValue } from './secrets.js'
+import { redactSecretValue } from '@vostride/agent-qa-ctrl'
 
 // Persist the captured before tree with the member's declared mask; handoff states stay raw.
 export function persistAriaEvidence(

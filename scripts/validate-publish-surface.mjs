@@ -34,6 +34,10 @@ const ownershipContractMarker = '_OWNERSHIP_CONTRACT'
 const pluginKitPackageName = '@vostride/agent-qa-plugin-kit'
 const pluginKitSubpaths = ['protocol', 'testing']
 const pluginKitPackFiles = ['dist/protocol.js', 'dist/testing.js', 'dist/scripted-plugin.js']
+const ctrlPackageName = '@vostride/agent-qa-ctrl'
+const ctrlSubpaths = ['adapter', 'testing']
+const ctrlPackFiles = ['dist/adapter.js', 'dist/testing.js']
+const ctrlEntryFiles = ['dist/index.js', 'dist/adapter.js', 'dist/testing.js']
 const pluginKeyword = 'agent-qa-plugin'
 const pluginInstallScripts = ['preinstall', 'install', 'postinstall']
 const forbiddenPackPatterns = [
@@ -200,6 +204,58 @@ export function pluginPackageErrors(record) {
   return errors
 }
 
+// The control core publishes the adapter port and the conformance helpers as subpaths.
+export function ctrlPackageErrors(record) {
+  const errors = []
+  const name = label(record)
+  for (const subpath of ctrlSubpaths) {
+    const entry = record.pkg.exports?.[`./${subpath}`]
+    assert(entry?.import?.types === `./dist/${subpath}.d.ts`, `${name} ${subpath} must export dist ESM types`, errors)
+    assert(entry?.import?.default === `./dist/${subpath}.js`, `${name} ${subpath} must export dist ESM`, errors)
+    assert(entry?.require?.types === `./dist/${subpath}.d.cts`, `${name} ${subpath} must export dist CJS types`, errors)
+    assert(entry?.require?.default === `./dist/${subpath}.cjs`, `${name} ${subpath} must export dist CJS`, errors)
+  }
+  assert(record.pkg.exports?.['./package.json'] === './package.json', `${name} must export ./package.json`, errors)
+  return errors
+}
+
+// The bundler writes a class as `var Name = class …`; a hand-written one reads `class Name`.
+const definedClassPattern =
+  /\b(?:var|let|const)\s+([A-Za-z_$][\w$]*)\s*=\s*class\b|\bclass\s+(?!extends\b)([A-Za-z_$][\w$]*)/g
+
+function ctrlRecord() {
+  return publicPackageRecords().find(record => record.pkg.name === ctrlPackageName)
+}
+
+// Each entry is bundled alone, so a class reached from two entries would be two classes and
+// `instanceof` would fail across them.
+export function ctrlSharedClassErrors(record = ctrlRecord()) {
+  if (!record) return [`${ctrlPackageName} is not among the public packages`]
+
+  const errors = []
+  const name = label(record)
+  const definedIn = new Map()
+  for (const file of ctrlEntryFiles) {
+    const path = join(record.dir, file)
+    if (!existsSync(path)) {
+      errors.push(`${name} has no ${file} to check for shared classes; run \`pnpm build\` first`)
+      continue
+    }
+    const classes = new Set(
+      [...readFileSync(path, 'utf-8').matchAll(definedClassPattern)].map(match => match[1] ?? match[2]),
+    )
+    for (const className of classes) {
+      definedIn.set(className, [...(definedIn.get(className) ?? []), file])
+    }
+  }
+  for (const [className, files] of definedIn) {
+    if (files.length > 1) {
+      errors.push(`${name} defines class ${className} in ${files.join(' and ')}; one entry must own it`)
+    }
+  }
+  return errors
+}
+
 function validatePublicPackage(record, allVersions, errors, options = { checkFiles: true }) {
   const name = label(record)
   assert(record.pkg.private === false, `${name} must be public with private: false`, errors)
@@ -257,6 +313,10 @@ function validatePublicPackage(record, allVersions, errors, options = { checkFil
       assert(entry?.require?.default === `./dist/${subpath}.cjs`, `${name} ${subpath} must export dist CJS`, errors)
     }
     assert(record.pkg.exports?.['./package.json'] === './package.json', `${name} must export ./package.json`, errors)
+  }
+
+  if (record.pkg.name === ctrlPackageName) {
+    errors.push(...ctrlPackageErrors(record))
   }
 
   // Core publishes its run-text output helper as a subpath the firewalled surfaces may import.
@@ -494,6 +554,12 @@ function validatePackFiles(record, files, errors) {
     }
   }
 
+  if (record.pkg.name === ctrlPackageName) {
+    for (const file of ctrlPackFiles) {
+      assert(files.includes(file), `${name} tarball must include ${file}`, errors)
+    }
+  }
+
   if (record.pkg.name === '@vostride/agent-qa-dashboard-ui') {
     assert(files.some(file => file === 'dist/index.html' || file.startsWith('dist/assets/')), '@vostride/agent-qa-dashboard-ui tarball must include built dashboard assets', errors)
   }
@@ -638,6 +704,7 @@ function runValidation() {
   validateManifestSurface(errors)
   validateNoArchSymbolInDist(errors)
   errors.push(...builtPackageSourceMapErrors())
+  errors.push(...ctrlSharedClassErrors())
   validateCopiedSkills(errors)
   validateNoStaleMcpToolPrefix(errors)
   runSourceSkillsValidation(errors)

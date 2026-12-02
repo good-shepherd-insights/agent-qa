@@ -5,22 +5,22 @@ import { describe, it, expect } from 'vitest'
 import type { LanguageModel } from 'ai'
 import type { ScreenState, WorkingMemoryEntry } from '@vostride/agent-qa-schema'
 import { stepOutcomeUnproven } from '@vostride/agent-qa-schema'
-import type { PlatformAdapter, Action, ActionResult } from '../../platform.js'
+import type { PlatformAdapter, Action, ActionResult } from '@vostride/agent-qa-ctrl/adapter'
 import type { LoopPorts, WorkingMemoryPort } from '../ports.js'
 import type { AiExtraction, AiJudgment, Planner, Verifier, VerifyResult } from '../types.js'
 import { scriptedVerification } from '../../testing/condition-verdicts.js'
 import type { ActionPlanCache } from '../../cache/port.js'
 import { executeStep } from '../index.js'
-import { makeScreenState } from '../../testing/screen-fixtures.js'
+import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
 import {
   makeStepContext,
   makePlanner,
   makeActionPlan,
   makeFakeTokenAccounting,
 } from './loop-harness.js'
-import { readAiJudgmentMeta } from '../../compound/metadata.js'
+import { readAiJudgmentMeta } from '@vostride/agent-qa-ctrl'
 import { LLMVerifier } from '../verifier.js'
-import { SecretRedactor, SecretStore } from '../secrets.js'
+import { SecretRedactor, SecretStore } from '@vostride/agent-qa-ctrl'
 import type { VerifierStepRecord } from '../step-record.js'
 
 // ---------------------------------------------------------------------------
