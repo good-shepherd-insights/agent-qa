@@ -1,6 +1,6 @@
 // The planner's reasoning is never part of the record; callers mask and redact what they add.
 import type { InputEvidence, OperationEvidence, ScreenState } from '@vostride/agent-qa-schema'
-import type { Action } from '@vostride/agent-qa-ctrl/adapter'
+import type { Action } from '@vostride/agent-qa-schema'
 import { renderInputEvidence, renderOperationEvidence, verifierActionDescription } from './prompts.js'
 
 export type RecordedActionOutcome = 'success' | 'failure' | 'no-input' | 'refused'
@@ -12,6 +12,9 @@ export interface RecordedAction {
   /** The element the action's ref named on the screen it acted on. */
   element?: { role: string; name: string }
   outcome: RecordedActionOutcome
+  // Set when the control core returned `refused`, a ref miss the loop reported to it included;
+  // the loop's other refusals leave it unset.
+  coreRefused?: true
   error?: string
   operationEvidence?: OperationEvidence
 }
@@ -132,7 +135,8 @@ function actionLine(entry: RecordedAction, view: RecordView): string {
   const error = shown ? `: ${entry.error}` : ''
   const element = entry.element ? ` (${entry.element.role} "${entry.element.name}")` : ''
   const description = `${view.describe(entry.action)}${element}`
-  return capLine(`${entry.index}. ${description} → ${entry.outcome}${error}`)
+  const outcome = entry.coreRefused ? 'refused (nothing was sent)' : entry.outcome
+  return capLine(`${entry.index}. ${description} → ${outcome}${error}`)
 }
 
 function fieldOf(action: Action): string {

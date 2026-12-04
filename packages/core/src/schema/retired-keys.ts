@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { DurationString } from './primitives.js'
 
 // Refusals for removed config keys. This scan is a zod pipe PRE-stage in front of the strict root
 // schema — a superRefine chained after a strict object never runs when strict rejects a value
@@ -38,10 +39,31 @@ const RETIRED_EVAL_KEY_MESSAGES: Record<string, string> = {
 
 const RETIRED_STEP_KEY_MESSAGES: Record<string, string> = {
   retries:
-    'steps[].retries was removed: a test retries as a whole; set meta.retries. Delete this line.',
+    'steps[].retries was removed: a test retries as a whole; set use.retries. Delete this line.',
   screenshot:
     'steps[].screenshot was removed: screenshots are set per run; pass --screenshot-mode every-step to agent-qa run. Delete this line.',
 }
+
+// A value is echoed only when it has the shape its new key accepts; otherwise the form is named.
+const RETIRED_META_KEY_MESSAGES: Record<string, (value: unknown) => string> = {
+  timeout: (value) =>
+    typeof value === 'string' && DurationString.safeParse(value).success
+      ? `meta.timeout was removed: write use.timeout.test: ${value}. Delete this line.`
+      : 'meta.timeout was removed: write use.timeout.test with a duration such as 5m. Delete this line.',
+  retries: (value) =>
+    Number.isSafeInteger(value) && (value as number) >= 0
+      ? `meta.retries was removed: write use.retries: ${value as number}. Delete this line.`
+      : 'meta.retries was removed: write use.retries with a whole number, 0 or more. Delete this line.',
+  record: (value) =>
+    value === true
+      ? 'meta.record was removed: write use.video: always. Delete this line.'
+      : value === false
+        ? 'meta.record was removed: write use.video: never. Delete this line.'
+        : 'meta.record was removed: write use.video: always, on-failure or never. Delete this line.',
+}
+
+const RETIRED_META_BLOCK_MESSAGE =
+  "meta was removed: a test's run settings are under use (use.timeout.test, use.retries, use.video). Delete this block."
 
 const RETIRED_EVAL_BLOCK_MESSAGE =
   'eval was removed: agent-qa eval replay takes its settings as flags. Delete this block.'
@@ -81,6 +103,15 @@ const RETIRED_MCP_KEY_MESSAGES: Record<string, string> = {
   transport:
     'services.mcp.transport was removed: agent-qa mcp uses stdio, or HTTP with --http. Delete this line.',
 }
+
+const RETIRED_RECORDING_NEVER_MESSAGE =
+  'services.recording was removed: write use.video: never. Delete this block.'
+
+const RETIRED_RECORDING_ON_FAILURE_MESSAGE =
+  'services.recording was removed: write use.video: on-failure. Delete this block.'
+
+const RETIRED_RECORDING_DEFAULT_MESSAGE =
+  'services.recording was removed: video is recorded by default. Delete this block.'
 
 const RETIRED_RUN_AFTER_NAVIGATION_MESSAGE =
   'services.accessibility.runAfter: navigation was removed: it never ran a check. Use test-end, or delete the line for every-step.'
@@ -264,6 +295,23 @@ export const retiredKeyScan = z.any().superRefine((value, ctx) => {
     }
   }
 
+  if (isPlainObject(value.services) && Object.hasOwn(value.services, 'recording')) {
+    const recording = value.services.recording
+    // With recording off nothing was kept, whatever keepFailuresOnly said.
+    const off = isPlainObject(recording) && recording.enabled === false
+    const failuresOnly = isPlainObject(recording) && recording.keepFailuresOnly === true
+    ctx.addIssue({
+      code: 'custom',
+      params: { retired: true },
+      path: ['services', 'recording'],
+      message: off
+        ? RETIRED_RECORDING_NEVER_MESSAGE
+        : failuresOnly
+          ? RETIRED_RECORDING_ON_FAILURE_MESSAGE
+          : RETIRED_RECORDING_DEFAULT_MESSAGE,
+    })
+  }
+
   if (
     isPlainObject(value.services) &&
     isPlainObject(value.services.accessibility) &&
@@ -322,6 +370,33 @@ export const retiredStepKeyScan = z.any().superRefine((value, ctx) => {
       params: { retired: true },
       path: [key],
       message,
+    })
+  }
+})
+
+// Pre-stage for a test's root, for the same strict-parse reason as above.
+export const retiredTestKeyScan = z.any().superRefine((value, ctx) => {
+  if (!isPlainObject(value) || !Object.hasOwn(value, 'meta')) return
+  const meta = value.meta
+  let named = 0
+  if (isPlainObject(meta)) {
+    for (const key of Object.keys(meta)) {
+      if (!Object.hasOwn(RETIRED_META_KEY_MESSAGES, key)) continue
+      named++
+      ctx.addIssue({
+        code: 'custom',
+        params: { retired: true },
+        path: ['meta', key],
+        message: RETIRED_META_KEY_MESSAGES[key](meta[key]),
+      })
+    }
+  }
+  if (named === 0) {
+    ctx.addIssue({
+      code: 'custom',
+      params: { retired: true },
+      path: ['meta'],
+      message: RETIRED_META_BLOCK_MESSAGE,
     })
   }
 })

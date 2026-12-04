@@ -48,10 +48,9 @@ export default {
   'editor.yaml.use.mobile': 'Comportamento do estado do aplicativo móvel nativo',
   'editor.yaml.use.mobile.appState':
     'Preservar ou redefinir os dados do aplicativo nas execuções de aplicativos móveis nativos',
-  'editor.yaml.meta': 'Metadados do teste',
-  'editor.yaml.meta.timeout': 'Substituição do tempo limite no nível do teste (ex.: "1m", "5m")',
-  'editor.yaml.meta.retries': 'Número de novas tentativas em caso de falha',
-  'editor.yaml.meta.record': 'Ativar a gravação de vídeo',
+  'editor.yaml.use.retries':
+    'Quantas novas tentativas uma execução com falha recebe: um número inteiro, 0 ou mais',
+  'editor.yaml.use.video': 'Quais testes mantêm o vídeo da sessão: always, on-failure ou never',
   'editor.yaml.matrix': 'Expansão de matriz para executar o teste em várias configurações',
   'editor.yaml.matrix.dimensions':
     'Listas nomeadas de dimensões para o produto cartesiano (ex.: { browser: ["chromium", "firefox"] })',
@@ -168,7 +167,10 @@ export default {
   'editor.settings.execution': 'Execução',
   'editor.settings.parallel': 'Paralelo',
   'editor.settings.retries': 'Novas tentativas',
-  'editor.settings.record': 'Gravar',
+  'editor.settings.video': 'Vídeo',
+  'editor.settings.video.always': 'Todos os testes',
+  'editor.settings.video.onFailure': 'Testes não aprovados',
+  'editor.settings.video.never': 'Nenhum teste',
   'editor.steps.cancelling': 'Cancelando',
   'editor.steps.timeoutSummary': 'TEMPO LIMITE: {{timeout}}',
   'editor.steps.subAction': 'Subação {{number}}',

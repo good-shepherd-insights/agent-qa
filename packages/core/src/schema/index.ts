@@ -42,7 +42,6 @@ export {
   McpConfigSchema,
   CacheConfigSchema,
   LoggingConfigSchema,
-  RecordingConfigSchema,
   AccessibilityConfigSchema,
   AuthStateConfigSchema,
   LOOPBACK_HOSTS,
@@ -63,7 +62,6 @@ export { configShapeScan } from './config-shape-scan.js'
 export {
   CaptureConfigSchema,
   TestStepSchema,
-  TestMetaSchema,
   TestDefinitionSchema,
 } from './test-schema.js'
 

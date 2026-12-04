@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { dirname, isAbsolute, resolve } from 'node:path'
 import { detectExecutionContext } from '@vostride/agent-qa-safety-local'
 import { guardToolOutput } from '@vostride/agent-qa-model'
+import type { CtrlSession } from '@vostride/agent-qa-ctrl'
 import type { TokenAccounting } from '@vostride/agent-qa-model'
 import type {
   ModelCapabilities,
@@ -563,7 +564,6 @@ export function toMemberTest(test: any, filePath: string): MemberTest {
     url: test.url as string | undefined,
     context: test.context as string | undefined,
     steps: test.steps as Array<string | MemberStepSpec>,
-    meta: test.meta as MemberTest['meta'],
   }
 }
 
@@ -571,6 +571,8 @@ export function toMemberTest(test: any, filePath: string): MemberTest {
 export interface BuildMemberRunConfigInput {
   // loop host impls
   adapter: PlatformAdapter
+  // Built once per adapter by the caller and handed to every member, so ids never repeat.
+  session: CtrlSession
   planner: Planner
   verifier: Verifier
   cache?: ActionPlanCache
@@ -628,6 +630,7 @@ export function buildMemberRunConfig(input: BuildMemberRunConfigInput): MemberRu
   const sandbox = input.sandboxOptions
   return {
     adapter: input.adapter,
+    session: input.session,
     planner: input.planner,
     verifier: input.verifier,
     cache: input.cache,

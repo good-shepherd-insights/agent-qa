@@ -8,6 +8,8 @@ export type {
   StorageStateReference,
   StorageStateBlob,
 } from './storage-state/port.js'
+export type { ActionResult } from './action-result.js'
+export type { AccessibilityViolation, ConsoleLogEntry, NetworkLogEntry } from './log-entries.js'
 export { buildScreenState, renderScreenTree, stampCaptureMode } from './screen-builder.js'
 export type {
   InterimNode,
@@ -26,6 +28,9 @@ export {
   wordTokens,
   strictMatch,
   tidyName,
+  BINDING_LANES,
+  proposeBinding,
+  sameRow,
 } from './grounding/index.js'
 export type {
   StatedTarget,
@@ -33,6 +38,8 @@ export type {
   StatedTargets,
   TargetIdentity,
   StrictMatchResult,
+  BindingLane,
+  BindingProposal,
 } from './grounding/index.js'
 export { requiresElementRef } from './grounding/gate.js'
 export {
@@ -124,6 +131,24 @@ export {
   withAbort,
 } from './abort.js'
 export type { AgentAbortScope, AgentTimeoutAbortReason } from './abort.js'
+export { createCtrlSession } from './session/session.js'
+export type { CtrlSession } from './session/session.js'
+export type {
+  CtrlStatus,
+  CtrlDecider,
+  CtrlVerification,
+  CtrlRefusalReason,
+  CtrlDispatchResult,
+  CtrlDispatchContext,
+  CtrlAssertRecorder,
+  CtrlWorkingMemorySink,
+  CtrlActionMeter,
+  CtrlObserveOptions,
+  CtrlObservation,
+  CtrlStaleBinding,
+  CtrlStaleBindingReason,
+  CtrlStaleBindingResult,
+} from './session/status.js'
 export {
   SecretStore,
   SecretRedactor,

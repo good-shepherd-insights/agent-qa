@@ -10,11 +10,13 @@ import {
   makePlanner,
   makeStepContext,
   makeVerifier,
+  makeLoopPorts,
+  type LoopTestPorts,
 } from './loop-harness.js'
 import type { FakeAdapterOptions } from './loop-harness.js'
 
-function ports(overrides: Partial<LoopPorts> & Pick<LoopPorts, 'adapter' | 'planner'>): LoopPorts {
-  return overrides
+function ports(overrides: LoopTestPorts): LoopPorts {
+  return makeLoopPorts(overrides)
 }
 
 describe('loop bounds', () => {
@@ -137,8 +139,8 @@ const THROWING_PORTS: ThrowingPort[] = [
     }),
   },
   {
-    port: "the adapter's observe that looks for a lost element again",
-    message: 'The page closed while the element was looked for again',
+    port: "the adapter's observe after a lost binding",
+    message: 'The page closed while it was observed after a lost binding',
     ports: (fail) => ports({
       adapter: observeFailingOnceExecuted(fail, {
         executeResults: [{

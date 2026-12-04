@@ -45,10 +45,9 @@ export default {
   'editor.yaml.use.mobile': 'Поведение состояния нативного мобильного приложения',
   'editor.yaml.use.mobile.appState':
     'Сохранять или сбрасывать данные приложения при запусках нативного мобильного приложения',
-  'editor.yaml.meta': 'Метаданные теста',
-  'editor.yaml.meta.timeout': 'Переопределение тайм-аута на уровне теста (например, "1m", "5m")',
-  'editor.yaml.meta.retries': 'Количество повторов при сбое',
-  'editor.yaml.meta.record': 'Включить запись видео',
+  'editor.yaml.use.retries': 'Сколько раз повторяется неудачный запуск: целое число, 0 или больше',
+  'editor.yaml.use.video':
+    'Какие тесты сохраняют видео своего сеанса: always, on-failure или never',
   'editor.yaml.matrix': 'Матричное расширение для запуска теста в нескольких конфигурациях',
   'editor.yaml.matrix.dimensions':
     'Именованные массивы измерений для декартова произведения (например, { browser: ["chromium", "firefox"] })',
@@ -167,7 +166,10 @@ export default {
   'editor.settings.execution': 'Выполнение',
   'editor.settings.parallel': 'Параллельно',
   'editor.settings.retries': 'Повторы',
-  'editor.settings.record': 'Запись',
+  'editor.settings.video': 'Видео',
+  'editor.settings.video.always': 'Все тесты',
+  'editor.settings.video.onFailure': 'Непройденные тесты',
+  'editor.settings.video.never': 'Ни один тест',
   'editor.steps.cancelling': 'Отменяется',
   'editor.steps.timeoutSummary': 'ТАЙМ-АУТ: {{timeout}}',
   'editor.steps.subAction': 'Вложенное действие {{number}}',

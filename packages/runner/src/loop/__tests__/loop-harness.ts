@@ -2,13 +2,17 @@
 import type { LanguageModel, LanguageModelUsage, ModelMessage } from 'ai'
 import type { ScreenState } from '@vostride/agent-qa-schema'
 import type { PlatformAdapter, Action, ActionResult } from '@vostride/agent-qa-ctrl/adapter'
+import { createCtrlSession, type CtrlSession } from '@vostride/agent-qa-ctrl'
 import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
 import type {
+  LoopPorts,
   TokenAccounting,
   RunnerDegradeOptions,
   RunnerDegradeOutcome,
 } from '../ports.js'
 import type { ActionPlan, PlanResult, Planner, StepContext, Verifier } from '../types.js'
+import { DEFAULT_LOOP_SETTLE_POLICY } from '../settle-policy.js'
+import type { MemberRunConfig } from '../../run/member-runner.js'
 import { toVerificationResult } from '../../testing/condition-verdicts.js'
 import type { ScriptedVerdict } from '../../testing/condition-verdicts.js'
 
@@ -71,6 +75,44 @@ export function makeAdapter(options?: FakeAdapterOptions): PlatformAdapter {
   }
   if (options?.screenshot) adapter.screenshot = options.screenshot
   return adapter
+}
+
+export type LoopTestPorts = Partial<LoopPorts> & Pick<LoopPorts, 'planner'> & {
+  adapter: PlatformAdapter
+}
+
+const builtSessions = new WeakSet<CtrlSession>()
+
+// Every runner test builds the loop's ports here, so a change to what the loop takes lands once.
+// A session the test built is kept; otherwise the session is over the adapter named last, and
+// built ports handed back with no adapter keep theirs. The result names no adapter.
+export function makeLoopPorts(input: LoopTestPorts | LoopPorts): LoopPorts {
+  const { adapter, ...rest } = input as Partial<LoopTestPorts>
+  const carried = input.session
+  let session: CtrlSession
+  if (carried !== undefined && !builtSessions.has(carried)) {
+    session = carried
+  } else if (adapter !== undefined) {
+    session = createCtrlSession(adapter)
+    builtSessions.add(session)
+  } else if (carried !== undefined) {
+    session = carried
+  } else {
+    throw new Error('The loop ports name no adapter and carry no session')
+  }
+  return {
+    ...rest,
+    planner: input.planner,
+    session,
+    settlePolicy: input.settlePolicy ?? DEFAULT_LOOP_SETTLE_POLICY,
+  }
+}
+
+// A member config's session is over the adapter the config holds when this is called.
+export function withCtrlSession(
+  config: Omit<MemberRunConfig, 'session'> & { session?: CtrlSession },
+): MemberRunConfig {
+  return { ...config, session: createCtrlSession(config.adapter) }
 }
 
 export function makePlanner(plans?: ActionPlan[]): Planner {

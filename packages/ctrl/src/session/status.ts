@@ -1,0 +1,117 @@
+import type {
+  BindingOutcome,
+  OperationEvidence,
+  ScreenState,
+  WorkingMemoryEntry,
+} from '@vostride/agent-qa-schema'
+
+import type { ActionResult } from '../action-result.js'
+import type { AssertValueResult } from '../compound/assert-value.js'
+import type { UniqueValueGenerator } from '../compound/dispatch-mint.js'
+import type { BindingProposal } from '../grounding/binding-proposal.js'
+import type { SecretRedactorPort, SecretResolver } from '../secrets.js'
+import type { StorageStatePort } from '../storage-state/port.js'
+
+// `refused`: nothing was sent. `failed`: input was attempted and went wrong. Never `passed`.
+export type CtrlStatus = 'dispatched' | 'no-op' | 'refused' | 'failed' | 'outcome-unknown'
+
+export type CtrlDecider = 'caller' | 'agent-qa-loop'
+
+export type CtrlVerification = 'none' | 'verifier'
+
+export type CtrlRefusalReason =
+  | BindingOutcome
+  | 'literal-secret-marker'
+  | 'unresolved-secret'
+  | 'upload-path-unresolved'
+  | 'storage-state-unavailable'
+  | 'storage-state-not-found'
+  | 'fill-refused'
+  | 'shell-unavailable'
+  | 'verb-not-on-platform'
+  | 'unknown-verb'
+  | 'loop-only-verb'
+
+interface CtrlDispatchFacts {
+  decidedBy: CtrlDecider
+  verification: CtrlVerification
+  result: ActionResult
+  error?: string
+  // Typed and masked; `result` holds no raw download or clipboard key.
+  operationEvidence?: OperationEvidence
+}
+
+export type CtrlStaleBindingReason = 'binding-lost' | 'binding-changed' | 'ref-unresolved'
+
+export interface CtrlStaleBinding {
+  observation: CtrlObservation
+  proposal: BindingProposal
+}
+
+export type CtrlDispatchResult =
+  | (CtrlDispatchFacts & { status: Exclude<CtrlStatus, 'refused'> })
+  | (CtrlDispatchFacts & {
+      status: 'refused'
+      reason: Exclude<CtrlRefusalReason, CtrlStaleBindingReason>
+    })
+  | (CtrlDispatchFacts & {
+      status: 'refused'
+      reason: CtrlStaleBindingReason
+      staleBinding: CtrlStaleBinding
+    })
+
+export type CtrlStaleBindingResult = Extract<CtrlDispatchResult, { staleBinding: CtrlStaleBinding }>
+
+export interface CtrlObserveOptions {
+  // Absent, the adapter is observed once.
+  settle?: { maxPolls: number; intervalMs: number }
+  // Taken after the last observe, when the adapter can.
+  screenshot?: boolean
+  // performance.now() basis; absent or 0 means no deadline.
+  deadline?: number
+  signal?: AbortSignal
+}
+
+export interface CtrlObservation {
+  id: string
+  state: ScreenState
+  hash: string
+  settled: boolean
+  screenshot?: Buffer
+}
+
+export interface CtrlAssertRecorder {
+  recordAssertOutcome(outcome: AssertValueResult): void
+}
+
+export interface CtrlWorkingMemorySink {
+  capture(entries: readonly WorkingMemoryEntry[], ctx?: { test?: number; step?: number }): void
+}
+
+export interface CtrlActionMeter {
+  tryDebitAction(): boolean
+}
+
+export interface CtrlDispatchContext {
+  decidedBy: CtrlDecider
+  // performance.now() basis; absent or 0 means no deadline.
+  deadline?: number
+  signal?: AbortSignal
+  secretStore?: SecretResolver
+  secretRedactor?: SecretRedactorPort
+  onSetVariable?: (name: string, value: string) => void
+  resolveUploadPath?: (rawPath: string) => string
+  recorder?: CtrlAssertRecorder
+  uniqueValueGenerator?: UniqueValueGenerator
+  // actionIndex is the sub-action's index in its step.
+  workingMemory?: { sink: CtrlWorkingMemorySink; actionIndex: number }
+  // Absent, a storage-state action is refused.
+  storageState?: StorageStatePort
+  // The settled screen the desired state is judged on; absent, it is not judged.
+  screen?: ScreenState
+  // Absent, nothing is debited.
+  meter?: CtrlActionMeter
+  // How to observe after a lost or changed binding; absent, the screen is observed once with no
+  // screenshot.
+  staleBindingObserve?: { settle?: { maxPolls: number; intervalMs: number }; screenshot?: boolean }
+}

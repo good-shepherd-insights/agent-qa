@@ -10,6 +10,7 @@ import type { HookExecutorPort } from '../ports.js'
 import type { HookDefinition } from '../../hooks/types.js'
 import { runMemberTest } from '../member-runner.js'
 import type { MemberRunConfig, MemberTest } from '../member-runner.js'
+import { withCtrlSession } from '../../loop/__tests__/loop-harness.js'
 
 const fakeModel = {} as unknown as LanguageModel
 const VALID_HOOK_ID = 'h_amber-birch-coral-delta-ember-falcon-garden-harbor-island-jungle'
@@ -116,7 +117,7 @@ function recordingExecuteStep(results: StepResult[] | ((call: number) => StepRes
 
 function baseConfig(overrides: Partial<MemberRunConfig> = {}): MemberRunConfig {
   const sink = makeSink()
-  return {
+  return withCtrlSession({
     adapter: makeAdapter(),
     planner: { async plan() { return { plan: { reasoning: '', action: { type: 'click' }, confidence: 1, stepComplete: true } } } },
     plannerModel: fakeModel,
@@ -125,7 +126,7 @@ function baseConfig(overrides: Partial<MemberRunConfig> = {}): MemberRunConfig {
     testIndex: 0,
     abortSignal: new AbortController().signal,
     ...overrides,
-  }
+  })
 }
 
 function member(overrides: Partial<MemberTest> = {}): MemberTest {
@@ -213,8 +214,8 @@ describe('runMemberTest — retry loop', () => {
       call < 2 ? stepResult({ status: 'failed', error: 'boom' }) : stepResult({ status: 'passed' }),
     )
     const result = await runMemberTest(
-      member({ steps: ['Click OK'], meta: { retries: 2 } }),
-      baseConfig({ sink: sink.sink, executeStep: rec.fn }),
+      member({ steps: ['Click OK'] }),
+      baseConfig({ retries: 2, sink: sink.sink, executeStep: rec.fn }),
     )
     expect(result.status).toBe('passed')
     expect(result.retryCount).toBe(2)
@@ -229,8 +230,8 @@ describe('runMemberTest — retry loop', () => {
     const sink = makeSink()
     const rec = recordingExecuteStep([stepResult({ status: 'failed', error: 'nope' })])
     const result = await runMemberTest(
-      member({ steps: ['Click OK'], meta: { retries: 1 } }),
-      baseConfig({ sink: sink.sink, executeStep: rec.fn }),
+      member({ steps: ['Click OK'] }),
+      baseConfig({ retries: 1, sink: sink.sink, executeStep: rec.fn }),
     )
     expect(result.status).toBe('failed')
     expect(result.retryCount).toBe(1)
@@ -250,8 +251,8 @@ describe('runMemberTest — timeout & cancellation', () => {
       return stepResult()
     }
     const result = await runMemberTest(
-      member({ steps: ['first', 'second'], meta: { timeout: 5 } }),
-      baseConfig({ executeStep: slowFirst }),
+      member({ steps: ['first', 'second'] }),
+      baseConfig({ timeouts: { test: 5 }, executeStep: slowFirst }),
     )
     expect(result.status).toBe('failed')
     expect(result.steps.some(s => (s.error ?? '').includes('timed out'))).toBe(true)

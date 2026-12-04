@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   PROCEDURE_BODY_SCHEMA_VERSION,
   asRecordId,
@@ -22,10 +22,16 @@ import type { ActionPlan, Planner, Verifier } from '../types.js'
 import { scriptedVerification, toVerificationResult } from '../../testing/condition-verdicts.js'
 import type { ScriptedVerdict } from '../../testing/condition-verdicts.js'
 import { noCautions, servedBrief } from './fixtures/served-trace.js'
-import { makeActionPlan, makeAdapter, makeStepContext } from './loop-harness.js'
+import {
+  makeActionPlan,
+  makeAdapter,
+  makeStepContext,
+  makeLoopPorts,
+  type LoopTestPorts,
+} from './loop-harness.js'
 
-function ports(overrides: Partial<LoopPorts> & Pick<LoopPorts, 'adapter' | 'planner'>): LoopPorts {
-  return overrides
+function ports(overrides: LoopTestPorts): LoopPorts {
+  return makeLoopPorts(overrides)
 }
 
 function scriptedPlanner(plans: ActionPlan[]): Planner & { calls: number } {
@@ -439,17 +445,17 @@ describe('every action path is counted against the action limit', () => {
     })
   })
 
-  it('heal re-execution is a second debit in the same iteration', async () => {
+  it('a ref miss debits the failed send, and the re-issued action after one planning turn', async () => {
     const adapter = scriptedAdapter([{ success: false, error: UNKNOWN_REF }, { success: true }])
     const planner = scriptedPlanner([makeActionPlan({ stepComplete: true })])
     const result = await executeStep('Click Log in', ports({ adapter, planner, plannerConfig: limits(5) }), makeStepContext())
     expect(result.status).toBe('passed')
-    expect(planner.calls).toBe(1)
+    expect(planner.calls).toBe(2)
     expect(adapter.executed).toHaveLength(2)
-    expect(result.evidence?.limitUsage).toMatchObject({ actionsUsed: 2, planningCallsUsed: 1 })
+    expect(result.evidence?.limitUsage).toMatchObject({ actionsUsed: 2, planningCallsUsed: 2 })
   })
 
-  it('a heal the limit refuses is skipped and the step stops at the next loop top', async () => {
+  it('a ref miss at the action limit stops at the next loop top with nothing sent again', async () => {
     const adapter = scriptedAdapter([{ success: false, error: UNKNOWN_REF }, { success: true }])
     const planner = scriptedPlanner([makeActionPlan({ stepComplete: true })])
     const result = await executeStep('Click Log in', ports({ adapter, planner, plannerConfig: limits(1) }), makeStepContext())
@@ -459,19 +465,29 @@ describe('every action path is counted against the action limit', () => {
     expect(result.evidence?.subActions[0]?.result.success).toBe(false)
   })
 
-  it('a gate-forced cache error is not debited', async () => {
+  it("the gate's ref miss on a cached replay is not debited and goes to one planning turn", async () => {
     const noRefMap = (): ScreenState => ({ ...makeScreenState(), refMap: {} })
     const adapter = scriptedAdapter([{ success: true }], noRefMap)
-    const planner = scriptedPlanner([makeActionPlan()])
+    const planner = {
+      calls: 0,
+      async plan(_step: string, screen: ScreenState) {
+        planner.calls++
+        const logIn = screen.elements.find((element) => element.name === 'Log in')!
+        return { plan: makeActionPlan({ action: { type: 'click', ref: logIn.ref } }) }
+      },
+    }
+    const invalidate = vi.fn(async () => {})
+    const cache: ActionPlanCache = { ...alwaysCache(CACHED_LOGIN), invalidate }
     const result = await executeStep(
       'Click Log in',
-      ports({ adapter, planner, cache: alwaysCache(CACHED_LOGIN), plannerConfig: limits(5) }),
+      ports({ adapter, planner, cache, plannerConfig: limits(5) }),
       makeStepContext(),
     )
     expect(result.status).toBe('passed')
-    expect(planner.calls).toBe(0)
+    expect(planner.calls).toBe(1)
     expect(adapter.executed).toHaveLength(1)
-    expect(result.evidence?.limitUsage?.actionsUsed).toBe(adapter.executed.length)
+    expect(result.evidence?.limitUsage?.actionsUsed).toBe(1)
+    expect(invalidate).not.toHaveBeenCalled()
   })
 
   it('verifier and judge calls are recorded and not debited', async () => {
@@ -515,7 +531,7 @@ describe('every action path is counted against the action limit', () => {
     ])
   })
 
-  it('usage is monotonic across heal, cache and recovery', async () => {
+  it('usage is monotonic across a ref miss, cache and recovery', async () => {
     const snapshots: StepLimitUsage[] = []
     let gets = 0
     const cache: ActionPlanCache = {
@@ -536,7 +552,7 @@ describe('every action path is counted against the action limit', () => {
     const result = await executeStep('Log in', ports({ adapter, planner, verifier, cache, plannerConfig: limits(10) }), makeStepContext())
     expect(result.status).toBe('passed')
     snapshots.push(result.evidence!.limitUsage!)
-    expect(snapshots.map((s) => s.actionsUsed)).toEqual([1, 3, 4])
+    expect(snapshots.map((s) => s.actionsUsed)).toEqual([1, 2, 3])
     for (let i = 1; i < snapshots.length; i++) {
       for (const key of ['actionsUsed', 'planningCallsUsed', 'verifierCalls', 'judgeCalls'] as const) {
         expect(snapshots[i][key]).toBeGreaterThanOrEqual(snapshots[i - 1][key])

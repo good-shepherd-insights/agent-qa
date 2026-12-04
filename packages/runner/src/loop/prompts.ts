@@ -9,7 +9,7 @@ import {
 } from '@vostride/agent-qa-schema'
 import { wrapAppObservedData } from '@vostride/agent-qa-safety'
 import type { ModelMessage, SystemModelMessage } from 'ai'
-import type { Action } from '@vostride/agent-qa-ctrl/adapter'
+import type { Action } from '@vostride/agent-qa-schema'
 import type { StepContext, AssertionInput, ExtractorInput, VerifierAuthorContext } from './types.js'
 import type { CitationSources } from './requested-conditions.js'
 import { renderControlLimits } from './condition-guards.js'
@@ -265,8 +265,8 @@ function appendBulkCompletionPredicate(parts: string[], context: StepContext): v
   parts.push('Re-evaluate this predicate against the current observation each turn, and cite the positive evidence that it holds before setting stepComplete.')
 }
 
-// A skipped tap sent no input, so it is neither a tick nor a cross.
-const HISTORY_GLYPHS = { success: '✓', failure: '✗', 'no-input': '–' } as const
+// A skipped tap and a refusal sent no input, so neither is a tick or a cross.
+const HISTORY_GLYPHS = { success: '✓', failure: '✗', 'no-input': '–', refused: '⊘' } as const
 
 function appendSubActionHistory(parts: string[], context: StepContext): void {
   if (!context.subActionHistory || context.subActionHistory.length === 0) return
@@ -278,6 +278,7 @@ function appendSubActionHistory(parts: string[], context: StepContext): void {
   for (const sub of history) {
     let suffix = ''
     if (sub.result === 'failure') suffix = ` — FAILED: ${sub.error?.slice(0, 120)}`
+    else if (sub.result === 'refused') suffix = ` — REFUSED (nothing was sent): ${sub.error?.slice(0, 120)}`
     else if (sub.verifierRejection) suffix = ` — step NOT complete: ${sub.verifierRejection?.slice(0, 120)}`
     const reason = sub.reasoning ? ` (${sub.reasoning})` : ''
     subHistoryParts.push(`  ${HISTORY_GLYPHS[sub.result]} ${sub.action}${reason}${suffix}`)
@@ -401,6 +402,12 @@ function appendFailureContext(parts: string[], context: StepContext): void {
   parts.push(context.failureContext)
   parts.push('')
   parts.push('Adapt your strategy based on the failure above. Try a different element, selector, or approach.')
+}
+
+function appendStaleBinding(parts: string[], context: StepContext): void {
+  if (!context.staleBinding) return
+  parts.push('')
+  parts.push(context.staleBinding)
 }
 
 function appendPromptNote(parts: string[], promptNote?: string): void {
@@ -572,6 +579,7 @@ export function composeTurnMessages(
   pushText((parts) => appendPreviousSteps(parts, context))
   pushText((parts) => appendSubActionHistory(parts, context))
   pushText((parts) => appendFailureContext(parts, context))
+  pushText((parts) => appendStaleBinding(parts, context))
   pushText((parts) => appendWorkingMemory(parts, context))
 
   // Per-turn content, never the cached tiers; trim-eligible, before the pinned pair.

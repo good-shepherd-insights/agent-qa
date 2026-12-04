@@ -648,7 +648,6 @@ function makeTest(overrides: Record<string, unknown> = {}) {
     name: 'Test One',
     target: 'test-app',
     steps: ['Click login'],
-    meta: { tags: ['smoke', 'auth'], suite: 'authentication' },
     ...overrides,
   }
 }
@@ -658,7 +657,6 @@ function makeTest2(overrides: Record<string, unknown> = {}) {
     name: 'Test Two',
     target: 'test-app',
     steps: ['Click register'],
-    meta: { tags: ['regression'], suite: 'checkout' },
     ...overrides,
   }
 }
@@ -785,6 +783,12 @@ afterAll(async () => {
   await Promise.all(['agent-qa-run-notice-junit.xml', 'agent-qa-selection-junit.xml']
     .map((file) => rm(join(tmpdir(), file), { force: true })))
 })
+
+// The runner hands a passed result to the run config's afterPass step and returns what it gives back.
+function mockPassedMemberRun(result: Record<string, unknown>) {
+  mockRunMemberTest.mockImplementation(async (_member: unknown, config: { afterPass?: (passed: unknown) => unknown }) =>
+    config.afterPass ? config.afterPass(result) : result)
+}
 
 async function runCommand(...args: string[]) {
   return runCommandWithGlobalArgs([], ...args)
@@ -1446,7 +1450,7 @@ describe('run command — auth state consumption', () => {
         variables: {},
       }]]),
     })
-    mockRunMemberTest.mockResolvedValue({
+    mockPassedMemberRun({
       name: 'Test One',
       filePath: 'tests/auth.yaml',
       status: 'passed',
@@ -1528,7 +1532,7 @@ describe('run command — auth state consumption', () => {
       tests: [makeTest({ use: { authState: { name: 'admin', load: false, capture: true } } })],
       errors: [],
     })
-    mockRunMemberTest.mockResolvedValue({
+    mockPassedMemberRun({
       name: 'Test One',
       filePath: 'tests/auth.yaml',
       status: 'passed',
@@ -1549,7 +1553,7 @@ describe('run command — auth state consumption', () => {
       tests: [makeTest({ use: { authState: { name: 'admin', load: false, capture: true } } })],
       errors: [],
     })
-    mockRunMemberTest.mockResolvedValue({
+    mockPassedMemberRun({
       name: 'Test One',
       filePath: 'tests/auth.yaml',
       status: 'passed',
@@ -3401,7 +3405,7 @@ describe('run command — recording staging root', () => {
     mockResolveConfig.mockResolvedValue(cfg)
     mockGlob.mockResolvedValue(['tests/a.yaml'])
     mockParseAllTests.mockResolvedValue({
-      tests: [makeTest({ meta: { tags: ['smoke'], record: true } })],
+      tests: [makeTest()],
       errors: [],
     })
     mockRunMemberTest.mockResolvedValue({
@@ -3438,7 +3442,7 @@ describe('run command — recording staging root', () => {
       errors: [],
     })
 
-    await runCommandWithGlobalArgs(['--config', configPath], '--record', suitePath)
+    await runCommandWithGlobalArgs(['--config', configPath], suitePath)
 
     expect(mockWebAdapterSetup.mock.calls[0][0].recording).toEqual(expect.objectContaining({
       videoDir: resolve(rootDir, '.agent-qa', 'recording-staging'),
@@ -3451,7 +3455,7 @@ describe('run command — recording staging root', () => {
     mockResolveConfig.mockResolvedValue(cfg)
     mockGlob.mockResolvedValue(['tests/a.yaml'])
     mockParseAllTests.mockResolvedValue({
-      tests: [makeTest({ meta: { tags: ['smoke'], record: true } })],
+      tests: [makeTest()],
       errors: [],
     })
     mockRunMemberTest.mockResolvedValue({
@@ -3476,10 +3480,11 @@ describe('run command — recording staging root', () => {
   it('stages per-test recording overrides beside runs in dashboard mode', async () => {
     const cfg = defaultConfig()
     cfg.services.dashboard = { dbPath: '.agent-qa/runs.db', artifactsDir: 'dashboard-artifacts' } as any
+    Object.assign(cfg.use, { video: 'never' })
     mockResolveConfig.mockResolvedValue(cfg)
     mockGlob.mockResolvedValue(['tests/a.yaml'])
     mockParseAllTests.mockResolvedValue({
-      tests: [makeTest({ meta: { tags: ['smoke'], record: true } })],
+      tests: [makeTest({ use: { video: 'always' } })],
       errors: [],
     })
     mockRunMemberTest.mockResolvedValue({

@@ -3,7 +3,7 @@
 import type { LanguageModel } from 'ai'
 import type { StepModelScopeFactory, StepModelScopeKey } from './ports.js'
 import { computeToolSchemaDigest, RecordingEntrySchema } from '@vostride/agent-qa-schema'
-import type { DeclaredModelProfile, RecordingEntry } from '@vostride/agent-qa-schema'
+import type { DeclaredModelProfile, RecordingEntry, VideoMode } from '@vostride/agent-qa-schema'
 import type {
   Action,
   ActionResult,
@@ -29,6 +29,7 @@ import type { ActionPlanCache } from '../cache/port.js'
 import type { StorageStatePort } from '@vostride/agent-qa-ctrl'
 import type { KnowledgeHintReader } from '../knowledge-hint-reader.js'
 import type { UniqueValueGenerator } from '@vostride/agent-qa-ctrl'
+import type { CtrlSession } from '@vostride/agent-qa-ctrl'
 import type {
   ExtractionMethod,
   Planner,
@@ -43,10 +44,12 @@ import { VariableStore } from '../variables/store.js'
 import { interpolateVariables, interpolateVariablesWithProvenance, findUnresolvedTemplates } from '../variables/interpolate.js'
 import { createExtractor } from '../variables/extractor.js'
 import { CANCELLED_MESSAGE, executeStep as defaultExecuteStep } from '../loop/index.js'
+import { DEFAULT_LOOP_SETTLE_POLICY } from '../loop/settle-policy.js'
 import { withAbort, createTimeoutAbortReason, getTimeoutAbortReason } from '@vostride/agent-qa-ctrl'
 import { redactSecretValue } from '@vostride/agent-qa-ctrl'
 import { parseHookInline, stripHookInline, parseRunJSInline, parseAppiumInline } from './inline-steps.js'
 import { generateFailureSummary } from './failure-summary.js'
+import { deriveMemberOutcome } from './verdict.js'
 import { describeBoundSurface } from '../tools/builder.js'
 import { defaultRegistry } from '../tools/index.js'
 import { createStepReadFinalizer } from './step-read-finalization.js'
@@ -93,7 +96,6 @@ export interface MemberTest {
   url?: string
   context?: string
   steps: Array<string | MemberStepSpec>
-  meta?: { timeout?: number; retries?: number; [key: string]: unknown }
 }
 
 /** The injected runJS handler; the CLI owns page.evaluate and platform checks. */
@@ -127,7 +129,10 @@ export type FailureScreenshotWriter = (
  */
 export interface MemberRunConfig {
   // --- loop host impls (assembled into LoopPorts) ---
+  // The member runner's own calls use it; the loop reaches it only through the session.
   adapter: PlatformAdapter
+  // Built by the caller once per adapter, never here: a member runs once per test.
+  session: CtrlSession
   planner: Planner
   verifier?: Verifier
   cache?: ActionPlanCache
@@ -196,7 +201,7 @@ export interface MemberRunConfig {
 
   // --- run config ---
   captureScreenshots?: boolean
-  recording?: { enabled: boolean; keepFailuresOnly?: boolean }
+  video?: VideoMode
   accessibility?: {
     enabled: boolean
     standard?: 'wcag2a' | 'wcag2aa' | 'wcag2aaa'
@@ -206,6 +211,9 @@ export interface MemberRunConfig {
     exclude?: string[]
   }
   timeouts?: { step?: number; test?: number; navigation?: number }
+  retries?: number
+  // Runs once a test has passed, before its video is settled. The result it returns is the member's.
+  afterPass?: (result: TestResult) => Promise<TestResult>
   plannerConfig?: PlannerConfig
   logger?: LoopLogger
   logCapture?: { console?: boolean; network?: boolean }
@@ -237,7 +245,7 @@ type StartedRecording =
   | RecordingEntry
 
 async function startAttemptRecording(config: MemberRunConfig): Promise<StartedRecording> {
-  if (!config.recording?.enabled) return { state: 'absent', reason: 'not-captured' }
+  if (!config.video || config.video === 'never') return { state: 'absent', reason: 'not-captured' }
   const capability = config.adapter.recording
   if (!capability) return { state: 'absent', reason: 'unsupported' }
   try {
@@ -405,7 +413,7 @@ async function runMemberAttempt(
   }
 
   let testFailed = false
-  const testTimeout = (member.meta?.timeout as number | undefined) ?? config.timeouts?.test
+  const testTimeout = config.timeouts?.test
   const testDeadline = testTimeout ? startTime + testTimeout : 0
   const testAbortController = new AbortController()
   const testDeadlineTimer = testTimeout
@@ -764,7 +772,7 @@ async function runMemberAttempt(
     }
 
     const ports: LoopPorts = {
-      adapter: config.adapter,
+      session: config.session,
       ...(startedRecording.state === 'started' && startedRecording.zeroMs !== undefined
         ? { recordingZeroMs: startedRecording.zeroMs } : {}),
       planner: modelScope?.planner ?? config.planner,
@@ -788,6 +796,7 @@ async function runMemberAttempt(
       guardBlob: config.guardBlob,
       plannerConfig: config.plannerConfig,
       stepTimeout,
+      settlePolicy: DEFAULT_LOOP_SETTLE_POLICY,
       logger: config.logger,
       logCapture: config.logCapture,
       vision: config.vision,
@@ -1065,7 +1074,6 @@ async function runMemberAttempt(
     status: cancelled ? 'cancelled' : isDisconnected || testFailed ? 'failed' : 'passed',
     steps,
     duration: performance.now() - startTime,
-    metadata: member.meta as Record<string, unknown> | undefined,
     failureSummary: failureSummary || undefined,
   } }
 }
@@ -1089,7 +1097,7 @@ export async function runMemberTest(
       : {}),
     toolSchemaDigest,
   })
-  const maxRetries = (member.meta?.retries as number | undefined) ?? 0
+  const maxRetries = config.retries ?? 0
   let lastResult: TestResult | undefined
   let firstFailedAttempt: TestResult['firstFailedAttempt']
   let previousFailureSummary: string | undefined
@@ -1105,12 +1113,20 @@ export async function runMemberTest(
       })
     }
     const rerunContext: RerunContext | undefined = attempt > 0 ? { attempt, previousFailureSummary } : undefined
-    const { result, recording } = await runMemberAttempt(member, config, toolSchemaDigest, rerunContext)
-    const willRetry = result.status !== 'passed' && attempt < maxRetries
+    const { result: attemptResult, recording } =
+      await runMemberAttempt(member, config, toolSchemaDigest, rerunContext)
+    const passedAttempt = attemptResult.status === 'passed'
+    const result = passedAttempt && config.afterPass
+      ? await config.afterPass(attemptResult)
+      : attemptResult
+    // A test that passed is not run again when afterPass fails it.
+    const willRetry = !passedAttempt && attempt < maxRetries
+    // A healed test's status is passed, so on-failure reads the derived outcome.
+    const plainPass = deriveMemberOutcome(result) === 'passed'
     const entry = settleMemberRecording(recording, config,
-      willRetry || (config.recording?.keepFailuresOnly === true && result.status === 'passed'))
+      willRetry || (config.video === 'on-failure' && plainPass))
 
-    if (result.status === 'passed') {
+    if (passedAttempt) {
       return {
         ...result, recording: entry, duration: performance.now() - startTime, retryCount: attempt,
         ...(firstFailedAttempt !== undefined ? { firstFailedAttempt } : {}),

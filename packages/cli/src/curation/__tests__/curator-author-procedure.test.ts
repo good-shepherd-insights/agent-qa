@@ -16,6 +16,7 @@ import {
   type StepEvidence,
   type SubActionEvidence,
 } from '@vostride/agent-qa-schema'
+import { createCtrlSession } from '@vostride/agent-qa-agent-local'
 import {
   AUTHORED_CHECKPOINT_SCHEMA_VERSION,
   curationCandidatePayloadSchema,
@@ -28,12 +29,12 @@ import { createModel } from '@vostride/agent-qa-model'
 import type { ModelProfile, ResolvedModelAuth } from '@vostride/agent-qa-model'
 import {
   buildScreenState,
+  DEFAULT_LOOP_SETTLE_POLICY,
   executeStep,
   SecretRedactor,
   SecretStore,
   type Action as RunnerAction,
   type ActionPlan,
-  type ActionResult,
   type InterimNode,
   type PlatformAdapter,
   type StepContext,
@@ -1418,7 +1419,8 @@ describe('procedure names and row words as written', () => {
   })
 })
 
-// The evidence comes from real `executeStep` runs, so curation reads what the loop recorded.
+// The evidence comes from real `executeStep` runs, so curation reads what the loop recorded. The
+// healed step is stored evidence of an older run: the pair the heal sent is written by hand.
 describe("a healed action's procedure body", () => {
   const HEALED_PAGE = 'https://shop.example/editor'
 
@@ -1437,14 +1439,9 @@ describe("a healed action's procedure body", () => {
     }).state
   }
 
-  function shiftingAdapter(
-    prior: ScreenState,
-    fresh: ScreenState,
-    results: ActionResult[],
-  ): PlatformAdapter & { executed: RunnerAction[] } {
+  function shiftingAdapter(prior: ScreenState, fresh: ScreenState): PlatformAdapter {
     const executed: RunnerAction[] = []
     return {
-      executed,
       platform: 'android',
       async setup() {},
       async cleanup() {},
@@ -1452,18 +1449,9 @@ describe("a healed action's procedure body", () => {
         return executed.length === 0 ? prior : fresh
       },
       async execute(action: RunnerAction) {
-        const result = results[Math.min(executed.length, results.length - 1)]!
         executed.push(action)
-        return result
+        return { success: true }
       },
-    }
-  }
-
-  function bindingLost(ref: string): ActionResult {
-    return {
-      success: false,
-      error: `binding-lost: ref ${ref} — the observed element is no longer on the page; nothing was sent`,
-      metadata: { binding: { outcome: 'binding-lost', ref, inputSent: false } },
     }
   }
 
@@ -1500,22 +1488,27 @@ describe("a healed action's procedure body", () => {
     prior: InterimNode[]
     fresh: InterimNode[]
     action: ActionPlan['action']
-    lostRef: string
+    dispatched: SubActionEvidence['plannedAction']
   }) {
     const prior = healedScreen(input.prior)
     const fresh = healedScreen(input.fresh)
-    const healed = shiftingAdapter(prior, fresh, [bindingLost(input.lostRef), { success: true }])
     const step0 = await executeStep(
       'Use the healed control',
-      { adapter: healed, planner: scripted(input.action), plannerConfig: loopLimits },
+      {
+        session: createCtrlSession(shiftingAdapter(prior, fresh)),
+        settlePolicy: DEFAULT_LOOP_SETTLE_POLICY,
+        planner: scripted(input.action),
+        plannerConfig: loopLimits,
+      },
       stepContext('Use the healed control'),
     )
     const done = healedScreen([{ role: 'button', name: 'Done' }])
-    const plain = shiftingAdapter(done, done, [{ success: true }])
+    const plain = shiftingAdapter(done, done)
     const step1 = await executeStep(
       'Click Done',
       {
-        adapter: plain,
+        session: createCtrlSession(plain),
+        settlePolicy: DEFAULT_LOOP_SETTLE_POLICY,
         planner: scripted({ type: 'click', ref: 'e1', target: { role: 'button', name: 'Done' } }),
         plannerConfig: loopLimits,
       },
@@ -1523,6 +1516,11 @@ describe("a healed action's procedure body", () => {
     )
     expect(step0.status).toBe('passed')
     expect(step1.status).toBe('passed')
+    const planned = step0.evidence!.subActions.at(-1)!
+    const healed: SubActionEvidence = {
+      ...planned,
+      healedDispatch: { action: input.dispatched, stateBefore: fresh },
+    }
     const run: CompletedRunHandoff = {
       schemaVersion: CURRENT_HANDOFF_SCHEMA_VERSION,
       runId: asRunId('r-healed-body'),
@@ -1539,7 +1537,11 @@ describe("a healed action's procedure body", () => {
         testIndex: 0,
         outcome: 'passed',
         steps: [
-          { ...step0.evidence!, stepIndex: 0 },
+          {
+            ...step0.evidence!,
+            stepIndex: 0,
+            subActions: [...step0.evidence!.subActions.slice(0, -1), healed],
+          },
           { ...step1.evidence!, stepIndex: 1 },
         ],
         filePath: 'editor.spec.yaml',
@@ -1550,7 +1552,7 @@ describe("a healed action's procedure body", () => {
     )
     const seed = parseProcedureTrajectorySeed(target!.bodySeed)
     if (seed === undefined) throw new Error('expected a parseable healed seed')
-    return { healed, fresh, seed }
+    return { fresh, seed }
   }
 
   async function authoredBody(seed: ProcedureTrajectorySeed) {
@@ -1575,7 +1577,7 @@ describe("a healed action's procedure body", () => {
   }
 
   it('a healed click\'s procedure body names the clicked element', async () => {
-    const { healed, fresh, seed } = await healedRun({
+    const { fresh, seed } = await healedRun({
       prior: [
         { role: 'button', name: 'Delete' },
         { role: 'button', name: 'Save' },
@@ -1588,13 +1590,9 @@ describe("a healed action's procedure body", () => {
         { role: 'button', name: 'Cancel' },
       ],
       action: { type: 'click', ref: 'e2', target: { role: 'button', name: 'Save' } },
-      lostRef: 'e2',
+      dispatched: { type: 'click', ref: asRef('e3') },
     })
 
-    expect(healed.executed).toEqual([
-      { type: 'click', ref: 'e2' },
-      { type: 'click', ref: 'e3' },
-    ])
     const freshSave = fresh.elements.find((element) => element.name === 'Save')!
     const save = { role: 'button', nameNormalized: freshSave.nameNormalized, name: 'Save' }
     expect(seed.steps[0]?.action?.targets).toEqual({ ref: { ref: 'e3', ...save } })
@@ -1623,7 +1621,7 @@ describe("a healed action's procedure body", () => {
         toRef: 'e2',
         toTarget: { role: 'button', name: 'Drop A' },
       },
-      lostRef: 'e2',
+      dispatched: { type: 'drag', fromRef: asRef('e2'), toRef: asRef('e4') },
     })
 
     const seedTargets = seed.steps[0]?.action?.targets ?? {}

@@ -242,6 +242,9 @@ importers:
       '@vostride/agent-qa-agent':
         specifier: workspace:*
         version: link:../agent
+      '@vostride/agent-qa-ctrl':
+        specifier: workspace:*
+        version: link:../ctrl
       '@vostride/agent-qa-knowledge-local':
         specifier: workspace:*
         version: link:../knowledge-local
@@ -693,6 +696,9 @@ importers:
       '@vostride/agent-qa-core':
         specifier: workspace:*
         version: link:../core
+      '@vostride/agent-qa-ctrl':
+        specifier: workspace:*
+        version: link:../ctrl
       '@vostride/agent-qa-ids':
         specifier: workspace:*
         version: link:../ids
@@ -894,6 +900,9 @@ importers:
       '@vostride/agent-qa-arch':
         specifier: workspace:*
         version: link:../arch
+      '@vostride/agent-qa-ctrl':
+        specifier: workspace:*
+        version: link:../ctrl
       tsdown:
         specifier: ~0.23.4
         version: 0.23.4(@arethetypeswrong/core@0.18.5)(oxc-resolver@11.24.2)(publint@0.3.25)(typescript@7.0.2)
@@ -1200,6 +1209,9 @@ importers:
       '@vostride/agent-qa-arch':
         specifier: workspace:*
         version: link:../arch
+      '@vostride/agent-qa-ctrl':
+        specifier: workspace:*
+        version: link:../ctrl
       tsdown:
         specifier: ~0.23.4
         version: 0.23.4(@arethetypeswrong/core@0.18.5)(oxc-resolver@11.24.2)(publint@0.3.25)(typescript@7.0.2)

@@ -26,10 +26,12 @@ import {
   selectWebPlace,
   writeAuthStateFiles,
 } from '@vostride/agent-qa-core'
+import { createCtrlSession, type CtrlSession } from '@vostride/agent-qa-ctrl'
 import {
   VariableStore,
   interpolateVariables,
   findUnresolvedTemplates,
+  DEFAULT_LOOP_SETTLE_POLICY,
   executeStep,
   LLMPlanner,
   LLMVerifier,
@@ -150,7 +152,7 @@ export class LiveNavigationTimeoutRefusedError extends Error {
 
 const LIVE_LIMIT_LEAVES = ['maxActions', 'maxPlanningTurns'] as const
 type LiveLimitLeaf = (typeof LIVE_LIMIT_LEAVES)[number]
-type EntityUseSchema = typeof TestDefinitionSchema.shape.use | typeof SuiteDefinitionSchema.shape.use
+type EntityUseSchema = typeof TestDefinitionSchema.out.shape.use | typeof SuiteDefinitionSchema.shape.use
 
 function shownLimitValue(value: unknown): string {
   return typeof value === 'number' ? String(value) : JSON.stringify(value) ?? String(value)
@@ -209,12 +211,12 @@ export async function resolveLivePlannerLimits(
   readers: LiveEntityDefinitionReaders,
 ): Promise<PlannerLimits> {
   const config = configManager === undefined ? {} : await readConfigValues(configManager)
-  refuseInvalidLimits('project config', config.use, projectLeafIssue, () => TestDefinitionSchema.shape.use)
+  refuseInvalidLimits('project config', config.use, projectLeafIssue, () => TestDefinitionSchema.out.shape.use)
   const uses: unknown[] = []
   for (const entity of ([] as EntityRef[]).concat(entities ?? [])) {
     const use = await readEntityUse(entity, readers)
     const schema = (): EntityUseSchema =>
-      entity.type === 'suite' ? SuiteDefinitionSchema.shape.use : TestDefinitionSchema.shape.use
+      entity.type === 'suite' ? SuiteDefinitionSchema.shape.use : TestDefinitionSchema.out.shape.use
     refuseInvalidLimits(`${entity.type} file ${entity.id}`, use, (key, value) => useLeafIssue(schema(), key, value), schema)
     uses.push(use)
   }
@@ -693,6 +695,8 @@ export class LiveSession {
   createdAt = 0
 
   private adapter: PlatformAdapter | null = null
+  // Built beside the adapter, once per live session, so its observation ids never repeat.
+  private ctrlSession: CtrlSession | null = null
   private planner: LLMPlanner | null = null
   private verifier: LLMVerifier | null = null
   private modelProfiles: { planner: DeclaredModelProfile; verifier: DeclaredModelProfile } | null = null
@@ -1102,6 +1106,7 @@ export class LiveSession {
         throw wrapAdapterSetupError(err, platform, platformConfig)
       }
       this.adapter = adapter
+      this.ctrlSession = createCtrlSession(adapter)
     } catch (err) {
       try {
         await adapter?.cleanup()
@@ -1228,6 +1233,7 @@ export class LiveSession {
         ...(this.authState?.resolved === undefined ? {} : { authState: this.authState.resolved }),
       })
       this.adapter = adapter
+      this.ctrlSession = createCtrlSession(adapter)
 
       if (config.url) {
         const resolvedUrl = this.resolveSecrets(config.url)
@@ -1547,7 +1553,8 @@ export class LiveSession {
       }
 
       const ports: LoopPorts = {
-        adapter: this.adapter!,
+        session: this.ctrlSession!,
+        settlePolicy: DEFAULT_LOOP_SETTLE_POLICY,
         planner: this.planner!,
         verifier: this.verifier!,
         modelProfiles: this.modelProfiles ?? undefined,

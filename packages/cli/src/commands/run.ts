@@ -31,7 +31,9 @@ import {
   DEFAULT_NAVIGATION_TIMEOUT_MS,
   maskPayloadStrings,
   resolvePlannerLimits,
+  VIDEO_MODES,
   type PlannerLimitsRecord,
+  type VideoMode,
 } from '@vostride/agent-qa-schema'
 import { memberPlannerConfig, plannerLimitsInfoLines, plannerLimitsRecord, type MemberPlannerConfig, type MemberPlannerLimits } from '../run-planner-limits.js'
 import type {
@@ -93,6 +95,7 @@ import {
   buildSuiteMemberExecutor,
   registerAdapterLiveStream,
   computeRunConfigDigests,
+  createCtrlSession,
   createSuiteLifecycle,
   SUITE_LIFECYCLE_LANE,
   memoryToolGate,
@@ -102,6 +105,7 @@ import {
   resolveRunBuildOrdinal,
   resolveRunExecutionContext,
   toMemberTest,
+  type CtrlSession,
   type RunKnowledgeComposition,
   type RunSubscriberHandle,
   type SuiteMemberBinding,
@@ -134,7 +138,8 @@ import type { AnalyticsRemotePlugin } from '@vostride/agent-qa-analytics'
 import { createShutdownController } from './shutdown-controller.js'
 import { rememberPluginRemoteRefusals, webRefusalMemory } from './plugin-remote-refusals.js'
 import { buildDirectRunMembers } from './direct-run-members.js'
-import { resolveRecordingSetting, resolveRecordingStagingDir } from './recording-setting.js'
+import { resolveRecordingStagingDir } from './recording-setting.js'
+import { resolveMemberRunSettings } from './member-run-settings.js'
 import { resolveIsCI } from '../ci-env.js'
 import { showUpdateNoticeBeforeExit, type UpdateNotice } from '../update-notice-gate.js'
 
@@ -912,6 +917,8 @@ export interface RunOptions {
   screenshotMode?: string
   reporter?: string[]
   record?: boolean
+  /** `--video <mode>`, the last layer of every member's `use.video` merge. */
+  video?: VideoMode
   configDebug?: boolean
   test?: boolean
   suite?: boolean
@@ -3134,6 +3141,7 @@ export async function produceSuiteRunMembers(
   const effectiveLogLevel = input.effectiveLogLevel
   const runId = input.runId
   const opts: RunOptions = input.opts ?? ({} as RunOptions)
+  const memberFlags: Record<string, unknown> = opts.video === undefined ? {} : { video: opts.video }
   const variableContext = input.variableContext
   const suiteRunSecretRedactor = variableContext?.secretRedactor
   if (suiteRunSecretRedactor === undefined) {
@@ -3270,6 +3278,8 @@ export async function produceSuiteRunMembers(
     suite: SuiteDefinition
     suiteKey: string
     suiteConfig: RunSuiteConfig
+    // Built once beside the suite's adapter; every member's config carries it.
+    session: CtrlSession
     stepModelScope: StepModelScopeFactory
     modelProfiles: { planner: DeclaredModelProfile; verifier: DeclaredModelProfile }
     curationModelDeps: CurationTailModelDeps
@@ -3512,6 +3522,7 @@ export async function produceSuiteRunMembers(
           })
 
     const adapter = await createPlatformAdapter(suitePlatform, suiteAdapterOptions)
+    const session = createCtrlSession(adapter)
 
     const resolvedTarget = suite.target
       ? resolveTarget(config, suite.target)
@@ -3534,9 +3545,12 @@ export async function produceSuiteRunMembers(
       platformConfig.browser.headless = opts.headless
     }
 
-    const recording = resolveRecordingSetting(opts.record, config.services?.recording)
-    const anyTestNeedsRecording = testEntries.some(({ test }) => test.meta?.record === true)
-    if (recording.enabled || anyTestNeedsRecording) {
+    // The adapter records only when set up to, so it is set up when any member wants video.
+    const anyMemberWantsVideo = testEntries.some(({ test }) => resolveMemberRunSettings(
+      { project: config.use, suite: suite.use, test: test.use },
+      memberFlags,
+    ).video !== 'never')
+    if (anyMemberWantsVideo) {
       platformConfig.recording = {
         enabled: true,
         videoDir: resolveRecordingStagingDir(configDir),
@@ -3644,7 +3658,7 @@ export async function produceSuiteRunMembers(
       kind: 'test',
       configContent,
       parsedConfig: config,
-      effectiveConfig: { ...config, use: mergedUse },
+      effectiveConfig: { ...config, use: { ...mergedUse, ...memberFlags } },
       envFilePath: variableContext?.resolvedEnvFilePath ?? null,
       rawEnvFileContent: variableContext?.rawEnvFileContent ?? null,
       envFileVars: variableContext?.envFileVars ?? {},
@@ -3732,6 +3746,7 @@ export async function produceSuiteRunMembers(
       suite,
       suiteKey: suiteFile,
       suiteConfig,
+      session,
       stepModelScope,
       modelProfiles: { planner: plannerDeclared, verifier: verifierDeclared },
       curationModelDeps: { profile: plannerProfile, auth: plannerAuth },
@@ -3962,6 +3977,11 @@ export async function produceSuiteRunMembers(
         { project: config.use, suite: prepared.suite.use, test: test.use },
         5,
       )
+      // The suite's own merge has no test layer, so each member merges for itself.
+      const memberSettings = resolveMemberRunSettings(
+        { project: config.use, suite: prepared.suite.use, test: test.use },
+        memberFlags,
+      )
       suitePlannerMembers.push({ testName: test.name, filePath: identityPath, limits: plannerConfig })
       const globalIndex = members.length
       const memberSuiteIndex = i
@@ -4060,6 +4080,7 @@ export async function produceSuiteRunMembers(
 
           const memberRunConfig = Object.assign(buildMemberRunConfig({
             adapter: suiteConfig.adapter,
+            session: prepared.session,
             planner: suiteConfig.planner,
             verifier: suiteConfig.verifier,
             cache: suiteConfig.cache,
@@ -4096,7 +4117,10 @@ export async function produceSuiteRunMembers(
             evidenceArtifacts: ctx.evidenceArtifacts,
             captureScreenshots: suiteConfig.captureScreenshots,
             accessibility: suiteConfig.accessibility,
-            timeouts: suiteConfig.timeouts,
+            // Only the member's test timeout replaces the suite's; step and navigation stay the suite's.
+            timeouts: memberSettings.testTimeout === undefined
+              ? suiteConfig.timeouts
+              : { ...suiteConfig.timeouts, test: memberSettings.testTimeout },
             logger: suiteConfig.logger,
             logCapture: suiteConfig.logCapture,
             vision: suiteConfig.vision,
@@ -4106,7 +4130,8 @@ export async function produceSuiteRunMembers(
             suiteContext: (prepared.suite as any).context,
             filePath: absolutePath,
           }), {
-            recording: resolveRecordingSetting(opts.record, config.services?.recording, test.meta?.record),
+            retries: memberSettings.retries,
+            video: memberSettings.video,
             modelProfiles: prepared.modelProfiles,
             onEvidenceContext: ctx.setEvidenceContext,
           })
@@ -4475,8 +4500,6 @@ export async function produceDirectRunMembers(
   // `startRun` and `mapVerdictToExitCode` belong to the invocation core and the drive, not here.
   const { LLMPlanner, LLMVerifier } = await import('@vostride/agent-qa-runner')
 
-  const recording = resolveRecordingSetting(opts.record, config.services?.recording)
-
   // Wire action cache from config (logger wired after LogManager creation below)
   let actionCache: import('@vostride/agent-qa-runner').ActionPlanCache | undefined
   let singleCurationModelDeps: CurationTailModelDeps | undefined
@@ -4534,6 +4557,7 @@ export async function produceDirectRunMembers(
     let currentPlatform: 'web' | 'android' | 'ios' | null = null
     let currentAdapterKey: string | null = null
     let adapter: import('@vostride/agent-qa-runner').PlatformAdapter | null = null
+    let session: CtrlSession | undefined
     let analyticsRunId: string | undefined
     let analyticsFilePath = filePath
     let analyticsPlatform: 'web' | 'android' | 'ios' | undefined
@@ -4576,6 +4600,7 @@ export async function produceDirectRunMembers(
     const testFlagOverrides: Record<string, unknown> = {}
     if (opts.headless !== undefined) testFlagOverrides['browser'] = { headless: opts.headless }
     if (opts.browser) testFlagOverrides['browser'] = { ...(testFlagOverrides['browser'] as Record<string, unknown> ?? {}), name: opts.browser }
+    if (opts.video !== undefined) testFlagOverrides['video'] = opts.video
 
     const mergedUse = mergeUseBlocks(
       config.use as Record<string, unknown>,
@@ -4735,6 +4760,7 @@ export async function produceDirectRunMembers(
           mask: singleRunMask,
           ...withPluginSessions(directPluginHost.sessionsFor(ctx.testIndex)),
         })
+        session = createCtrlSession(adapter)
 
         const mergedBrowser = (mergedUse as Record<string, unknown>).browser as Record<string, unknown> | undefined
         const platformConfig = buildPlatformConfig(testPlatform, testResolvedDevice, testTimeoutsForSetup, mergedBrowser ?? config.use?.browser, (testMergedConfig as any).use?.logCapture ?? config.use?.logCapture, testMobileResolved, directRemotes.get(binding), testPrepared)
@@ -4753,8 +4779,11 @@ export async function produceDirectRunMembers(
         }
 
         // Wire recording config for this platform adapter
-        const anyTestNeedsRecording = filtered.some(({ test: candidate }) => candidate.meta?.record === true)
-        if (recording.enabled || anyTestNeedsRecording) {
+        const anyTestWantsVideo = filtered.some(({ test: candidate }) => resolveMemberRunSettings(
+          { project: config.use, test: candidate.use },
+          testFlagOverrides,
+        ).video !== 'never')
+        if (anyTestWantsVideo) {
           platformConfig.recording = {
             enabled: true,
             videoDir: resolveRecordingStagingDir(configDir),
@@ -4848,7 +4877,10 @@ export async function produceDirectRunMembers(
         createConsumers,
       })
 
-      const testRecording = resolveRecordingSetting(opts.record, config.services?.recording, testDef.meta?.record)
+      const memberSettings = resolveMemberRunSettings(
+        { project: config.use, test: test.use },
+        testFlagOverrides,
+      )
 
       const startPlace = adapterPlaceEvidence(adapter)
       emitDirectSnapshot(startPlace)
@@ -4924,6 +4956,7 @@ export async function produceDirectRunMembers(
 
       const memberRunConfig = Object.assign(buildMemberRunConfig({
         adapter: adapter!,
+        session: session!,
         planner,
         verifier,
         cache: effectiveCacheEnabled ? actionCache : undefined,
@@ -4968,9 +5001,29 @@ export async function produceDirectRunMembers(
         contextWindow: plannerCfg.contextWindow,
         filePath,
       }), {
-        recording: testRecording,
+        retries: memberSettings.retries,
+        video: memberSettings.video,
         modelProfiles: { planner: plannerDeclared, verifier: verifierDeclared },
         onEvidenceContext: ctx.setEvidenceContext,
+        // A capture that fails makes the test failed, and its video is settled on that result.
+        ...(testAuthStateCapturePaths ? {
+          afterPass: async (passed: TestResult): Promise<TestResult> => {
+            try {
+              activeTestAuthState = await captureAuthStateForRun({
+                adapter: adapter!,
+                paths: testAuthStateCapturePaths,
+              })
+              return passed
+            } catch {
+              return {
+                ...passed,
+                status: 'failed',
+                failureSummary: formatAuthStateCaptureFailure(testAuthStateCapturePaths),
+                metadata: { ...passed.metadata, phase: 'auth-state-capture' },
+              }
+            }
+          },
+        } : {}),
       })
       const result = await runMemberTest(toMemberTest(testDef, filePath), memberRunConfig)
       // After a drop the member waited for the kind to settle; cleanup clears the evidence.
@@ -4981,22 +5034,6 @@ export async function produceDirectRunMembers(
 
       if (!result.runId) result.runId = runId
       completedResult = result
-
-      if (testAuthStateCapturePaths && result.status === 'passed') {
-        try {
-          activeTestAuthState = await captureAuthStateForRun({
-            adapter: adapter!,
-            paths: testAuthStateCapturePaths,
-          })
-        } catch {
-          result.status = 'failed'
-          result.failureSummary = formatAuthStateCaptureFailure(testAuthStateCapturePaths)
-          result.metadata = {
-            ...result.metadata,
-            phase: 'auth-state-capture',
-          }
-        }
-      }
 
       const teardownSandboxOptions = getAuthAwareSandboxOptions()
 
@@ -5221,8 +5258,15 @@ export function createRunCommand(
     .option('--junit-output <path>', 'path for JUnit XML output')
     .option('--screenshot-mode <mode>', 'when to capture: failure (default) or every-step')
     .option('--reporter <names...>', 'select reporters (default: console)')
-    .option('--record', 'enable session video recording (services.recording.enabled)')
-    .option('--no-record', 'disable session video recording for this run (services.recording.enabled)')
+    .addOption(
+      new Option(
+        '--video <mode>',
+        'keep session video: always, on-failure or never (config: use.video)',
+      ).choices([...VIDEO_MODES]),
+    )
+    // Removed: declared so each is refused with its line.
+    .addOption(new Option('--record').hideHelp())
+    .addOption(new Option('--no-record').hideHelp())
     .option('--config-debug', 'print resolved config with source attribution for each test')
     .option('--test', 'discover and run tests via testMatch patterns (default when no flags)')
     .option('--suite', 'discover and run suites via suiteMatch patterns')
@@ -5277,6 +5321,18 @@ export function createRunCommand(
       }
 
       try {
+        if (opts.record === true) {
+          throw new CliRunInputError(
+            [stderrColors().red('--record was removed: use --video always.')],
+            2,
+          )
+        }
+        if (opts.record === false) {
+          throw new CliRunInputError(
+            [stderrColors().red('--no-record was removed: use --video never.')],
+            2,
+          )
+        }
         // ARGV-ONLY VALIDATION STAYS WITH THE DOOR. A `RunsStartInput` has no mode flags to make
         // mutually exclusive, so this refusal is unreachable from every other door and belongs to
         // the one that has an argv. `--list-tests`, `--dry-run`, the suite early return, the two

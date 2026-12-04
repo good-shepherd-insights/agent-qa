@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { VIDEO_MODES } from '@vostride/agent-qa-schema'
 import {
   BrowserConfigSchema,
   DurationString,
@@ -55,6 +56,8 @@ export function normalizeAuthStateUse(
   }
 }
 
+const RETRIES_MESSAGE = 'use.retries must be a whole number, 0 or more'
+
 export const UseSchema = z.strictObject({
   browser: BrowserConfigSchema.optional(),
   mobile: MobileUseSchema.optional(),
@@ -69,6 +72,14 @@ export const UseSchema = z.strictObject({
   parallel: z.boolean().optional(),
   // Not defaulted, so the parsed type is unchanged; `resolveEffectiveWorkers` owns the default.
   workers: z.number().int().positive().optional(),
+  // Not defaulted, as in `UseOverrideSchema`; `resolveMemberRunSettings` owns 0.
+  retries: z
+    .number()
+    .int({ error: RETRIES_MESSAGE })
+    .min(0, { error: RETRIES_MESSAGE })
+    .optional(),
+  // Not defaulted, as in `UseOverrideSchema`; the resolver owns the default.
+  video: z.enum(VIDEO_MODES).optional(),
 })
 
 export const UseOverrideSchema = z.strictObject({
@@ -104,5 +115,13 @@ export const UseOverrideSchema = z.strictObject({
   parallel: z.boolean().optional(),
   // The override half of `use.workers`, shaped like `UseSchema`'s.
   workers: z.number().int().positive().optional(),
+  // Not defaulted: a test or suite that sets none inherits; `resolveMemberRunSettings` owns 0.
+  retries: z
+    .number()
+    .int({ error: RETRIES_MESSAGE })
+    .min(0, { error: RETRIES_MESSAGE })
+    .optional(),
+  // Not defaulted: a test or suite that sets none inherits; the resolver owns the default.
+  video: z.enum(VIDEO_MODES).optional(),
   device: z.string().optional(),
 })

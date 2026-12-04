@@ -4,11 +4,18 @@ import {
 } from '@vostride/agent-qa-schema'
 import type { RunEventEnvelope, SubActionRecordedPayload } from '@vostride/agent-qa-schema'
 import { executeStep } from '../index.js'
-import type { LoopPorts } from '../ports.js'
 import { createRunEventBus } from '../../run/bus.js'
 import { createMemberEventSink } from '../../run/event-sink.js'
 import { SecretRedactor, SecretStore } from '@vostride/agent-qa-ctrl'
-import { makeActionPlan, makeAdapter, makePlanner, makeStepContext, makeVerifier } from './loop-harness.js'
+import {
+  makeActionPlan,
+  makeAdapter,
+  makePlanner,
+  makeStepContext,
+  makeVerifier,
+  makeLoopPorts,
+  type LoopTestPorts,
+} from './loop-harness.js'
 
 function fixture(path: 'live' | 'cache' | 'procedure' = 'live', zeroMs?: number) {
   const events: RunEventEnvelope[] = []
@@ -20,7 +27,7 @@ function fixture(path: 'live' | 'cache' | 'procedure' = 'live', zeroMs?: number)
     blobs.set(sha, bytes)
     return { id: `${prefix}:${sha}`, sha }
   }
-  const ports: LoopPorts & { recordingZeroMs?: number } = {
+  const ports: LoopTestPorts & { recordingZeroMs?: number } = {
     adapter: makeAdapter({ screenshot: async () => Buffer.from('synthetic frame') }),
     planner: makePlanner(), verifier: makeVerifier(),
     secretRedactor: new SecretRedactor(new SecretStore()),
@@ -51,7 +58,7 @@ function fixture(path: 'live' | 'cache' | 'procedure' = 'live', zeroMs?: number)
   } }
   const children = () => events.filter(event => event.type === 'subActionRecorded')
     .map(event => event.payload as SubActionRecordedPayload)
-  const run = () => executeStep('Click Log in', ports, makeStepContext())
+  const run = () => executeStep('Click Log in', makeLoopPorts(ports), makeStepContext())
   return { ports, children, run }
 }
 
@@ -158,7 +165,7 @@ it('ANNOTATION-RETRY-INTERVALS: failed and replanned attempts retain separate in
   expect(f.children().map(child => [child.result.success, child.result.annotation?.recording?.startMs])).toEqual([[false, 100], [true, 200]])
 })
 
-it('ANNOTATION-HEAL-USES-FINAL-ATTEMPT: reground does not stretch the interval across failed dispatch', async () => {
+it('a refused send and the re-issued action keep separate intervals, as two sub-actions', async () => {
   const f = fixture()
   let attempt = 0
   f.ports.adapter = { ...f.ports.adapter, recording: { start: async () => ({}), stop: async () => undefined,
@@ -169,9 +176,9 @@ it('ANNOTATION-HEAL-USES-FINAL-ATTEMPT: reground does not stretch the interval a
   }, execute: async () => ({ success: attempt > 1, ...(attempt === 1 ? { error: 'Unknown ref "e2". Available refs: e1' } : {}), coordinates: { x: 40, y: 50 } }) }
   expect((await f.run()).status).toBe('passed')
   expect(attempt).toBe(2)
-  expect(f.children()).toHaveLength(1)
-  expect(f.children()[0]?.result.annotation?.recording).toMatchObject({ startMs: 200, endMs: 220 })
-  expect(f.children()[0]?.grounding).toBeDefined()
+  const intervals = f.children().map(child => [child.result.success,
+    child.result.annotation?.recording?.startMs, child.result.annotation?.recording?.endMs])
+  expect(intervals).toEqual([[false, 100, 120], [true, 200, 220]])
 })
 
 it('ANNOTATION-NO-GUESSED-GEOMETRY: missing execution coordinates never turn legacy zero points into overlays', async () => {

@@ -50,7 +50,7 @@ test('config sections are an exact union', () => {
     | 'timeouts'
     | 'runs'
     | 'cache'
-    | 'recording'
+    | 'video'
     | 'accessibility'
     | 'log-capture'
     | 'test-discovery'

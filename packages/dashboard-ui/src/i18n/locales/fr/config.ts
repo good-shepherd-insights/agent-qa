@@ -17,9 +17,9 @@ export default {
   'config.sections.mobileAppState': 'État de l’application mobile',
   'config.sections.browser': 'Navigateur',
   'config.sections.timeouts': 'Délais d’expiration',
-  'config.sections.runs': 'Exécutions parallèles',
+  'config.sections.runs': 'Exécutions',
   'config.sections.cache': 'Cache',
-  'config.sections.recording': 'Enregistrement',
+  'config.sections.video': 'Vidéo',
   'config.sections.accessibility': 'Accessibilité',
   'config.sections.logCapture': 'Capture des journaux',
   'config.sections.testDiscovery': 'Découverte des tests',
@@ -168,19 +168,18 @@ export default {
     'Durée maximale d’un chargement de page Web ou d’une attente d’URL. 2m par défaut. Les exécutions Android et iOS ne l’utilisent pas.',
   'config.runsField.parallel': 'Exécuter les tests en parallèle',
   'config.runsField.workers': 'Processus parallèles',
+  'config.runsField.retries': 'Nouvelles tentatives',
   'config.runsField.buildTag': 'Étiquette de build',
   'config.runsFieldHelp.parallel': 'Exécuter en même temps les tests d’une même exécution.',
   'config.runsFieldHelp.workers': 'Nombre maximal de tests exécutés simultanément.',
+  'config.runsFieldHelp.retries':
+    'Nombre de fois qu’un test en échec est exécuté de nouveau. Une suite ou un test peut définir le sien.',
   'config.runsFieldHelp.buildTag': 'Désigne le build de l’application testé.',
+  'config.videoField.mode': 'Conserver la vidéo',
+  'config.videoFieldHelp.mode':
+    'Quels tests conservent la vidéo de leur session. Les vidéos restent sur cette machine. Une suite ou un test peut définir son propre réglage.',
   'config.cacheField.enabled': 'Réutiliser les actions en cache',
   'config.cacheField.dir': 'Dossier du cache',
-  'config.recordingField.enabled': 'Enregistrer une vidéo',
-  'config.recordingField.keepFailuresOnly':
-    'Conserver uniquement les enregistrements des tests échoués',
-  'config.recordingFieldHelp.enabled':
-    'Enregistre une vidéo de chaque test. Les enregistrements restent sur cette machine.',
-  'config.recordingFieldHelp.keepFailuresOnly':
-    'Utile pour la CI et les grandes suites. Les tests réussis s’ouvrent alors sur l’onglet Images.',
   'config.accessibilityField.enabled': 'Vérifier l’accessibilité',
   'config.accessibilityField.standard': 'Norme',
   'config.accessibilityField.runAfter': 'Exécuter les vérifications',
@@ -223,6 +222,9 @@ export default {
   'config.mobileField.appState': 'État de l’application',
   'config.mobileAppState.preserve': 'Conserver les données de l’application',
   'config.mobileAppState.reset': 'Réinitialiser les données de l’application',
+  'config.videoMode.always': 'Tous les tests',
+  'config.videoMode.onFailure': 'Tests non réussis',
+  'config.videoMode.never': 'Aucun test',
   'config.targetPlatform.web': 'Web',
   'config.targetEnvironment.local': 'Local',
   'config.targetEnvironment.shared': 'Partagé',
@@ -272,10 +274,10 @@ export default {
   'config.sectionAliases.timeouts':
     'délai, délai d’expiration, délai de navigation, délai d’étape, timeout, navigation timeout, step timeout',
   'config.sectionAliases.runs':
-    'parallèle, exécutions parallèles, processus, étiquette de build, parallel, workers, build tag',
+    'parallèle, exécutions parallèles, processus, étiquette de build, nouvelles tentatives, parallel, workers, build tag, retries',
   'config.sectionAliases.cache':
     'cache, dossier du cache, répertoire du cache, cache dir, cache directory',
-  'config.sectionAliases.recording': 'enregistrement, enregistrer, vidéo, record, video',
+  'config.sectionAliases.video': 'vidéo, enregistrement, enregistrer, video, record, recording',
   'config.sectionAliases.accessibility': 'accessibilité, a11y, wcag',
   'config.sectionAliases.logCapture':
     'journaux, capture de la console, capture réseau, console capture, network capture',

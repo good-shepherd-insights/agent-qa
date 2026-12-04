@@ -13,6 +13,7 @@ import type {
 import type {
   ConfigWriteRefusal,
   LlmSetupRefusal,
+  VideoMode,
 } from '@vostride/agent-qa-schema'
 
 import { MARKER_WRITTEN_BACK_SENTENCE, providerErrorSentence } from '@vostride/agent-qa-schema'
@@ -64,7 +65,7 @@ export const CONFIG_SECTION_LABELS = textTable({
   timeouts: () => t('config.sections.timeouts'),
   runs: () => t('config.sections.runs'),
   cache: () => t('config.sections.cache'),
-  recording: () => t('config.sections.recording'),
+  video: () => t('config.sections.video'),
   accessibility: () => t('config.sections.accessibility'),
   'log-capture': () => t('config.sections.logCapture'),
   'test-discovery': () => t('config.sections.testDiscovery'),
@@ -590,12 +591,14 @@ export const TIMEOUT_FIELD_HELP = textTable({
 export const RUNS_FIELD_LABELS = textTable({
   parallel: () => t('config.runsField.parallel'),
   workers: () => t('config.runsField.workers'),
+  retries: () => t('config.runsField.retries'),
   buildTag: () => t('config.runsField.buildTag'),
 })
 
 export const RUNS_FIELD_HELP = textTable({
   parallel: () => t('config.runsFieldHelp.parallel'),
   workers: () => t('config.runsFieldHelp.workers'),
+  retries: () => t('config.runsFieldHelp.retries'),
   buildTag: () => t('config.runsFieldHelp.buildTag'),
 })
 
@@ -604,15 +607,19 @@ export const CACHE_FIELD_LABELS = textTable({
   dir: () => t('config.cacheField.dir'),
 })
 
-export const RECORDING_FIELD_LABELS = textTable({
-  enabled: () => t('config.recordingField.enabled'),
-  keepFailuresOnly: () => t('config.recordingField.keepFailuresOnly'),
+export const VIDEO_FIELD_LABELS = textTable({
+  mode: () => t('config.videoField.mode'),
 })
 
-export const RECORDING_FIELD_HELP = textTable({
-  enabled: () => t('config.recordingFieldHelp.enabled'),
-  keepFailuresOnly: () => t('config.recordingFieldHelp.keepFailuresOnly'),
+export const VIDEO_FIELD_HELP = textTable({
+  mode: () => t('config.videoFieldHelp.mode'),
 })
+
+export const VIDEO_MODE_LABELS = textTable({
+  always: () => t('config.videoMode.always'),
+  'on-failure': () => t('config.videoMode.onFailure'),
+  never: () => t('config.videoMode.never'),
+}) satisfies Record<VideoMode, string>
 
 export const ACCESSIBILITY_FIELD_LABELS = textTable({
   enabled: () => t('config.accessibilityField.enabled'),

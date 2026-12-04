@@ -34,7 +34,15 @@ describe('the tabs and their sections', () => {
     expect(CONFIG_SECTIONS).toEqual({
       models: ['models', 'screenshot-size', 'planner-limits'],
       targets: ['targets', 'remotes', 'devices', 'login-states', 'mobile-app-state'],
-      execution: ['browser', 'timeouts', 'runs', 'cache', 'recording', 'accessibility', 'log-capture'],
+      execution: [
+        'browser',
+        'timeouts',
+        'runs',
+        'cache',
+        'video',
+        'accessibility',
+        'log-capture',
+      ],
       project: ['test-discovery', 'files', 'knowledge', 'dashboard', 'logging', 'pass-rate-scope'],
       advanced: ['mcp', 'config-file'],
     })
@@ -92,7 +100,7 @@ describe('the legacy links', () => {
       'use:browser': { tab: 'execution', section: 'browser' },
       'use:timeouts': { tab: 'execution', section: 'timeouts' },
       'services:cache': { tab: 'execution', section: 'cache' },
-      'services:recording': { tab: 'execution', section: 'recording' },
+      'services:recording': { tab: 'execution', section: 'video' },
       'services:accessibility': { tab: 'execution', section: 'accessibility' },
       'use:log-capture': { tab: 'execution', section: 'log-capture' },
       'workspace:discovery': { tab: 'project', section: 'test-discovery' },

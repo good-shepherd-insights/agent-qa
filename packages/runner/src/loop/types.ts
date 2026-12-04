@@ -11,7 +11,7 @@ import type {
   ToolExchangeEvidence,
   WorkingMemoryEntry,
 } from '@vostride/agent-qa-schema'
-import type { Action } from '@vostride/agent-qa-ctrl/adapter'
+import type { Action } from '@vostride/agent-qa-schema'
 import type { TokenUsage } from '../result.js'
 import type { StatedTargets } from '@vostride/agent-qa-ctrl'
 import type { VerifierStepRecord } from './step-record.js'
@@ -123,8 +123,10 @@ export interface StepContext {
   // Restated each turn while a do-X-to-all loop runs; absent for other steps.
   bulkCompletionPredicate?: string
   failureContext?: string
+  // The block for the planning turn after a stale-binding result; never under the failure heading.
+  staleBinding?: string
   // Outcomes decide; screen change is not recorded here.
-  subActionHistory?: { action: string; reasoning?: string; result: 'success' | 'failure' | 'no-input'; error?: string; verifierRejection?: string; data?: string; evidence?: string }[]
+  subActionHistory?: { action: string; reasoning?: string; result: 'success' | 'failure' | 'no-input' | 'refused'; error?: string; verifierRejection?: string; data?: string; evidence?: string }[]
   plannerConfig?: PlannerConfig
   // The step's planning-call meter, bound by the loop before each `plan()` call.
   planningCallGate?: PlanningCallGate

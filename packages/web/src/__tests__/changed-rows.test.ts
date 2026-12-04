@@ -1,15 +1,18 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import type { Action, ExecuteOptions, PlannerConfig } from '@vostride/agent-qa-runner'
-import { readBindingOutcomeMeta } from '@vostride/agent-qa-schema'
+import { rowTextOf } from '@vostride/agent-qa-runner'
+import type { Action, ExecuteOptions, Planner, PlannerConfig } from '@vostride/agent-qa-runner'
+import { readBindingOutcomeMeta, type ScreenState } from '@vostride/agent-qa-schema'
 import { WebPlatformAdapter } from '../adapter.js'
 import {
   act,
+  changingBeforeDispatch,
   giveUp,
   memoryCache,
   refFor,
   runScriptedStep,
   scriptedPlanner,
   scriptedVerifier,
+  type PageChange,
 } from './fixtures/scripted-loop.js'
 
 const LIMITS: PlannerConfig = { maxActions: 30, maxPlanningTurns: 30, previousStepCount: 0 }
@@ -114,8 +117,6 @@ const LIVE_ROWS_PAGE = `<!doctype html><html><head><script>window.__clicks = []<
   </ul>
 </body></html>`
 
-type PageChange = (page: NonNullable<ReturnType<WebPlatformAdapter['getPage']>>) => Promise<void>
-
 function replaceRows(rows: readonly { label: string; street: string }[]): PageChange {
   const markup = rowsMarkup(rows)
   return (page) => page.evaluate((html) => {
@@ -146,45 +147,6 @@ const moveElmToBottom: PageChange = (page) => page.evaluate(() => {
   elm.parentElement.appendChild(elm)
 })
 
-interface Changing {
-  adapter: WebPlatformAdapter
-  /** The adapter's result for the first dispatch, before any heal. */
-  firstResult: () => Awaited<ReturnType<WebPlatformAdapter['execute']>> | undefined
-  /** `__clicks` right after the first dispatch returned. */
-  clicksAfterFirst: () => string[] | undefined
-}
-
-// Changes the page once, right before the first dispatch reaches the adapter.
-function changingBeforeDispatch(web: WebPlatformAdapter, change: PageChange): Changing {
-  let changed = false
-  let firstResult: Awaited<ReturnType<WebPlatformAdapter['execute']>> | undefined
-  let clicksAfterFirst: string[] | undefined
-  const proxy = new Proxy(web, {
-    get(target, property) {
-      if (property === 'execute') {
-        return async (action: Action, options?: ExecuteOptions) => {
-          if (changed) return target.execute(action as never, options)
-          changed = true
-          await change(target.getPage()!)
-          const result = await target.execute(action as never, options)
-          firstResult = result
-          clicksAfterFirst = await pageClicks(target)
-          return result
-        }
-      }
-      const value: unknown = Reflect.get(target, property, target)
-      return typeof value === 'function'
-        ? (value as (...args: unknown[]) => unknown).bind(target)
-        : value
-    },
-  })
-  return {
-    adapter: proxy,
-    firstResult: () => firstResult,
-    clicksAfterFirst: () => clicksAfterFirst,
-  }
-}
-
 interface Leg {
   change: PageChange
   /** The street the row at Elm's observed position shows after the change. */
@@ -198,34 +160,57 @@ const LEGS = {
   recycled: { change: swapElmAndOak, streetAtOldIndex: OAK.street },
 } satisfies Record<string, Leg>
 
+// The Elm row's buttons on the screen the planner is handed, found by their row's content.
+function elmButtons(screen: ScreenState): string[] {
+  return screen.elements
+    .filter((element) => element.role === 'button' && element.name === 'Edit label')
+    .filter((element) => rowTextOf(element, screen.elements)?.includes('7 Elm Street') === true)
+    .map((element) => element.ref)
+}
+
 async function runLeg(leg: Leg) {
   const web = await open(LIVE_ROWS_PAGE)
-  const changing = changingBeforeDispatch(web, leg.change)
-  const failureContexts: (string | undefined)[] = []
+  const changing = changingBeforeDispatch(web, leg.change, pageClicks)
+  const replans: { staleBinding?: string; failureContext?: string; clicks: string[] }[] = []
+  // The second turn re-issues on the one Elm row it can see, and gives up otherwise.
   const planner = scriptedPlanner([
     (screen) => act(
       { type: 'click', ref: refFor(screen, 'button', 'Edit label', 0), target: ELM_TARGET },
       true,
       'Edit the Elm Street label',
     ),
-    (_screen, context) => {
-      failureContexts.push(context.failureContext)
-      return giveUp('the Elm Street label could not be edited')
+    (screen) => {
+      const [only, ...more] = elmButtons(screen)
+      return only !== undefined && more.length === 0
+        ? act({ type: 'click', ref: only, target: ELM_TARGET }, true, 'Edit the Elm Street label')
+        : giveUp('the Elm Street label could not be edited')
     },
   ])
+  const reading: Planner = {
+    async plan(step, screen, context) {
+      if (planner.calls > 0) {
+        replans.push({
+          staleBinding: context.staleBinding,
+          failureContext: context.failureContext,
+          clicks: await pageClicks(web),
+        })
+      }
+      return planner.plan(step, screen, context)
+    },
+  }
   const run = await runScriptedStep({
     adapter: changing.adapter,
     instruction: "Edit the label of the address '7 Elm Street'",
-    planner,
+    planner: reading,
     verifier: passes,
     plannerConfig: LIMITS,
   })
   return {
     run,
     planner,
-    failureContexts,
+    replans,
     firstOutcome: readBindingOutcomeMeta(changing.firstResult())?.outcome,
-    clicksAfterFirst: changing.clicksAfterFirst(),
+    clicksAfterFirst: changing.logAfterFirst(),
     clicks: await pageClicks(web),
   }
 }
@@ -271,29 +256,35 @@ describe('rows that change between observation and dispatch', () => {
     expect(run.result.status).toBe('passed')
   }, 90_000)
 
-  it('replaced and provable: re-found and clicked', async () => {
-    const { run, planner, firstOutcome, clicksAfterFirst, clicks } = await runLeg(
+  it('replaced and provable: proposed, and clicked when the planner re-issues', async () => {
+    const { run, planner, replans, firstOutcome, clicksAfterFirst, clicks } = await runLeg(
       LEGS.replacedProvable,
     )
 
     expect(firstOutcome).toBe('binding-lost')
     expect(clicksAfterFirst).toEqual([])
+    expect(replans[0]?.clicks).toEqual([])
+    expect(replans[0]?.failureContext).toBeUndefined()
     expect(clicks).toEqual(['7 Elm Street, Springfield'])
-    expect(planner.calls).toBe(1)
+    expect(planner.calls).toBe(2)
     expect(run.executed).toHaveLength(2)
     expect(run.result.evidence?.limitUsage?.actionsUsed).toBe(2)
     expect(run.result.status).toBe('passed')
-    const [healed] = run.result.evidence!.subActions
-    expect(healed.result.success).toBe(true)
-    const attempts = healed.grounding?.attempts ?? []
-    expect(attempts.at(-1)).toMatchObject({ stage: 'tree-search', outcome: 'resolved' })
-    expect(healed.grounding?.descriptor.name).toBe('Edit label')
-    expect(healed.grounding?.descriptor.ordinal).toBeUndefined()
-    expect(healed.grounding?.descriptor.row).toContain('7 Elm Street')
+    const [refused, reissued] = run.result.evidence!.subActions
+    expect(run.result.evidence!.subActions).toHaveLength(2)
+    expect(refused.result.success).toBe(false)
+    expect(readBindingOutcomeMeta(refused.result)).toEqual({
+      outcome: 'binding-lost',
+      ref: (refused.plannedAction as { ref?: string }).ref,
+      inputSent: false,
+      proposal: { ref: (reissued.plannedAction as { ref?: string }).ref },
+    })
+    expect(reissued.result.success).toBe(true)
+    expect(reissued.grounding?.usedProposedRef).toBe(true)
   }, 90_000)
 
-  it('replaced and gone: refused', async () => {
-    const { run, planner, failureContexts, clicks } = await runLeg(LEGS.replacedGone)
+  it('replaced and gone: nothing proposed, nothing clicked', async () => {
+    const { run, planner, replans, clicks } = await runLeg(LEGS.replacedGone)
 
     expect(clicks).toEqual([])
     expect(run.executed).toHaveLength(1)
@@ -306,13 +297,16 @@ describe('rows that change between observation and dispatch', () => {
       heal: 'absent',
     })
     expect(planner.calls).toBe(2)
-    expect(failureContexts[0]).toMatch(/no single current element is provably the same/)
+    expect(replans[0]?.staleBinding).toContain(
+      'On the current screen no element has the same role, exact name and row.',
+    )
+    expect(replans[0]?.failureContext).toBeUndefined()
     expect(run.result.evidence?.limitUsage?.actionsUsed).toBe(1)
     expect(run.result.status).toBe('failed')
   }, 90_000)
 
-  it('replaced into two identical rows: refused', async () => {
-    const { run, planner, clicks } = await runLeg(LEGS.replacedTwice)
+  it('replaced into two identical rows: nothing proposed, nothing clicked', async () => {
+    const { run, planner, replans, clicks } = await runLeg(LEGS.replacedTwice)
 
     expect(clicks).toEqual([])
     expect(run.executed).toHaveLength(1)
@@ -323,21 +317,36 @@ describe('rows that change between observation and dispatch', () => {
       heal: 'not-unique',
     })
     expect(planner.calls).toBe(2)
+    expect(replans[0]?.staleBinding).toContain(
+      'On the current screen more than one element has the same role, exact name and row, '
+        + 'so none is proposed.',
+    )
+    expect(replans[0]?.failureContext).toBeUndefined()
     expect(run.result.status).toBe('failed')
   }, 90_000)
 
-  it('recycled: the click follows the content', async () => {
-    const { run, planner, firstOutcome, clicksAfterFirst, clicks } = await runLeg(LEGS.recycled)
+  it('recycled: the content is proposed in its new row, and clicked when the planner re-issues', async () => {
+    const { run, planner, replans, firstOutcome, clicksAfterFirst, clicks } = await runLeg(
+      LEGS.recycled,
+    )
 
     expect(firstOutcome).toBe('binding-changed')
     expect(clicksAfterFirst).toEqual([])
+    expect(replans[0]?.clicks).toEqual([])
+    expect(replans[0]?.failureContext).toBeUndefined()
     expect(clicks).toEqual(['7 Elm Street, Springfield'])
-    expect(planner.calls).toBe(1)
+    expect(planner.calls).toBe(2)
     expect(run.executed).toHaveLength(2)
     expect(run.result.status).toBe('passed')
-    const [healed] = run.result.evidence!.subActions
-    const attempts = healed.grounding?.attempts ?? []
-    expect(attempts.at(-1)).toMatchObject({ stage: 'tree-search', outcome: 'resolved' })
+    const [refused, reissued] = run.result.evidence!.subActions
+    expect(run.result.evidence!.subActions).toHaveLength(2)
+    expect(readBindingOutcomeMeta(refused.result)).toEqual({
+      outcome: 'binding-changed',
+      ref: (refused.plannedAction as { ref?: string }).ref,
+      inputSent: false,
+      proposal: { ref: (reissued.plannedAction as { ref?: string }).ref },
+    })
+    expect(reissued.grounding?.usedProposedRef).toBe(true)
   }, 90_000)
 
   it('never the row at the old position', async () => {
@@ -375,7 +384,7 @@ describe('rows that change between observation and dispatch', () => {
     ])
 
     const web = await open(LIVE_ROWS_PAGE)
-    const changing = changingBeforeDispatch(web, moveElmToBottom)
+    const changing = changingBeforeDispatch(web, moveElmToBottom, pageClicks)
     const planner = scriptedPlanner([() => giveUp('the cached Elm Street label did not replay')])
     const run = await runScriptedStep({
       adapter: changing.adapter,
@@ -389,7 +398,7 @@ describe('rows that change between observation and dispatch', () => {
     expect(cache.gets.at(-1)).toEqual({ key: cache.sets[0], hit: true })
     expect(run.result.evidence?.cacheStatus).toBe('hit')
     expect(planner.calls).toBe(0)
-    expect(changing.clicksAfterFirst()).toEqual(['7 Elm Street, Springfield'])
+    expect(changing.logAfterFirst()).toEqual(['7 Elm Street, Springfield'])
     expect(await pageClicks(web)).toEqual(['7 Elm Street, Springfield'])
     expect(run.executed).toHaveLength(1)
     expect(run.result.status).toBe('passed')

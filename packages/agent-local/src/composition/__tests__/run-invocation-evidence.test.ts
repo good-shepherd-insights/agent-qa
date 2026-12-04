@@ -26,6 +26,7 @@ import {
   createLocalRunInvocation,
 } from '../compose-local-agent.js'
 import type { LocalAgentHost, RunExecutionPort } from '../compose-local-agent.js'
+import { createCtrlSession } from '../ctrl-session.js'
 import {
   buildMemberRunConfig,
   buildRunPorts,
@@ -373,8 +374,10 @@ describe('buildMemberRunConfig carries the rung promise through', () => {
 
 /** The minimum `buildMemberRunConfig` input — every slot this file does not measure is a stub. */
 function memberRunConfigFixtureInput(): Parameters<typeof buildMemberRunConfig>[0] {
+  const adapter = fixtureAdapter()
   return {
-    adapter: fixtureAdapter(),
+    adapter,
+    session: createCtrlSession(adapter),
     planner: { plan: () => { throw new Error('no planning in this cell') } },
     verifier: { verify: () => { throw new Error('no verification in this cell') } },
     plannerModel: {} as never,

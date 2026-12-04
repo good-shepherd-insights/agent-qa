@@ -10,7 +10,6 @@ import {
   normalizeAnchor,
   parseProcedureBody,
   procedureSourceBinding,
-  readBindingOutcomeMeta,
   servingRecordMetadata,
   toRecordedActionResult,
   validRecordingAnnotation,
@@ -20,17 +19,13 @@ import type {
   Action as SchemaAction,
   ActionAnnotation,
   CacheMissReason,
-  ClipboardEvidence,
   CompoundInputCount,
   DownloadEvidence,
-  InputEvidence,
   LimitStopEvidence,
   OperationCaptureAvailability,
   OperationEvidence,
-  RecordingAnnotationWitness,
   ActionResult as SchemaActionResult,
   Anchor,
-  AssertValueOp,
   CacheKey,
   CautionBlock,
   CautionLine,
@@ -58,12 +53,8 @@ import type {
   WorkingMemoryEntry,
 } from '@vostride/agent-qa-schema'
 import { wrapAppObservedData } from '@vostride/agent-qa-safety'
-import type {
-  Action,
-  ActionResult,
-  ExecuteOptions,
-  OperationCaptureSupport,
-} from '@vostride/agent-qa-ctrl/adapter'
+import type { Action } from '@vostride/agent-qa-schema'
+import type { ActionResult } from '@vostride/agent-qa-ctrl'
 import type { StepResult, StepTrace, SubActionTrace, TokenUsage } from '../result.js'
 import { stampCaptureMode, type CaptureStamp } from '@vostride/agent-qa-ctrl'
 import { normalizePointerActionForStep } from '../tools/pointer-action-normalization.js'
@@ -98,11 +89,23 @@ import type {
 import { VISUAL_CLAIM_WITHOUT_SCREENSHOT } from './types.js'
 import { PlanningLimitReachedError, PlanningTurnError } from './planner.js'
 import { withAbort, getTimeoutAbortReason } from '@vostride/agent-qa-ctrl'
-import {
-  literalSecretMarkerRefusal,
-  redactSecretValue,
-  resolveSecretTemplatesInValue,
+import { redactSecretValue } from '@vostride/agent-qa-ctrl'
+import type {
+  CtrlDispatchContext,
+  CtrlDispatchResult,
+  CtrlObservation,
+  CtrlSession,
+  CtrlStaleBinding,
+  CtrlStaleBindingResult,
+  CtrlStatus,
 } from '@vostride/agent-qa-ctrl'
+import { BINDING_LANES, type BindingProposal } from '@vostride/agent-qa-ctrl'
+import {
+  isSameActionOnProposal,
+  renderStaleBindingBlock,
+  usesProposedRefs,
+  type StaleBindingLane,
+} from './stale-binding.js'
 import {
   buildVerifierCitationSources,
   captureServedPromptTurn,
@@ -122,29 +125,15 @@ import {
 import { EvidenceRecorder, collapseAnnotation, persistAriaEvidence, projectLegacyTrace } from './evidence.js'
 import type { RecordSubActionInput } from './evidence.js'
 import { maskToolExchanges } from './mask-exchanges.js'
-import { settle } from '@vostride/agent-qa-ctrl'
-import { desiredStateSatisfied } from '@vostride/agent-qa-ctrl'
 import {
   readUniqueValueMeta,
   readFillRereadMeta,
   readFillVerdictMeta,
   readScrollUntilVisibleMeta,
-  readDownloadMeta,
-  readClipboardMeta,
   readIdempotentNoopMeta,
-  readFillSubmitMeta,
-  readFillRefusalMeta,
-  readShellActionMeta,
-  CLIPBOARD_TEXT_LIMIT,
-  CLIPBOARD_TRUNCATION_MARKER,
+  readAssertValueOutcomeMeta,
 } from '@vostride/agent-qa-ctrl'
-import type { ClipboardWriteMeta } from '@vostride/agent-qa-ctrl'
-import {
-  mintReportedValue,
-  mintUniqueValue,
-  defaultUniqueValueGenerator,
-} from '@vostride/agent-qa-ctrl'
-import { compareAssertValue, type AssertValueResult } from '@vostride/agent-qa-ctrl'
+import { mintReportedValue } from '@vostride/agent-qa-ctrl'
 import { createRecordLedger } from './record-ledger.js'
 import { StepLimitMeter } from './step-limits.js'
 
@@ -154,7 +143,7 @@ const CONTEXT_ERROR_PATTERNS = [
   'too many tokens', 'exceeds.*max', 'input.*too long',
 ]
 
-// Only stale-ref failures the re-ground heal can rescue; bare timeouts stay on the replan path.
+// A ref the adapter could not find goes to the core's ref-miss report; bare timeouts do not.
 const REF_RESOLUTION_FAILURE_PATTERNS: RegExp[] = [
   /^\s*Unknown ref\s+["']/i,
   /resolved to \d+ element/i,
@@ -164,16 +153,9 @@ function isRefResolutionFailure(errorMsg: string): boolean {
   return REF_RESOLUTION_FAILURE_PATTERNS.some((pattern) => pattern.test(errorMsg))
 }
 
-// A new document (stale-observation) or a removed frame (frame-detached) never starts a heal.
-function startsBindingHeal(result: ActionResult): boolean {
-  const outcome = readBindingOutcomeMeta(result)?.outcome
-  return outcome === 'binding-lost' || outcome === 'binding-changed'
-}
-
-function unprovenHealNote(reason: 'absent' | 'not-unique'): string {
-  const found = reason === 'absent' ? 'none matches it' : 'more than one matches it'
-  return 'The element was replaced or changed, and no single current element is provably the '
-    + `same (role, exact name and row: ${found}), so nothing was sent.`
+// The ref an adapter's `Unknown ref "…"` text names; the other text names none.
+function refNamedInFailure(errorMsg: string): string | undefined {
+  return /^\s*Unknown ref\s+["']([^"']+)["']/i.exec(errorMsg)?.[1]
 }
 
 // A cancel can come from any door, so the record names no cause.
@@ -185,13 +167,8 @@ const PROVISIONAL_CAUTION_TOKEN_BUDGET = 64
 const PROVISIONAL_DISTINCT_RECORD_CAP = 8
 const CAUTION_TRUNCATION_ID = 'caution:truncated'
 
-// The first observation doubles as stateBefore, so only extra polls before two equal hashes cost.
-const DEFAULT_SETTLE_MAX_POLLS = 3
-const DEFAULT_SETTLE_INTERVAL_MS = 0
-const VERIFY_SETTLE_INTERVAL_MS = 500
-
 type LiveDecisionEvidence = Pick<RecordSubActionInput, 'exchanges' | 'callRecord' | 'decisionScreenshotRef'>
-type RecordedPair = Pick<RecordSubActionInput, 'plannedAction' | 'stateBefore' | 'healedDispatch'>
+type RecordedPair = Pick<RecordSubActionInput, 'plannedAction' | 'stateBefore'>
 type DecisionEvidence = LiveDecisionEvidence & Pick<RecordSubActionInput, 'operationEvidence'>
 
 function recordingOffsetFrom(zeroMs: number | undefined): number | undefined {
@@ -234,6 +211,7 @@ export async function executeStep(
       ? 0
       : (ports.knowledgeBudgets?.searchResults ?? PROVISIONAL_BRIEF_TOKEN_BUDGET))
   const deadline = ports.stepTimeout ? startTime + ports.stepTimeout : 0
+  const settlePolicy = ports.settlePolicy
 
   // A missing reader means no rung, and a rejected probe folds to `undefined`, never a failed step.
   const retrievalRung = ports.knowledgeReader === undefined || ports.knowledgeRetrievalRung === undefined
@@ -261,13 +239,26 @@ export async function executeStep(
     retrievalRung,
   })
   context.subActionHistory = []
+  context.staleBinding = undefined
+  // The loop reaches the adapter only through the session, so redaction stays in one place.
+  const session = ports.session
   // What this platform can capture, recorded once per step; unsupported never invents.
-  recorder.recordOperationCapture(operationCaptureAvailability(ports.adapter.operationCaptureSupport))
+  recorder.recordOperationCapture(operationCaptureAvailability(session.operationCaptureSupport))
   // The step's operation evidence across its sub-actions, for the verifier.
   const stepOperationEvidence: OperationEvidence = {}
   // Everything the step did and read, for the verifier; never the planner's reasoning.
   const stepRecord = new StepRecordAccumulator()
   const recordMask = (value: string) => redactSecretValue(value, ports.secretRedactor)
+  const dispatchContext: CtrlDispatchContext = {
+    decidedBy: 'agent-qa-loop',
+    deadline,
+    signal: ports.abortSignal,
+    secretStore: ports.secretStore,
+    secretRedactor: ports.secretRedactor,
+    onSetVariable: ports.onSetVariable,
+    resolveUploadPath: ports.resolveUploadPath,
+    recorder,
+  }
   const collapse = (value: string) => value.replace(/\s+/g, ' ').trim()
   // What earlier steps of this test downloaded or copied, labelled by its producer.
   for (const item of carriedItems(ports.carriedArtifacts)) {
@@ -277,7 +268,7 @@ export async function executeStep(
   const savedFiles = (actions: readonly RecordedAction[]): SavedFile[] =>
     savedFileCandidates(actions, ports.carriedArtifacts).map((download) => ({
       name: download.suggestedFilename,
-      bytes: download.sha256 !== undefined ? ports.adapter.readDownloadBytes?.(download.sha256) : undefined,
+      bytes: download.sha256 !== undefined ? session.readDownloadBytes(download.sha256) : undefined,
     }))
   // A bound ledger is shared with Channel-2 tool closures; otherwise this step-local one is used.
   const recordLedger = ports.recordLedger ?? createRecordLedger({
@@ -428,6 +419,9 @@ export async function executeStep(
     demotion?: ProcedureHintDemotion
   } | undefined
   let procedureHintExposed = false
+  // The body step of a procedure turn the planner re-issued on the proposed ref and that was sent.
+  // The flow carries on unless a later turn of the step fails or has its completion rejected.
+  let resolvedProcedureStepIndex: number | undefined
 
   // Values bind by name; the first source whose value passes the shared coercion binds.
   const bindProcedureParam = (
@@ -489,6 +483,28 @@ export async function executeStep(
     })
   }
 
+  const failProcedureReplay = (
+    procedureStepIndex: number,
+    instruction: string,
+    error: string,
+  ): void => {
+    if (!procedureReplay) return
+    procedureReplay.aborted = true
+    procedureReplay.executionFailure = { procedureStepIndex }
+    recordProcedureReplaySource()
+    procedureHintStaged = {
+      procedureId: procedureReplay.match.id,
+      anchors: [procedureReplay.match.flowAnchor],
+      block: renderProcedureHintBlock(
+        procedureReplay.match,
+        procedureReplay.payload,
+        `Guarded replay execution failed at procedure step `
+          + `${procedureStepIndex + 1} ("${instruction}"): ${error}`,
+        recordMask,
+      ),
+    }
+  }
+
   // The only write to the carry cell, so every other exit leaves the flow over for the run.
   const rearmProcedureFlowCarry = (): void => {
     if (!ports.procedureFlow) return
@@ -507,6 +523,45 @@ export async function executeStep(
   // A failed saved path's decision, held until a later turn in the step succeeds; that pair
   // becomes the step's selfHeal.
   let pendingSelfHeal: Decision | undefined
+  // The next turn plans live on the core's fresh observation, observing nothing more: a proposed
+  // ref is valid only for the observation it was matched on.
+  let pendingStaleBinding: {
+    observation: CtrlObservation
+    proposal: BindingProposal
+    refused: Action
+    // The refused turn's failure bookkeeping, held until the planner has answered the proposal.
+    held?: {
+      cautionAction: Action
+      cautionState: ScreenState
+      // A saved cache turn's key, its stored flag and the self-heal its failure would arm.
+      saved?: { key: CacheKey; storedCompletesStep: boolean | undefined; selfHeal: Decision }
+      // A saved procedure turn's body step, the error its hint quotes and the self-heal its
+      // failure would arm.
+      procedure?: {
+        procedureStepIndex: number
+        instruction: string
+        error: string
+        selfHeal: Decision
+      }
+    }
+  } | undefined
+
+  // Called again, it finds nothing to run.
+  const releaseHeld = async (): Promise<void> => {
+    const held = pendingStaleBinding?.held
+    if (held === undefined) return
+    pendingStaleBinding!.held = undefined
+    stageFailureCautions(held.cautionAction, held.cautionState)
+    if (held.saved !== undefined) {
+      await invalidateKey(held.saved.key)
+      pendingSelfHeal = held.saved.selfHeal
+    }
+    if (held.procedure !== undefined) {
+      const { procedureStepIndex, instruction, error, selfHeal } = held.procedure
+      failProcedureReplay(procedureStepIndex, instruction, error)
+      pendingSelfHeal = selfHeal
+    }
+  }
 
   // Classify the step by resolution provenance once. A step that reads a live secret
   // ({{secret:X}} / [secret:*] marker) or sets an env/secret variable is non-cacheable: the loop
@@ -627,27 +682,22 @@ export async function executeStep(
       return judged.reason
     }
     let finalState: ScreenState
+    let screenshot: Buffer | undefined
     try {
-      const settled = await settle(
-        () => withAbort(ports.adapter.observe(), ports.abortSignal),
-        {
-          maxPolls: DEFAULT_SETTLE_MAX_POLLS,
-          intervalMs: VERIFY_SETTLE_INTERVAL_MS,
-          deadline,
-          signal: ports.abortSignal,
-        },
-      )
+      const settled = await session.observe({
+        settle: { maxPolls: settlePolicy.maxPolls, intervalMs: settlePolicy.verifyIntervalMs },
+        screenshot: gate.attachImage,
+        deadline,
+        signal: ports.abortSignal,
+      })
       finalState = settled.state
+      screenshot = settled.screenshot
     } catch (observeError: unknown) {
       const abortDuringObserve = checkAbort()
       if (abortDuringObserve) return abortDuringObserve
       return judge(endingVerifierError(observeError), NO_CITATION_SOURCES, false)
     }
     stepRecord.start(finalState)
-    let screenshot: Buffer | undefined
-    if (gate.attachImage && ports.adapter.screenshot) {
-      try { screenshot = await withAbort(ports.adapter.screenshot(), ports.abortSignal) } catch { /* best-effort */ }
-    }
     const abortBeforeVerify = checkAbort()
     if (abortBeforeVerify) return abortBeforeVerify
     const record = stepRecord.snapshot()
@@ -727,67 +777,22 @@ export async function executeStep(
   const initialAbort = checkAbort()
   if (initialAbort) return initialAbort
 
-  let screenshotBefore: Buffer | undefined
-  if (ports.adapter.screenshot) {
-    try { screenshotBefore = await withAbort(ports.adapter.screenshot(), ports.abortSignal) } catch { /* best-effort */ }
-  }
-
-  // The single execute step: resolve secret templates, then dispatch to the adapter (or the
-  // setVariable callback). Every dispatch path, the heal's re-execute included, goes through it,
-  // so redact-before-record is single-sourced.
-  const executeResolvedAction = async (
-    toExecute: Action,
-    options: { keepRawData?: boolean } = {},
-  ): Promise<{ result: ActionResult; error?: string; rawData?: unknown }> => {
-    // A literal `[secret:NAME]` would type the placeholder text itself.
-    const refusal = literalSecretMarkerRefusal(toExecute)
-    if (refusal !== undefined) return { result: { success: false, error: refusal }, error: refusal }
-    let result: ActionResult
-    let rawData: unknown
-    try {
-      // Templates resolve inside the try, so a MissingSecretError never reaches the adapter.
-      const actionForExecution = resolveSecretTemplatesInValue(toExecute, ports.secretStore)
-
-      if (actionForExecution.type === 'setVariable') {
-        // setVariable runs through the callback, not the adapter.
-        const sv = actionForExecution as Extract<Action, { type: 'setVariable' }>
-        ports.onSetVariable?.(sv.name, sv.value)
-        result = { success: true }
-      } else {
-        let actionToExecute = actionForExecution
-        if (actionForExecution.type === 'fileUpload' && ports.resolveUploadPath) {
-          // Path resolution is injected; the loop never touches paths.
-          const resolveUpload = ports.resolveUploadPath
-          actionToExecute = { ...actionForExecution, files: actionForExecution.files.map(f => resolveUpload(f)) }
-        }
-        let finishAnnotation: (() => RecordingAnnotationWitness | undefined) | undefined
-        try { finishAnnotation = ports.adapter.recording?.beginAnnotation?.() } catch { /* Optional evidence must not prevent execution. */ }
-        // The adapter's post-action wait ends at the step deadline or abort.
-        const executeOptions: ExecuteOptions = {
-          ...(deadline ? { remainingStepMs: Math.max(0, Math.floor(deadline - performance.now())) } : {}),
-          ...(ports.abortSignal ? { abortSignal: ports.abortSignal } : {}),
-        }
-        const executed = await withAbort(ports.adapter.execute(actionToExecute, executeOptions), ports.abortSignal)
-        if (options.keepRawData) rawData = executed.data
-        let recordingAnnotation: RecordingAnnotationWitness | undefined
-        try { recordingAnnotation = finishAnnotation?.() } catch { /* Withhold an unproven interval. */ }
-        result = redactSecretValue({ ...executed,
-          ...(recordingAnnotation ? { recordingAnnotation } : {}),
-        }, ports.secretRedactor)
-      }
-    } catch (err) {
-      const error = redactSecretValue(err instanceof Error ? err.message : String(err), ports.secretRedactor)
-      return { result: { success: false, error }, error }
-    }
-    const error = !result.success ? (result.error ?? 'Action failed') : undefined
-    return options.keepRawData ? { result, error, rawData } : { result, error }
-  }
+  await session.screenshot({ signal: ports.abortSignal })
 
   for (let actionIndex = 0; ; actionIndex++) {
+    const pastDeadline = !!deadline && performance.now() > deadline
+    // A turn after a stale binding is always live, so a spent planning limit ends the step too.
+    if (
+      ports.abortSignal?.aborted
+      || pastDeadline
+      || meter.actionsExhausted()
+      || meter.planningExhausted()
+    ) await releaseHeld()
+
     const abortBeforeObserve = checkAbort()
     if (abortBeforeObserve) return abortBeforeObserve
 
-    if (deadline && performance.now() > deadline) {
+    if (pastDeadline) {
       const timedOut = `Step timed out after ${ports.stepTimeout}ms`
       recordUnverifiedEnding('timeout', timedOut)
       return failure(timedOut)
@@ -799,18 +804,17 @@ export async function executeStep(
     // 1. Settle and observe: the settled observation is the next sub-action's stateBefore.
     let screenState: ScreenState
     let settledHash: string
+    let screenshot: Buffer | undefined
     try {
-      const settled = await settle(
-        () => withAbort(ports.adapter.observe(), ports.abortSignal),
-        {
-          maxPolls: DEFAULT_SETTLE_MAX_POLLS,
-          intervalMs: DEFAULT_SETTLE_INTERVAL_MS,
-          deadline,
-          signal: ports.abortSignal,
-        },
-      )
+      const settled = pendingStaleBinding?.observation ?? await session.observe({
+        settle: { maxPolls: settlePolicy.maxPolls, intervalMs: settlePolicy.planIntervalMs },
+        screenshot: true,
+        deadline,
+        signal: ports.abortSignal,
+      })
       screenState = settled.state
       settledHash = settled.hash
+      screenshot = settled.screenshot
       stepRecord.start(screenState)
     } catch (err) {
       const abortResult = checkAbort()
@@ -822,11 +826,7 @@ export async function executeStep(
       recorder.attachStateAfter(pendingBoundary, screenState)
     }
 
-    let screenshot: Buffer | undefined
-    if (ports.adapter.screenshot) {
-      try { screenshot = await withAbort(ports.adapter.screenshot(), ports.abortSignal) } catch { /* best-effort */ }
-    }
-
+    if (ports.abortSignal?.aborted) await releaseHeld()
     const abortAfterObserve = checkAbort()
     if (abortAfterObserve) return abortAfterObserve
 
@@ -851,6 +851,7 @@ export async function executeStep(
         screenshot = compressed.buffer
         captureDims = { imageWidth: compressed.imageWidth, imageHeight: compressed.imageHeight }
       } catch (err) {
+        await releaseHeld()
         const abortResult = checkAbort()
         if (abortResult) return abortResult
         throw err
@@ -870,6 +871,7 @@ export async function executeStep(
           }
         }
       } catch (err) {
+        await releaseHeld()
         const abortResult = checkAbort()
         if (abortResult) return abortResult
         throw err
@@ -957,7 +959,12 @@ export async function executeStep(
 
     let planResult: PlanResult
     let cached = false
+    // A live re-issue of a saved cache turn on the proposed ref: the saved path treats it as that
+    // turn, the evidence as live.
+    let standsForCached = false
     let procedureReplayed = false
+    // The same for a saved procedure turn: its cursor, fold and failure treat it as that turn.
+    let standsForProcedure = false
     // A passed guard authorizes one dispatch; the cursor and fold commit only after it succeeds.
     let pendingProcedureReplay: {
       procedureStepIndex: number
@@ -971,6 +978,7 @@ export async function executeStep(
 
     // 2b. Each test step replays one body step under the full guard; a miss ends the flow.
     if (procedureReplay && !procedureReplay.aborted
+      && pendingStaleBinding === undefined
       && procedureReplay.attempted === 0
       && procedureReplay.nextIndex < procedureReplay.payload.steps.length) {
       const replayState = procedureReplay
@@ -1053,7 +1061,8 @@ export async function executeStep(
         envVars: cacheEnvVars,
         screenIdentityHash: settledHash,
       }))
-      const hit = await ports.cache!.get(cacheKey)
+      // The turn after a stale binding is planned live; its key is still held and written.
+      const hit = pendingStaleBinding === undefined ? await ports.cache!.get(cacheKey) : null
       if (hit) {
         // A stored target is re-found strictly in the fresh observation, never by a pick.
         const replay = replayFromCache(hit, screenState.elements)
@@ -1215,6 +1224,7 @@ export async function executeStep(
           ports.abortSignal,
         )
       } catch (planError: unknown) {
+        await releaseHeld()
         context.planningCallGate = undefined
         if (meter.planningCallsUsed === planningCallsBefore) meter.tryDebitPlanningCall()
         recorder.recordServedReadTraces(ports.drainMemoryReadTraces?.() ?? [])
@@ -1287,6 +1297,7 @@ export async function executeStep(
     let gateAttempts: GroundingAttempt[] | undefined = rawPlan.groundingAttempts
     let gateForcedError: string | undefined
     let gateForcedRefMiss = false
+    let gateMissedRef: string | undefined
     let residualStatedTargets: StatedTargets | undefined
     if (cached) {
       const gateResult = groundActionPlan({
@@ -1299,6 +1310,7 @@ export async function executeStep(
       } else {
         gateForcedError = gateResult.error.message
         gateForcedRefMiss = gateResult.error.code === 'ref_not_in_snapshot'
+        gateMissedRef = gateResult.error.ref
       }
     } else if (
       !procedureReplayed
@@ -1320,11 +1332,12 @@ export async function executeStep(
       } else {
         gateForcedError = gateResult.error.message
         gateForcedRefMiss = gateResult.error.code === 'ref_not_in_snapshot'
+        gateMissedRef = gateResult.error.ref
       }
     }
     const statedTargets = rawPlan.statedTargets ?? residualStatedTargets
 
-    // Redacted before record, and recomputed to the heal trail if the heal fires.
+    // Redacted before record.
     let grounding = buildGroundingEvidence(
       action,
       screenState.elements,
@@ -1332,6 +1345,36 @@ export async function executeStep(
       statedTargets,
       recordMask,
     )
+    if (pendingStaleBinding !== undefined) {
+      const { proposal, refused } = pendingStaleBinding
+      const answered = proposal.kind === 'proposed' && !rawPlan.stepFailed
+      if (answered && grounding !== undefined && usesProposedRefs(normalizedAction, proposal.refs)) {
+        grounding = { ...grounding, usedProposedRef: true }
+      }
+      // A race the planner resolves on the proposal teaches knowledge nothing.
+      const sameAction = answered && isSameActionOnProposal(refused, normalizedAction, proposal.refs)
+      if (sameAction) {
+        const saved = pendingStaleBinding.held?.saved
+        if (saved !== undefined) {
+          standsForCached = true
+          cacheKey = saved.key
+          storedCompletesStep = saved.storedCompletesStep
+        }
+        const procedure = pendingStaleBinding.held?.procedure
+        if (procedure !== undefined) {
+          standsForProcedure = true
+          pendingProcedureReplay = {
+            procedureStepIndex: procedure.procedureStepIndex,
+            instruction: procedure.instruction,
+          }
+        }
+        pendingStaleBinding.held = undefined
+      } else {
+        await releaseHeld()
+      }
+    }
+    pendingStaleBinding = undefined
+    context.staleBinding = undefined
 
     const abortAfterPlan = checkAbort()
     if (abortAfterPlan) return abortAfterPlan
@@ -1364,18 +1407,37 @@ export async function executeStep(
     // 3. Execute: templates resolve only here; a replay-gate rejection never reaches the adapter.
     let execResult: ActionResult
     let execError: string | undefined
+    // The core's status for the result kept; undefined when the loop answered the action itself.
+    let coreStatus: CtrlStatus | undefined
+    // The evidence of the dispatch whose result is kept; a result the loop built has none.
+    let operationEvidence: OperationEvidence | undefined
     let unresolvedEnding: string | undefined
-    // One pre-dispatch debit per executed action; a refused stated target is never debited.
     const targetRefusal = gateForcedError === undefined && statedTargets !== undefined
       ? judgeStatedTargets(statedTargets, normalizedAction, screenState.elements, recordMask)
       : undefined
-    if (gateForcedError === undefined && targetRefusal === undefined) meter.tryDebitAction()
-    // Judged on the settled `screenState` only, never a live probe.
-    const idempotentNoop = gateForcedError === undefined && targetRefusal === undefined
-      ? desiredStateSatisfied(normalizedAction, screenState)
-      : undefined
     // Every pre-adapter dispatch decision happens here; helpers live in compound and verifier.
     const dispatchVerb = normalizedAction.type
+    // Each dispatch debits its own action; the loop debits only the verbs it answers itself. A
+    // refused action is never debited.
+    if (
+      gateForcedError === undefined
+      && targetRefusal === undefined
+      && (dispatchVerb === 'reportValue'
+        || (dispatchVerb === 'assertAI' && !!ports.verifier?.judgeClaim)
+        || (dispatchVerb === 'extractAI' && !!ports.verifier?.extractData))
+    ) meter.tryDebitAction()
+    // The desired state is judged on the settled screen, so only the first dispatch is handed it.
+    const firstDispatch: CtrlDispatchContext = {
+      ...dispatchContext,
+      screen: screenState,
+      meter,
+      staleBindingObserve: {
+        settle: { maxPolls: settlePolicy.maxPolls, intervalMs: settlePolicy.planIntervalMs },
+        screenshot: true,
+      },
+    }
+    // A lost or changed binding comes back with the core's fresh observation; nothing is resent.
+    let staleBinding: CtrlStaleBinding | undefined
     // Value-bearing evidence is masked before record through recordMask.
     if (gateForcedError !== undefined) {
       execResult = { success: false, error: gateForcedError }
@@ -1402,19 +1464,27 @@ export async function executeStep(
         line: readLine({ index: stepRecord.recordedActions().length + 1, ...read }),
       })
     } else if (dispatchVerb === 'uniqueValue') {
-      // Cache replay re-enters this branch and mints a fresh value, because it must be unique.
-      const prefix = String((action as { prefix?: unknown }).prefix ?? '')
-      const minted = mintUniqueValue({ prefix }, ports.uniqueValueGenerator ?? defaultUniqueValueGenerator)
-      execResult = minted
-      execError = undefined
-      const uv = readUniqueValueMeta(minted)
-      if (uv) {
-        stepRunValues.add(uv.value)
-        ports.workingMemory?.capture(
-          [{ key: prefix, value: recordMask(uv.value), kind: 'extracted-value', provenance: 'toolResult', stepIndex: actionIndex }],
-          { step: actionIndex },
-        )
+      // The core mints and writes the masked working-memory entry; the loop keeps the raw value.
+      const workingMemory = ports.workingMemory
+      let minted: CtrlDispatchResult
+      try {
+        minted = await session.dispatch(normalizedAction, {
+          ...firstDispatch,
+          uniqueValueGenerator: ports.uniqueValueGenerator,
+          ...(workingMemory ? { workingMemory: { sink: workingMemory, actionIndex } } : {}),
+        })
+      } catch (err) {
+        const abortResult = checkAbort()
+        if (abortResult) return abortResult
+        throw err
       }
+      if ('staleBinding' in minted) staleBinding = minted.staleBinding
+      execResult = minted.result
+      execError = undefined
+      coreStatus = minted.status
+      operationEvidence = minted.operationEvidence
+      const uv = readUniqueValueMeta(minted.result)
+      if (uv) stepRunValues.add(uv.value)
     } else if (dispatchVerb === 'assertAI' && ports.verifier?.judgeClaim) {
       // One judgment per attempt through the verifier's model lane, never the adapter. A true
       // verdict continues; a false verdict goes back to the planner as a self-correcting error; a
@@ -1506,33 +1576,22 @@ export async function executeStep(
         execError = undefined
       }
     } else if (dispatchVerb === 'assertValue') {
-      // The adapter reads once and the runner compares; judged on the raw read, recorded masked.
-      const read = await executeResolvedAction(normalizedAction, { keepRawData: true })
-      if (!read.result.success) {
-        execResult = read.result
-        execError = read.error
-      } else {
-        const av = action as { source?: unknown; expr?: unknown; op?: unknown; expected?: unknown }
-        const source = typeof av.source === 'string' ? av.source : (av.expr !== undefined ? 'expr' : 'unknown')
-        const plannedExpected = (normalizedAction as { expected?: unknown }).expected
-        const expected = typeof plannedExpected === 'string'
-          ? resolveSecretTemplatesInValue(plannedExpected, ports.secretStore)
-          : undefined
-        const judged = assertValueReadText(source, read.rawData)
-        const outcome = compareAssertValue({
-          source, op: av.op as AssertValueOp, expected, actual: judged.actual,
-          ...(judged.entries !== undefined ? { entries: judged.entries } : {}),
-        })
-        const maskedActual = assertValueReadText(source, redactSecretValue(read.rawData, ports.secretRedactor)).actual
-        const recordedActual = typeof maskedActual === 'string' ? recordMask(maskedActual) : maskedActual
-        const recordedOutcome: AssertValueResult = {
-          source: outcome.source,
-          op: outcome.op,
-          passed: outcome.passed,
-          ...(outcome.expected !== undefined ? { expected: recordMask(outcome.expected) } : {}),
-          ...(recordedActual !== undefined ? { actual: recordedActual } : {}),
-        }
-        recorder.recordAssertOutcome(recordedOutcome)
+      // The core reads once and compares on the raw read; only the masked outcome comes back.
+      let read: CtrlDispatchResult
+      try {
+        read = await session.dispatch(normalizedAction, firstDispatch)
+      } catch (err) {
+        const abortResult = checkAbort()
+        if (abortResult) return abortResult
+        throw err
+      }
+      if ('staleBinding' in read) staleBinding = read.staleBinding
+      execResult = read.result
+      execError = read.error
+      coreStatus = read.status
+      operationEvidence = read.operationEvidence
+      const recordedOutcome = readAssertValueOutcomeMeta(execResult)
+      if (recordedOutcome !== undefined) {
         const assertActual = typeof recordedOutcome.actual === 'string'
           ? ` (read "${recordedOutcome.actual}")`
           : recordedOutcome.actual === null ? ' (read null)' : ''
@@ -1546,141 +1605,92 @@ export async function executeStep(
             passed: recordedOutcome.passed,
           },
         })
-        if (recordedOutcome.passed) {
-          execResult = { success: true, metadata: { assertValueOutcome: recordedOutcome } }
-          execError = undefined
-        } else {
-          const failMsg = `assertValue on source "${source}" (${recordedOutcome.op}) did not hold — re-observe or declare the step failed via stepFailed.`
-          execResult = { success: false, error: failMsg, metadata: { assertValueOutcome: recordedOutcome } }
-          execError = failMsg
-        }
       }
     } else if (dispatchVerb === 'storageState') {
-      // The recorded and executed objects differ: the storage-state blob is never recorded.
-      const ss = action as { op?: unknown; name?: unknown }
-      const op = ss.op
-      const name = String(ss.name ?? '')
-      if (op === 'save') {
-        const read = await executeResolvedAction(normalizedAction)
-        if (!read.result.success) {
-          execResult = read.result
-          execError = read.error
-        } else if (!ports.storageState) {
-          const unavailable = `storageState persistence unavailable: no storage-state store is bound to this run.`
-          execResult = { success: false, error: unavailable }
-          execError = unavailable
-        } else {
-          // Strip-before-record: the raw blob in read.result.data NEVER reaches evidence.
-          const ref = await ports.storageState.save(name, read.result.data)
-          execResult = { success: true, metadata: { storageState: { name: ref.name, fingerprint: ref.fingerprint } } }
-          execError = undefined
-        }
-      } else {
-        // restore
-        if (!ports.storageState) {
-          const unavailable = `storageState persistence unavailable: no storage-state store is bound to this run.`
-          execResult = { success: false, error: unavailable }
-          execError = unavailable
-        } else {
-          const blob = await ports.storageState.load(name)
-          if (blob === undefined) {
-            const missing = `storageState "${name}" not found under the run's .agent-qa/storage-states directory.`
-            execResult = { success: false, error: missing }
-            execError = missing
-          } else {
-            // Inject the blob into the EXECUTED action only; the recorded action carries just the name.
-            const executed = { ...(normalizedAction as unknown as Record<string, unknown>), state: blob } as unknown as Action
-            const read = await executeResolvedAction(executed)
-            execResult = read.result.success
-              ? { success: true, metadata: { storageState: { name } } }
-              : { success: false, ...(read.result.error !== undefined ? { error: read.result.error } : {}) }
-            execError = read.error
-          }
-        }
+      // The core puts the blob on the executed action only; the recorded action keeps the name.
+      let stored: CtrlDispatchResult
+      try {
+        stored = await session.dispatch(normalizedAction, {
+          ...firstDispatch,
+          storageState: ports.storageState,
+        })
+      } catch (err) {
+        const abortResult = checkAbort()
+        if (abortResult) return abortResult
+        throw err
       }
-    } else if (idempotentNoop !== undefined) {
-      // A satisfied state skips the tap with no input, success false and no error; still metered.
-      execResult = {
-        success: false,
-        metadata: { idempotentNoop: { ...idempotentNoop, inputSent: false } },
-      }
+      if ('staleBinding' in stored) staleBinding = stored.staleBinding
+      execResult = stored.result
+      execError = stored.error
+      coreStatus = stored.status
+      operationEvidence = stored.operationEvidence
     } else {
-      const outcome = await executeResolvedAction(normalizedAction)
+      // A satisfied desired state comes back with no input, success false and no error.
+      let outcome: CtrlDispatchResult
+      try {
+        outcome = await session.dispatch(normalizedAction, firstDispatch)
+      } catch (err) {
+        const abortResult = checkAbort()
+        if (abortResult) return abortResult
+        throw err
+      }
+      if ('staleBinding' in outcome) staleBinding = outcome.staleBinding
       execResult = outcome.result
       execError = outcome.error
+      coreStatus = outcome.status
+      operationEvidence = outcome.operationEvidence
     }
 
     const abortAfterExecute = checkAbort()
     if (abortAfterExecute) return abortAfterExecute
 
-    // 3b. Heal once per action by re-finding every ref lane strictly in a fresh observation.
-    let healUnproven: 'absent' | 'not-unique' | undefined
-    let actedState: ScreenState = screenState
-    let recordedPair: RecordedPair = {
-      plannedAction: action as unknown as SchemaAction,
-      stateBefore: screenState,
-    }
-    if (
-      execError !== undefined
-      && (gateForcedRefMiss || isRefResolutionFailure(execError) || startsBindingHeal(execResult))
-      && !meter.actionsExhausted()
-      && unresolvedEnding === undefined
-    ) {
-      let freshState: ScreenState
+    // 3a. A ref the gate or the adapter could not find sends nothing more: the core observes
+    // afresh and the next turn plans on that observation.
+    const refTurn = unresolvedEnding === undefined
+      && firstRefField(normalizedAction) !== undefined
+    const gateRefMiss = refTurn && gateForcedRefMiss ? gateForcedError : undefined
+    const refMiss = gateRefMiss ?? (
+      refTurn
+        && coreStatus === 'failed'
+        && execError !== undefined
+        && isRefResolutionFailure(execError)
+        ? execError
+        : undefined
+    )
+    if (refMiss !== undefined) {
+      const missedRef = gateRefMiss !== undefined ? gateMissedRef : refNamedInFailure(refMiss)
+      const miss = { error: refMiss, ...(missedRef !== undefined ? { ref: missedRef } : {}) }
+      let reported: CtrlStaleBindingResult
       try {
-        freshState = await withAbort(ports.adapter.observe(), ports.abortSignal)
+        reported = await session.reportRefMiss(normalizedAction, miss, {
+          ...dispatchContext,
+          screen: screenState,
+          staleBindingObserve: {
+            settle: { maxPolls: settlePolicy.maxPolls, intervalMs: settlePolicy.planIntervalMs },
+            screenshot: true,
+          },
+        })
       } catch (err) {
-        const abortDuringHeal = checkAbort()
-        if (abortDuringHeal) return abortDuringHeal
+        const abortResult = checkAbort()
+        if (abortResult) return abortResult
         throw err
       }
-      const freshElements = freshState.elements
-      const heal = regroundFailedRef(action, screenState.elements, freshElements, recordMask)
-      if (heal?.kind === 'resolved') {
-        grounding = grounding?.stated !== undefined
-          ? { ...heal.grounding, stated: grounding.stated }
-          : heal.grounding
-        let healRefusal: TargetRefusal | undefined
-        for (const lane of heal.lanes) {
-          const stated = statedTargets?.[lane.field]
-          if (stated === undefined) continue
-          healRefusal = judgeLane(lane.field, 'heal', stated, lane.element, freshElements, recordMask)
-          if (healRefusal !== undefined) break
-        }
-        if (healRefusal !== undefined) {
-          execResult = {
-            success: false,
-            error: healRefusal.message,
-            metadata: { ...(execResult.metadata ?? {}), targetRefusal: healRefusal.block },
-          }
-          execError = healRefusal.message
-        } else {
-          let patched = normalizedAction
-          for (const lane of heal.lanes) patched = patchRef(patched, lane.field, lane.ref)
-          meter.tryDebitAction()
-          const outcome = await executeResolvedAction(patched)
-          execResult = outcome.result
-          execError = outcome.error
-          action = redactSecretValue(patched, ports.secretRedactor)
-          actedState = stampCaptureMode(freshState, captureStamp)
-          recordedPair = {
-            ...recordedPair,
-            healedDispatch: { action: action as unknown as SchemaAction, stateBefore: actedState },
-          }
-          lastPlannedAction = action
-          const abortAfterHeal = checkAbort()
-          if (abortAfterHeal) return abortAfterHeal
-        }
-      } else if (heal?.kind === 'unproven') {
-        healUnproven = heal.reason
-        const binding = readBindingOutcomeMeta(execResult)
-        if (binding !== undefined) {
-          execResult = {
-            ...execResult,
-            metadata: { ...execResult.metadata, binding: { ...binding, heal: heal.reason } },
-          }
-        }
+      staleBinding = reported.staleBinding
+      coreStatus = reported.status
+      if (gateRefMiss !== undefined) {
+        // Nothing was dispatched, so the core's result is the record.
+        execResult = reported.result
+        execError = reported.error
+      } else {
+        // The failed send keeps its own result; the core adds what it found.
+        const binding: unknown = reported.result.metadata?.['binding']
+        execResult = { ...execResult, metadata: { ...(execResult.metadata ?? {}), binding } }
       }
+    }
+
+    const recordedPair: RecordedPair = {
+      plannedAction: action as unknown as SchemaAction,
+      stateBefore: screenState,
     }
 
     const scrollMeta = readScrollUntilVisibleMeta(execResult)
@@ -1692,10 +1702,7 @@ export async function executeStep(
       compoundInputs.push({ subActionIndex: recorder.subActionCount, kind: 'fill', count: 1 })
     }
 
-    // Only the typed, masked operation evidence persists; the adapter's metadata key is removed.
-    const taken = takeOperationEvidence(execResult, recordMask, action.type)
-    execResult = taken.result
-    const operationEvidence = taken.evidence
+    // Only the typed, masked operation evidence persists; the core removed the adapter's raw keys.
     const decisionEvidence: DecisionEvidence | undefined = operationEvidence !== undefined
       ? { ...(liveDecisionEvidence ?? {}), operationEvidence }
       : liveDecisionEvidence
@@ -1714,15 +1721,18 @@ export async function executeStep(
     const historyResult = readIdempotentNoopMeta(execResult)?.inputSent === false
       ? 'no-input'
       : 'success'
+    const coreRefused = coreStatus === 'refused'
     const recordedOutcome: RecordedActionOutcome =
-      gateForcedError !== undefined || execResult.metadata?.['targetRefusal'] !== undefined
+      gateForcedError !== undefined
+        || execResult.metadata?.['targetRefusal'] !== undefined
+        || coreRefused
         ? 'refused'
         : historyResult === 'no-input'
           ? 'no-input'
           : execError !== undefined ? 'failure' : 'success'
     const actedRef = 'ref' in action && typeof action.ref === 'string' ? action.ref : undefined
     const actedElement = actedRef !== undefined
-      ? actedState.elements.find((element) => element.ref === actedRef)
+      ? screenState.elements.find((element) => element.ref === actedRef)
       : undefined
     if (recordedOutcome !== 'refused') lastExecutedAction = action
     stepRecord.addAction({
@@ -1731,6 +1741,7 @@ export async function executeStep(
         ? { element: { role: actedElement.role, name: recordMask(actedElement.name) } }
         : {}),
       outcome: recordedOutcome,
+      ...(coreRefused ? { coreRefused: true } : {}),
       ...(execError !== undefined ? { error: recordMask(execError) } : {}),
       ...(operationEvidence !== undefined ? { operationEvidence } : {}),
     })
@@ -1748,6 +1759,7 @@ export async function executeStep(
       procedureReplay.nextIndex++
       recordProcedureReplaySource()
       pendingProcedureReplay = undefined
+      if (standsForProcedure) resolvedProcedureStepIndex = advancedProcedureStepIndex
     }
 
     const viewport: Viewport = {
@@ -1756,7 +1768,7 @@ export async function executeStep(
     }
 
     // setVariable with stepComplete skips verification: the runner sets the variable itself.
-    if (action.type === 'setVariable' && rawPlan.stepComplete) {
+    if (action.type === 'setVariable' && rawPlan.stepComplete && execError === undefined) {
       recorder.recordSubAction({
         plan: reasoning,
         ...recordedPair,
@@ -1775,33 +1787,42 @@ export async function executeStep(
     const annotation = buildAnnotation(action, execResult, viewport, !!execError)
 
     // Best-effort "after" screenshot for artifacts.
-    if (ports.adapter.screenshot) {
-      try { await withAbort(ports.adapter.screenshot(), ports.abortSignal) } catch { /* best-effort */ }
-    }
+    await session.screenshot({ signal: ports.abortSignal })
     const abortAfterPostShot = checkAbort()
     if (abortAfterPostShot) return abortAfterPostShot
 
     // 4. EXECUTION FAILURE: replan with the failure as context. The failed sub-action's stateAfter
     // is the next observation, and a failed replay of a saved path arms the heal.
     if (execError) {
-      if (pendingProcedureReplay !== undefined && procedureReplay) {
-        procedureReplay.aborted = true
-        procedureReplay.executionFailure = {
-          procedureStepIndex: pendingProcedureReplay.procedureStepIndex,
-        }
-        recordProcedureReplaySource()
-        procedureHintStaged = {
-          procedureId: procedureReplay.match.id,
-          anchors: [procedureReplay.match.flowAnchor],
-          block: renderProcedureHintBlock(
-            procedureReplay.match,
-            procedureReplay.payload,
-            `Guarded replay execution failed at procedure step `
-              + `${pendingProcedureReplay.procedureStepIndex + 1} `
-              + `("${pendingProcedureReplay.instruction}"): ${execError}`,
-            recordMask,
-          ),
-        }
+      const proposed = staleBinding?.proposal.kind === 'proposed'
+      const selfHeal: Decision = {
+        plan: reasoning,
+        plannedAction: recordedPair.plannedAction,
+        result: toRecordedActionResult(toSchemaResult(execResult, annotation)),
+      }
+      // A failed procedure replay aborts the flow; a proposal holds that until the planner answers.
+      const heldProcedure = proposed && pendingProcedureReplay !== undefined && procedureReplay
+        ? { ...pendingProcedureReplay, error: execError, selfHeal }
+        : undefined
+      if (pendingProcedureReplay !== undefined && heldProcedure === undefined) {
+        failProcedureReplay(
+          pendingProcedureReplay.procedureStepIndex,
+          pendingProcedureReplay.instruction,
+          execError,
+        )
+      } else if (
+        pendingProcedureReplay === undefined
+        && resolvedProcedureStepIndex !== undefined
+        && procedureReplay
+        && !procedureReplay.aborted
+        && !proposed
+      ) {
+        // A refusal with a proposal sent nothing, so it leaves the replay to the turns after it.
+        failProcedureReplay(
+          resolvedProcedureStepIndex,
+          procedureReplay.payload.steps[resolvedProcedureStepIndex].instruction,
+          execError,
+        )
       }
       const failedIdx = recorder.recordSubAction({
         plan: reasoning,
@@ -1819,39 +1840,68 @@ export async function executeStep(
       context.subActionHistory!.push({
         action: JSON.stringify(action),
         reasoning,
-        result: 'failure',
+        result: coreRefused ? 'refused' : 'failure',
         error: execError,
         data: guardActionData(execResult.data, ports.guardBlob),
         ...historyEvidence,
       })
 
-      // A failed replay of a cached plan invalidates that key and re-plans.
-      if (cached && cacheKey && ports.cache) {
+      const savedTurn = cached || standsForCached
+      const heldSaved = proposed && savedTurn && cacheKey !== undefined && !!ports.cache
+        ? { key: cacheKey, storedCompletesStep, selfHeal }
+        : undefined
+      // A failed replay of a cached plan invalidates that key and re-plans; a proposal holds that
+      // until the planner has answered it.
+      if (savedTurn && cacheKey && ports.cache && heldSaved === undefined) {
         await invalidateKey(cacheKey)
       }
 
-      // Failure context injected for the next planning turn (the surviving mitigation).
-      context.failureContext = `Sub-action ${actionIndex + 1} failed: ${execError}\n` +
-        (healUnproven !== undefined ? `${unprovenHealNote(healUnproven)}\n` : '') +
-        `Failed action: ${JSON.stringify(action)}\n` +
-        `Adapt your approach — try a different element or strategy.`
+      if (staleBinding !== undefined) {
+        // Never the failure context: its heading and last line steer away from the same action.
+        context.failureContext = undefined
+        context.staleBinding = renderStaleBindingBlock({
+          subActionNumber: actionIndex + 1,
+          action,
+          lanes: staleBindingLanes(action, screenState.elements),
+          proposal: staleBinding.proposal,
+          mask: recordMask,
+        })
+        pendingStaleBinding = {
+          observation: staleBinding.observation,
+          proposal: staleBinding.proposal,
+          refused: normalizedAction,
+          ...(proposed
+            ? {
+                held: {
+                  cautionAction: action,
+                  cautionState: screenState,
+                  ...(heldSaved !== undefined ? { saved: heldSaved } : {}),
+                  ...(heldProcedure !== undefined ? { procedure: heldProcedure } : {}),
+                },
+              }
+            : {}),
+        }
+      } else {
+        // Failure context injected for the next planning turn (the surviving mitigation).
+        context.failureContext = `Sub-action ${actionIndex + 1} failed: ${execError}\n` +
+          `Failed action: ${JSON.stringify(action)}\n` +
+          `Adapt your approach — try a different element or strategy.`
+      }
 
       pendingBoundary = failedIdx
-      if (cached || procedureReplayed) {
-        pendingSelfHeal = {
-          plan: reasoning,
-          plannedAction: recordedPair.plannedAction,
-          result: toRecordedActionResult(toSchemaResult(execResult, annotation)),
-        }
-      }
-      // A grounding miss is a failed action, so every execution failure stages one caution lookup.
-      stageFailureCautions(action, actedState)
+      if (
+        (savedTurn || procedureReplayed || standsForProcedure)
+        && heldSaved === undefined
+        && heldProcedure === undefined
+      ) pendingSelfHeal = selfHeal
+      // Every execution failure stages one caution lookup; a proposal's is held until the answer.
+      if (pendingStaleBinding?.held === undefined) stageFailureCautions(action, screenState)
       continue
     }
 
     // Execution succeeded — clear failure context.
     context.failureContext = undefined
-    if (cached && cacheKey !== undefined) replayedKeys.push(cacheKey)
+    if ((cached || standsForCached) && cacheKey !== undefined) replayedKeys.push(cacheKey)
 
     // A report leaves the end of the saved path where it was; any other turn not held ends it.
     // Every other turn takes its place in the path, held or not, so a turn that cannot replay
@@ -1862,14 +1912,15 @@ export async function executeStep(
       && !typesRunValue(normalizedAction)
     if (!isReport) {
       pathEndsAtLastHeld = false
-      if (saveable && cacheActive && !procedureReplayed && cacheKey !== undefined) {
+      const procedureTurn = procedureReplayed || standsForProcedure
+      if (saveable && cacheActive && !procedureTurn && cacheKey !== undefined) {
         savedPath.push({
           key: cacheKey,
           action: normalizedAction,
           elements: screenState.elements,
           statedTargets,
           turn: actionIndex,
-          storedCompletesStep: cached ? storedCompletesStep : undefined,
+          storedCompletesStep: cached || standsForCached ? storedCompletesStep : undefined,
         })
         pathEndsAtLastHeld = true
       }
@@ -1881,27 +1932,22 @@ export async function executeStep(
     if (rawPlan.stepComplete && ports.verifier) {
       // Every completion claim is judged by the verifier; its own re-observation is stateAfter.
       let afterState: ScreenState
+      let verifyScreenshot: Buffer | undefined
       try {
         // The verifier must not judge a screen that is still changing, such as a composer that
-        // has not cleared yet, so the frames settle compares are VERIFY_SETTLE_INTERVAL_MS apart.
-        const settledAfter = await settle(
-          () => withAbort(ports.adapter.observe(), ports.abortSignal),
-          {
-            maxPolls: DEFAULT_SETTLE_MAX_POLLS,
-            intervalMs: VERIFY_SETTLE_INTERVAL_MS,
-            deadline,
-            signal: ports.abortSignal,
-          },
-        )
+        // has not cleared yet, so the frames settle compares are the verify interval apart.
+        const settledAfter = await session.observe({
+          settle: { maxPolls: settlePolicy.maxPolls, intervalMs: settlePolicy.verifyIntervalMs },
+          screenshot: true,
+          deadline,
+          signal: ports.abortSignal,
+        })
         afterState = settledAfter.state
+        verifyScreenshot = settledAfter.screenshot
       } catch (err) {
         const abortResult = checkAbort()
         if (abortResult) return abortResult
         throw err
-      }
-      let verifyScreenshot: Buffer | undefined
-      if (ports.adapter.screenshot) {
-        try { verifyScreenshot = await withAbort(ports.adapter.screenshot(), ports.abortSignal) } catch { /* best-effort */ }
       }
 
       const abortBeforeVerify = checkAbort()
@@ -1988,7 +2034,9 @@ export async function executeStep(
         pendingSelfHeal = undefined
         await flushSavedPath({ turn: actionIndex, report: isReport }, judged.evidence)
         // The verifier accepted a replayed step, so re-arm the carry when body steps remain.
-        if (procedureReplayed) rearmProcedureFlowCarry()
+        if (procedureReplayed || standsForProcedure || resolvedProcedureStepIndex !== undefined) {
+          rearmProcedureFlowCarry()
+        }
         return finish('passed', { pass: true, reasoning: verifierReasoning ?? 'Step completed' })
       }
 
@@ -2005,14 +2053,14 @@ export async function executeStep(
         return failure(`Application error: ${verifyResult.verification.reasoning}`)
       }
 
-      if (procedureReplayed && procedureReplay && !procedureReplay.aborted
-        && advancedProcedureStepIndex !== undefined) {
+      const rejectedProcedureStepIndex = advancedProcedureStepIndex ?? resolvedProcedureStepIndex
+      if (procedureReplay && !procedureReplay.aborted && rejectedProcedureStepIndex !== undefined) {
         procedureReplay.aborted = true
         procedureReplay.verifierRejection = {
-          procedureStepIndex: advancedProcedureStepIndex,
+          procedureStepIndex: rejectedProcedureStepIndex,
         }
         recordProcedureReplaySource()
-        const rejectedStep = procedureReplay.payload.steps[advancedProcedureStepIndex]
+        const rejectedStep = procedureReplay.payload.steps[rejectedProcedureStepIndex]
         procedureHintStaged = {
           procedureId: procedureReplay.match.id,
           anchors: [procedureReplay.match.flowAnchor],
@@ -2020,7 +2068,7 @@ export async function executeStep(
             procedureReplay.match,
             procedureReplay.payload,
             `Guarded replay verifier rejected procedure step `
-              + `${advancedProcedureStepIndex + 1} ("${rejectedStep.instruction}"): `
+              + `${rejectedProcedureStepIndex + 1} ("${rejectedStep.instruction}"): `
               + verifierReasoning,
             recordMask,
           ),
@@ -2030,7 +2078,7 @@ export async function executeStep(
       // The verifier rejected the completion claim: replan with its reasoning as failure context.
       // The next observation is this sub-action's stateAfter. A rejected replayed claim arms the
       // heal, and a rejected cached claim invalidates every key replayed since the last rejection.
-      if (cached && ports.cache) {
+      if ((cached || standsForCached) && ports.cache) {
         for (const key of replayedKeys) await invalidateKey(key)
       }
       replayedKeys = []
@@ -2056,7 +2104,7 @@ export async function executeStep(
       context.failureContext = `Sub-action ${actionIndex + 1} did not accomplish the goal: ${verifierReasoning}\n` +
         `Adapt your approach — try a different element or strategy.`
       pendingBoundary = failedIdx
-      if (cached || procedureReplayed) {
+      if (cached || standsForCached || procedureReplayed || standsForProcedure) {
         pendingSelfHeal = {
           plan: reasoning,
           plannedAction: recordedPair.plannedAction,
@@ -2092,7 +2140,9 @@ export async function executeStep(
       void idx
       await flushSavedPath({ turn: actionIndex, report: isReport })
       // Verifier-less harness: the trusted completion accepts the replayed step; the carry re-arms.
-      if (procedureReplayed) rearmProcedureFlowCarry()
+      if (procedureReplayed || standsForProcedure || resolvedProcedureStepIndex !== undefined) {
+        rearmProcedureFlowCarry()
+      }
       return success()
     }
 
@@ -2768,6 +2818,26 @@ function firstRefFieldEntry(action: Action): { field: string; ref: string } | un
   return undefined
 }
 
+function staleBindingLanes(action: Action, planned: readonly ElementInfo[]): StaleBindingLane[] {
+  const lanes: StaleBindingLane[] = []
+  for (const lane of BINDING_LANES) {
+    const ref = (action as unknown as Record<string, unknown>)[lane]
+    if (typeof ref !== 'string') continue
+    const element = planned.find((candidate) => candidate.ref === ref)
+    if (element === undefined) {
+      lanes.push({ lane, ref })
+      continue
+    }
+    const row = rowTextOf(element, planned)
+    lanes.push({
+      lane,
+      ref,
+      element: { role: element.role, name: element.name, ...(row !== undefined ? { row } : {}) },
+    })
+  }
+  return lanes
+}
+
 // Element identity first, then page and flow; every lane uses schema's `normalizeAnchor`.
 function deriveFailureCautionAnchors(
   action: Action,
@@ -2794,10 +2864,6 @@ function deriveFailureCautionAnchors(
     anchors.push(normalizeAnchor({ t: 'flow', name: flowName }))
   }
   return anchors
-}
-
-function patchRef(action: Action, field: string, ref: Ref): Action {
-  return { ...(action as unknown as Record<string, unknown>), [field]: ref } as unknown as Action
 }
 
 // A ref-resolved §A8 attempt trail synthesized when the planner/turn supplied none — one
@@ -2834,16 +2900,14 @@ function judgeStatedTargets(
     if (stated === undefined || typeof ref !== 'string') continue
     const element = elements.find((candidate) => candidate.ref === ref)
     if (element === undefined) continue
-    const refusal = judgeLane(lane, 'live', stated, element, elements, scrub)
+    const refusal = judgeLane(lane, stated, element, elements, scrub)
     if (refusal !== undefined) return refusal
   }
   return undefined
 }
 
-// `path` says whether the element is the live ref's or the heal's.
 function judgeLane(
   lane: StatedTargetLane,
-  path: TargetRefusalMeta['path'],
   stated: StatedTarget,
   element: ElementInfo,
   elements: readonly ElementInfo[],
@@ -2867,7 +2931,7 @@ function judgeLane(
   const block: TargetRefusalMeta = {
     kind: 'target-mismatch',
     lane,
-    path,
+    path: 'live',
     stated: statedIdentity,
     observed: observedIdentity,
     reasons,
@@ -2922,71 +2986,13 @@ function firstStatedTarget(statedTargets: StatedTargets | undefined): StatedTarg
   return undefined
 }
 
-type HealLane = { field: StatedTargetLane; ref: Ref; element: ElementInfo }
-
-type RegroundOutcome =
-  | { kind: 'resolved'; lanes: HealLane[]; grounding: GroundingEvidence }
-  | { kind: 'unproven'; reason: 'absent' | 'not-unique' }
-
-// One unproven lane, or two lanes collapsing onto one element, makes the whole heal unproven.
-function regroundFailedRef(
-  action: Action,
-  priorElements: readonly ElementInfo[],
-  freshElements: readonly ElementInfo[],
-  scrub: (value: string) => string,
-): RegroundOutcome | null {
-  const lanes: HealLane[] = []
-  const priorRefs: string[] = []
-  const attempts: GroundingAttempt[] = []
-  let descriptor: TargetDescriptor | undefined
-  for (const field of REF_EVIDENCE_FIELDS) {
-    const priorRef = (action as unknown as Record<string, unknown>)[field]
-    if (typeof priorRef !== 'string') continue
-    const prior = priorElements.find((element) => element.ref === priorRef)
-    if (prior === undefined) return null
-    const row = rowTextOf(prior, priorElements)
-
-    const match = strictMatch({ role: prior.role, name: prior.name, row }, freshElements)
-    if (match.kind !== 'resolved') return { kind: 'unproven', reason: match.kind }
-    const collapsed = lanes.some((lane, i) => lane.ref === match.ref && priorRefs[i] !== priorRef)
-    if (collapsed) return { kind: 'unproven', reason: 'not-unique' }
-    const element = freshElements.find((candidate) => candidate.ref === match.ref)!
-
-    descriptor ??= {
-      role: scrub(prior.role),
-      name: scrub(prior.name),
-      ...(row !== undefined ? { row: scrub(row).slice(0, OBSERVED_ROW_CAP) } : {}),
-    }
-    lanes.push({ field, ref: match.ref, element })
-    priorRefs.push(priorRef)
-    attempts.push(
-      { stage: 'ref', outcome: 'no-match' },
-      { stage: 'tree-search', outcome: 'resolved', resolvedRef: match.ref },
-    )
-  }
-  if (descriptor === undefined) return null
-  return { kind: 'resolved', lanes, grounding: { descriptor, attempts } }
-}
-
 function operationCaptureAvailability(
-  support: OperationCaptureSupport | undefined,
+  support: CtrlSession['operationCaptureSupport'],
 ): OperationCaptureAvailability {
   const download = support?.download ? 'available' : 'unavailable'
   const clipboard = support?.clipboard ? 'available' : 'unavailable'
   if (download === 'available' && clipboard === 'available') return { download, clipboard }
   return { download, clipboard, reason: support?.reason ?? 'platform' }
-}
-
-// Object reads stringify as JSON so `contains` can match; a network read is judged per entry.
-function assertValueReadText(source: string, value: unknown): { actual?: string | null; entries?: string[] } {
-  const entries = source === 'network' && Array.isArray(value)
-    ? value.map((entry) => JSON.stringify(entry))
-    : undefined
-  const actual = value === undefined || entries?.length === 0
-    ? undefined
-    : value === null ? null
-      : typeof value === 'object' ? JSON.stringify(value) : String(value)
-  return { ...(actual !== undefined ? { actual } : {}), ...(entries !== undefined ? { entries } : {}) }
 }
 
 // An extracted value as working memory and the read line show it: a string as itself, anything
@@ -3057,67 +3063,6 @@ function carryForward(cell: CarriedArtifacts, stepNumber: number, actions: reado
   }
 }
 
-function takeOperationEvidence(
-  execResult: ActionResult,
-  mask: (value: string) => string,
-  verb: string,
-): { result: ActionResult; evidence?: OperationEvidence } {
-  const evidence: OperationEvidence = {}
-  const raw = execResult.metadata
-  let result = execResult
-  if (raw !== undefined && ('download' in raw || 'clipboard' in raw)) {
-    const downloads = readDownloadMeta(execResult)
-    const clipboard = readClipboardMeta(execResult)
-    const { download: _download, clipboard: _clipboard, ...metadata } = raw
-    void _download
-    void _clipboard
-    result = { ...execResult }
-    if (Object.keys(metadata).length > 0) result.metadata = metadata
-    else delete result.metadata
-    if (downloads !== undefined) {
-      evidence.downloads = downloads.map((download) => ({
-        ...download,
-        suggestedFilename: mask(download.suggestedFilename),
-      }))
-    }
-    if (clipboard !== undefined) evidence.clipboard = clipboard.map((write) => boundClipboardWrite(write, mask))
-  }
-  const noop = readIdempotentNoopMeta(execResult)
-  if (noop !== undefined) {
-    evidence.input = [{ verb, inputSent: false, currentState: mask(noop.currentState) }]
-  } else {
-    const input = deriveInputEvidence(execResult, verb)
-    if (input !== undefined) evidence.input = [input]
-  }
-  return hasOperationEvidence(evidence) ? { result, evidence } : { result }
-}
-
-// Verdicts only, never typed text; inputSent is false only on positive evidence of no delivery.
-function deriveInputEvidence(execResult: ActionResult, verb: string): InputEvidence | undefined {
-  const fillVerdict = readFillVerdictMeta(execResult)
-  const submit = readFillSubmitMeta(execResult)
-  const refusal = readFillRefusalMeta(execResult)
-  const shell = readShellActionMeta(execResult)
-  if (!fillVerdict && !submit && !refusal && !shell) return undefined
-  const unavailable = shell?.outcome === 'unavailable'
-  const entry: InputEvidence = {
-    verb: fillVerdict?.verb ?? refusal?.verb ?? shell?.verb ?? verb,
-    inputSent: refusal === undefined && !unavailable,
-  }
-  if (fillVerdict) {
-    entry.fillVerdict = fillVerdict.verdict
-    if (fillVerdict.path) entry.inputPath = fillVerdict.path
-    if (fillVerdict.secure) entry.secure = true
-  }
-  if (submit) {
-    entry.submit = submit.outcome ?? (submit.sent ? 'sent' : 'not-sent')
-    if (submit.reason) entry.submitReason = submit.reason
-  }
-  if (refusal) entry.unavailableReason = refusal.cause
-  else if (unavailable && shell?.reason) entry.unavailableReason = shell.reason
-  return entry
-}
-
 const NO_CITATION_SOURCES: CitationSources = {
   'start-screen': '',
   'final-screen': '',
@@ -3138,18 +3083,6 @@ function endingVerifierError(error: unknown): VerificationResult {
 
 function hasOperationEvidence(evidence: OperationEvidence): boolean {
   return !!(evidence.downloads || evidence.clipboard || evidence.input)
-}
-
-// Masked first, so a secret is never cut into an unmaskable fragment, then bounded.
-function boundClipboardWrite(write: ClipboardWriteMeta, mask: (value: string) => string): ClipboardEvidence {
-  const text = mask(write.text)
-  if (text.length <= CLIPBOARD_TEXT_LIMIT) return { ...write, text, truncated: false }
-  const end = isHighSurrogate(text.charCodeAt(CLIPBOARD_TEXT_LIMIT - 1)) ? CLIPBOARD_TEXT_LIMIT - 1 : CLIPBOARD_TEXT_LIMIT
-  return { ...write, text: text.slice(0, end) + CLIPBOARD_TRUNCATION_MARKER, truncated: true }
-}
-
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff
 }
 
 function toSchemaResult(execResult: ActionResult, annotation?: ActionAnnotation): SchemaActionResult {
