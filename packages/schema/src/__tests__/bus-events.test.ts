@@ -4,6 +4,7 @@ import {
   CURRENT_BUS_SCHEMA_VERSION,
   RUN_EVENT_TYPES,
 } from '../run/bus-events'
+import { projectTestFinished, projectTestRetryScheduled } from '../run/bus-projections'
 import type {
   RunEventEnvelope,
   RunEventType,
@@ -242,6 +243,41 @@ describe('bus schema v1 — parity event vocabulary (spec §2.2)', () => {
     }
     expect(JSON.parse(JSON.stringify(minimal))).toEqual(minimal)
   })
+
+  it('projectTestRetryScheduled carries the failed member\'s index and name when given', () => {
+    const payload: TestRetryScheduledPayload = {
+      testId: 'checkout::totals',
+      testIndex: 2,
+      attempt: 1,
+      maxAttempts: 2,
+      reason: 'no total on the page',
+      failedTestIndex: 1,
+      failedTestName: 'adds to cart',
+    }
+    expect(projectTestRetryScheduled(payload, (text) => text)).toEqual(payload)
+    const { failedTestIndex: _index, failedTestName: _name, ...withoutFailed } = payload
+    expect(projectTestRetryScheduled(withoutFailed, (text) => text)).toEqual(withoutFailed)
+  })
+
+  it('projectTestRetryScheduled masks a declared secret in the reason and the failed member\'s name', () => {
+    const secret = 'made-up-retry-secret'
+    const payload: TestRetryScheduledPayload = {
+      testId: 'checkout::totals',
+      testIndex: 2,
+      attempt: 1,
+      maxAttempts: 2,
+      reason: `Setup hook "seed" failed: token ${secret} was refused`,
+      failedTestIndex: 1,
+      failedTestName: `signs in with ${secret}`,
+    }
+    const projected = projectTestRetryScheduled(payload, (text) => text.replaceAll(secret, '[secret:TOKEN]'))
+    expect(projected).toEqual({
+      ...payload,
+      reason: 'Setup hook "seed" failed: token [secret:TOKEN] was refused',
+      failedTestName: 'signs in with [secret:TOKEN]',
+    })
+    expect(JSON.stringify(projected)).not.toContain(secret)
+  })
 })
 
 describe('bus schema v1 — widened payload fields (additive-optional, §2.2)', () => {
@@ -287,5 +323,39 @@ describe('bus schema v1 — widened payload fields (additive-optional, §2.2)', 
       retryCount: 2,
     }
     expect(JSON.parse(JSON.stringify(widened))).toEqual(widened)
+  })
+})
+
+describe('the infrastructure outcome on testFinished', () => {
+  const outcome: PerTestOutcome = {
+    testId: 'checkout::totals',
+    testName: 'totals',
+    filePath: 'suites/checkout.suite.yaml',
+    testIndex: 0,
+    outcome: 'failed',
+    steps: [],
+  }
+  const mask = (text: string) => text.replaceAll('s3cr3t-token', '[MASKED]')
+
+  it('projectTestFinished carries the outcome when handed one, its message masked', () => {
+    const payload = projectTestFinished(outcome, mask, {
+      infrastructure: {
+        cause: 'session-unavailable',
+        message: 'No browser could be had from remote grid with s3cr3t-token.',
+        remote: { name: 'grid', protocol: 'webdriver', origin: 'https://grid.example.com' },
+      },
+    })
+    expect(payload.outcome).toBe('failed')
+    expect(payload.infrastructure).toEqual({
+      cause: 'session-unavailable',
+      message: 'No browser could be had from remote grid with [MASKED].',
+      remote: { name: 'grid', protocol: 'webdriver', origin: 'https://grid.example.com' },
+    })
+  })
+
+  it('projectTestFinished omits the key when handed no outcome', () => {
+    expect(projectTestFinished(outcome, mask, { failureSummary: 'x' })).not.toHaveProperty(
+      'infrastructure',
+    )
   })
 })

@@ -1,10 +1,13 @@
-import type { Browser, BrowserContext, CDPSession, Dialog, Page } from 'playwright-core'
+import type { Browser, BrowserContext, CDPSession, Dialog, Disposable, Page } from 'playwright-core'
 import type {
   ActionsFor,
   ActionResult,
   ConsoleLogEntry,
   ExecuteOptions,
+  FreshAttemptHooks,
+  FreshAttemptResult,
   LiveStreamCapability,
+  MemberLeakUndo,
   NetworkLogEntry,
   OperationCaptureSupport,
   PlatformAdapter,
@@ -22,7 +25,7 @@ import type {
   RemoteUnsupported,
 } from '@vostride/agent-qa-ctrl/adapter'
 import type { SecretResolver } from '@vostride/agent-qa-ctrl'
-import type { LiveFrame } from '@vostride/agent-qa-schema'
+import type { InfrastructureOutcome, LiveFrame } from '@vostride/agent-qa-schema'
 import {
   DEFAULT_NAVIGATION_TIMEOUT_MS,
   formatRemoteOrigin,
@@ -110,6 +113,42 @@ async function withinBound(work: Promise<unknown>, ms: number): Promise<void> {
     await Promise.race([work.then(() => undefined, () => undefined), bound])
   } finally {
     clearTimeout(timer)
+  }
+}
+
+// True when `step` resolved, false when it threw, rejected or `ms` passed first; a late step is
+// abandoned.
+async function settlesWithin(step: () => unknown, ms: number | undefined): Promise<boolean> {
+  const settled = Promise.resolve().then(step).then(() => true, () => false)
+  if (ms === undefined) return settled
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const bound = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms)
+    timer.unref?.()
+  })
+  try {
+    return await Promise.race([settled, bound])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+// What a reused context is reset to when no saved login is configured: no cookies, no storage.
+const EMPTY_STORAGE_STATE = { cookies: [], origins: [] }
+
+// The reset that removes a throttle set through a page's CDP session.
+const NO_THROTTLE = { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }
+
+type InfrastructureRemote = NonNullable<InfrastructureOutcome['remote']>
+
+function attemptUnavailable(reason: string, remote?: InfrastructureRemote): FreshAttemptResult {
+  return {
+    ok: false,
+    outcome: {
+      cause: 'session-unavailable',
+      message: `No browser could be started for this attempt. ${reason}`,
+      ...(remote === undefined ? {} : { remote }),
+    },
   }
 }
 
@@ -258,10 +297,16 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
 
   constructor(private readonly options: WebPlatformAdapterOptions = {}) {}
 
+  // What setup was handed, so the browser and the context can be opened again from it.
+  private setupConfig: PlatformConfig | undefined
   private browser: Browser | null = null
   private context: BrowserContext | null = null
   private page: Page | null = null
   private remote: RemoteBrowserConfig | undefined
+  // The plugin entry a leased remote came from, which a connect refusal names.
+  private pluginConnect: PluginConnect | undefined
+  // The navigator.webdriver override, kept so a context reset in place can remove it.
+  private webdriverScript: Disposable | undefined
   private ownsContext = true
   // Pages a reused context already had; cleanup leaves them open.
   private borrowedPages = new Set<Page>()
@@ -269,6 +314,7 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
   private remoteIsMac: boolean | undefined
   private place: RemotePlaceEvidence | undefined
   private heartbeat: RemoteHeartbeat | undefined
+  private heartbeatSession: { browser: Browser; session: CDPSession } | undefined
   private unregisterRelease: (() => void) | undefined
   private lease: RemoteLease | undefined
   private link: string | undefined
@@ -288,9 +334,13 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
   // Set the moment a remote session drops; the probe may turn `lost` into `ended`.
   private disconnectKind: RemoteDisconnectKind | undefined
   private disconnectSettled: Promise<void> | undefined
-  // Routes persist until unroute and a dialog arm until its dialog; `cleanup()` drains both.
+  // Counted at each cleanup, so a fresh attempt one overtook gives up the browser it launched.
+  private cleanups = 0
+  // Routes, a throttle and a dialog arm last until they are undone, at a member boundary or at the
+  // release. A throttle's CDP session and a dialog arm are kept with the page they were put on.
   private armedRoutes = new Set<string>()
-  private pendingDialogArm: ((dialog: Dialog) => void) | null = null
+  private throttleSessions = new Map<Page, CDPSession>()
+  private dialogArm: { page: Page; handler: (dialog: Dialog) => void } | null = null
   private browserName: 'chromium' | 'firefox' | 'webkit' = 'chromium'
   private screencast: CDPSession | null = null
   private screencastCapability: LiveStreamCapability | null = null
@@ -311,7 +361,30 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
   operationCaptureSupport: OperationCaptureSupport | undefined
 
   async setup(config: PlatformConfig): Promise<void> {
+    this.setupConfig = config
     this.recordingConfig = config.recording
+    await this.openBrowser()
+    const remote = this.remote
+    if (remote === undefined) return this.openSession()
+    try {
+      await withinConnectTimeout(this.openSession(), remote, this.pluginConnect)
+    } catch (error) {
+      const scrubbed = this.withoutEndpoint(error)
+      if (!(scrubbed instanceof RemoteRefusalError)) throw scrubbed
+      throw this.options.refusalMemory?.remember(remote.name, scrubbed) ?? scrubbed
+    }
+    await this.takeLeaseLink()
+  }
+
+  private keptConfig(): PlatformConfig {
+    if (this.setupConfig === undefined) throw new Error('WebPlatformAdapter has not been set up')
+    return this.setupConfig
+  }
+
+  // Leases or resolves the remote, then connects or launches, and binds the flags and listeners
+  // to the browser it got, which it answers.
+  private async openBrowser(): Promise<Browser> {
+    const config = this.keptConfig()
     const configured = config.browser?.remote
     refuseLeakingEnvironment(configured)
     const browserName = config.browser?.name ?? 'chromium'
@@ -328,6 +401,7 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
     } else {
       remote = configured
     }
+    this.pluginConnect = plugin
     const { chromium, firefox, webkit } = await import('playwright-core')
     const launchers = { chromium, firefox, webkit } as const
     this.browserName = browserName
@@ -391,8 +465,10 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
     this.disconnectSettled = undefined
     this.leaseEnded = undefined
     const browser = this.browser
-    // An earlier session's late event must not mark this adapter's next session.
+    // An earlier session's late event must not mark this adapter's next session. The one listener
+    // per browser stops whichever heartbeat is current, so a restarted heartbeat adds none.
     browser.on('disconnected', () => {
+      if (this.browser === browser) this.heartbeat?.stop()
       if (this.browser !== browser || this.intentionalClose || this.leaseEnded !== undefined) return
       this.disconnected = true
       if (remote !== undefined) this.remoteDropped(remote)
@@ -400,28 +476,7 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
     if (remote !== undefined) this.registerRelease(browser, releaseLease)
     const lease = this.lease
     if (remote !== undefined && lease !== undefined) this.watchLease(lease, browser, remote)
-
-    if (remote === undefined) return this.openSession(config, undefined, browserName, headless)
-    try {
-      await withinConnectTimeout(
-        this.openSession(config, remote, browserName, headless),
-        remote,
-        plugin,
-      )
-    } catch (error) {
-      const scrubbed = this.withoutEndpoint(error)
-      if (!(scrubbed instanceof RemoteRefusalError)) throw scrubbed
-      throw this.options.refusalMemory?.remember(remote.name, scrubbed) ?? scrubbed
-    }
-    if (this.lease !== undefined) {
-      let started: { link?: string } = {}
-      try {
-        started = await this.lease.started({})
-      } catch {
-        // A plugin's started is a courtesy; the session it leased is already open.
-      }
-      this.link = started.link ?? this.lease.link
-    }
+    return browser
   }
 
   // The plugin's answer becomes a url remote; the acquire's time comes out of its connect budget.
@@ -488,13 +543,11 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
     return this.link
   }
 
-  private async openSession(
-    config: PlatformConfig,
-    remote: RemoteBrowserConfig | undefined,
-    browserName: 'chromium' | 'firefox' | 'webkit',
-    headless: boolean,
-  ): Promise<void> {
+  // Opens the context and its first page on the browser openBrowser left, from the kept config.
+  private async openSession(): Promise<void> {
     if (this.browser === null) throw new Error('WebPlatformAdapter has no browser to open')
+    const config = this.keptConfig()
+    const remote = this.remote
     const viewport = config.browser?.viewport ?? { width: 1280, height: 720 }
     const storageStatePath = config.authState?.storageStatePath
     const authState = storageStatePath ? await readAuthStateFile(storageStatePath) : undefined
@@ -522,36 +575,56 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
       this.ownsContext = true
       this.borrowedPages = new Set()
     }
+    await this.readySession()
+  }
+
+  // What the context gets once it is agent-qa's to use: the timeout, the clipboard grant on a
+  // context of its own, the init script, a first page, the listeners, the capture and the place,
+  // and on a remote the heartbeat.
+  private async readySession(): Promise<void> {
+    if (this.browser === null || this.context === null) {
+      throw new Error('WebPlatformAdapter has no context to ready')
+    }
+    const config = this.keptConfig()
+    const remote = this.remote
+    const browserName = this.browserName
+    const headless = config.browser?.headless ?? true
+    const viewport = config.browser?.viewport ?? { width: 1280, height: 720 }
+    const reused = !this.ownsContext
     this.navigationTimeoutMs = config.timeouts?.navigation ?? DEFAULT_NAVIGATION_TIMEOUT_MS
     this.context.setDefaultNavigationTimeout(this.navigationTimeoutMs)
 
     // Chromium only: Firefox and WebKit reject it. A borrowed context keeps no grant of ours.
-    if (browserName === 'chromium' && reused === undefined) {
+    if (browserName === 'chromium' && !reused) {
       await this.context.grantPermissions(['clipboard-write'])
     }
 
     this.logCaptureConfig = { console: config.logCapture?.console !== false, network: config.logCapture?.network !== false }
 
     // Hide automation signals so bot-protected sites don't redirect
-    await this.context.addInitScript(() => {
+    this.webdriverScript = await this.context.addInitScript(() => {
       Object.defineProperty(navigator, 'webdriver', { get: () => false })
     })
 
-    this.page = await this.newRestoredPage(reused === undefined ? undefined : viewport)
+    const page = await this.newRestoredPage(reused ? viewport : undefined)
+    this.setActivePage(page)
     if (remote !== undefined) {
-      const platform = await this.page.evaluate(() => navigator.platform)
+      const platform = await page.evaluate(() => navigator.platform)
       this.remoteIsMac = /^Mac/.test(platform)
     }
-    this.attachLogListeners(this.page)
+    this.attachLogListeners(page)
 
     if (remote !== undefined) {
       // Headedness is the remote's, so the clipboard is never read back there.
       if (browserName === 'chromium') {
-        this.operationCapture = new OperationCapture({
-          headless: false,
-          downloads: remote.protocol === 'playwright',
-        })
-        await this.operationCapture.attach(this.context)
+        // A reused context reset in place keeps its capture: a context exposes a binding once.
+        if (this.operationCapture === null) {
+          this.operationCapture = new OperationCapture({
+            headless: false,
+            downloads: remote.protocol === 'playwright',
+          })
+          await this.operationCapture.attach(this.context)
+        }
         this.operationCaptureSupport = {
           download: remote.protocol === 'playwright',
           clipboard: false,
@@ -592,7 +665,10 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
     let beat: () => Promise<unknown> = () => context.cookies()
     if (remote.protocol === 'cdp') {
       try {
-        const session = await browser.newBrowserCDPSession()
+        // One browser-level session per browser, kept across the contexts of fresh attempts.
+        const kept = this.heartbeatSession
+        const session = kept?.browser === browser ? kept.session : await browser.newBrowserCDPSession()
+        this.heartbeatSession = { browser, session }
         beat = () => session.send('Browser.getVersion')
       } catch {
         // A service that refuses a browser-level session still answers the context's cookies.
@@ -605,8 +681,7 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
       beat,
     })
     this.heartbeat = heartbeat
-    browser.on('disconnected', () => heartbeat.stop())
-    if (browser.isConnected() && !this.intentionalClose) heartbeat.start()
+    if (browser.isConnected() && !this.intentionalClose && !this.disconnected) heartbeat.start()
   }
 
   // Disconnects only: close() on a connected browser never stops the remote service. A leased
@@ -985,6 +1060,7 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
     this.intentionalClose = true
     this.heartbeat?.stop()
     this.heartbeat = undefined
+    this.heartbeatSession = undefined
     if (this.remote === undefined) {
       await this.releaseSession()
       if (this.browser) {
@@ -1003,12 +1079,16 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
     this.link = undefined
     this.releaseLease = undefined
     await releaseLease?.()
+    this.setupConfig = undefined
     this.remote = undefined
+    this.pluginConnect = undefined
+    this.webdriverScript = undefined
     this.remoteIsMac = undefined
     this.place = undefined
     this.ownsContext = true
     this.borrowedPages = new Set()
     this.browser = null
+    this.cleanups += 1
     this.context = null
     this.page = null
     this.operationCapture = null
@@ -1029,35 +1109,17 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
     this.screencastChain = Promise.resolve()
   }
 
-  // Everything before the browser goes: recording, screencast, capture, the context's routes,
-  // offline mode and dialog arm, and on a remote the pages and context agent-qa opened.
+  // Everything before the browser goes. The context's half (releaseContextState) ends what was
+  // bound to this context and keeps the recording config; the run's end then drops that config,
+  // so no recording is offered after cleanup, and on a remote closes the pages and context
+  // agent-qa opened.
   private async releaseSession(): Promise<void> {
     const remote = this.remote
     const context = this.context
     const ownsContext = this.ownsContext
     const borrowedPages = this.borrowedPages
-    try { await this.recordingCapability?.stop() } catch { /* best-effort */ }
-    this.recordingCapability = undefined
+    await this.releaseContextState(context)
     this.recordingConfig = undefined
-    // Clear the consumer first so a queued re-bind no-ops; stop the screencast while CDP is up.
-    this.screencastOnFrame = null
-    await this.stopWithdrawnSnapshot()
-    try { await this.screencastCapability?.stop() } catch { /* best-effort */ }
-    this.screencastCapability = null
-    // Close the clipboard read-back probe context before the browser goes.
-    try { await this.operationCapture?.dispose() } catch { /* best-effort */ }
-    // Undo routes, offline mode and the dialog arm before closing, so the next test inherits none.
-    if (context) {
-      try { await context.unrouteAll({ behavior: 'ignoreErrors' }) } catch { /* best-effort */ }
-      try { await context.setOffline(false) } catch { /* best-effort */ }
-    }
-    if (this.page && this.pendingDialogArm) {
-      try { this.page.off('dialog', this.pendingDialogArm) } catch { /* best-effort */ }
-    }
-    this.armedRoutes.clear()
-    this.pendingDialogArm = null
-    await disposeEpoch(this.epoch)
-    this.epoch = undefined
     // A remote browser is not ours: close only our pages and context; the caller disconnects.
     if (remote !== undefined && context) {
       if (ownsContext) {
@@ -1069,6 +1131,287 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
         }
       }
     }
+  }
+
+  // Ends recording, screencast, capture, the context's routes, offline mode, throttle and dialog
+  // arm, the observation epoch, the last refs and the page logs. Each step is best-effort.
+  private async releaseContextState(context: BrowserContext | null): Promise<void> {
+    try { await this.recordingCapability?.stop() } catch { /* best-effort */ }
+    this.recordingCapability = undefined
+    // Clear the consumer first so a queued re-bind no-ops; stop the screencast while CDP is up.
+    this.screencastOnFrame = null
+    await this.stopWithdrawnSnapshot()
+    try { await this.screencastCapability?.stop() } catch { /* best-effort */ }
+    this.screencastCapability = null
+    // Close the clipboard read-back probe context before the browser goes.
+    try { await this.operationCapture?.dispose() } catch { /* best-effort */ }
+    // Undo routes, offline mode, the throttle and the dialog arm before closing.
+    await this.undoContextLeaks(context, undefined)
+    await disposeEpoch(this.epoch)
+    this.epoch = undefined
+    this.lastRefs = {}
+    this.pageLogBuffers.clear()
+  }
+
+  // Undoes routes, offline mode, the throttle and the dialog arm, and nothing else: the page, its
+  // address, its tabs, cookies and storage stay as the test left them. It throws nothing.
+  async undoMemberLeaks(): Promise<MemberLeakUndo> {
+    const context = this.context
+    if (context === null || this.disconnected) return { notUndone: [] }
+    const bound = this.remote === undefined ? undefined : REMOTE_CLEANUP_BOUND_MS
+    try {
+      const refused = await this.holdingHeartbeat(() => this.undoContextLeaks(context, bound))
+      // A browser that went away has nothing left to undo, and the disconnect fails the next test.
+      const live = !this.disconnected && this.browser?.isConnected() === true
+      return { notUndone: live ? refused : [] }
+    } catch {
+      return { notUndone: [] }
+    }
+  }
+
+  // Each part is tried on its own; answers the parts the context refused or did not answer in time.
+  private async undoContextLeaks(
+    context: BrowserContext | null,
+    bound: number | undefined,
+  ): Promise<string[]> {
+    const refused: string[] = []
+    if (context !== null) {
+      if (!(await settlesWithin(() => context.unrouteAll({ behavior: 'ignoreErrors' }), bound))) {
+        refused.push('routes')
+      }
+      if (!(await settlesWithin(() => context.setOffline(false), bound))) refused.push('offline')
+    }
+    this.armedRoutes.clear()
+    // A page that closed or crashed has no throttle left, so a refused reset or detach is ignored.
+    const sessions = [...this.throttleSessions.values()]
+    this.throttleSessions.clear()
+    for (const cdp of sessions) {
+      await settlesWithin(() => cdp.send('Network.emulateNetworkConditions', NO_THROTTLE), bound)
+      await settlesWithin(() => cdp.detach(), bound)
+    }
+    this.disarmDialog()
+    return refused
+  }
+
+  private disarmDialog(): void {
+    const arm = this.dialogArm
+    this.dialogArm = null
+    if (arm === null) return
+    try { arm.page.off('dialog', arm.handler) } catch { /* the page is gone */ }
+  }
+
+  // Starts the next attempt: the failed attempt's context closes with its pages, storage, routes
+  // and arms, and a new one opens from the kept config. A browser launched here stays when it is
+  // live; a dead one, or one whose context will not open, is launched again once. A live remote
+  // session is kept and only its context is replaced; a remote session that is gone is replaced by
+  // one new session. It throws nothing: a browser, context or session that cannot be had answers a
+  // typed failure, and a browser launched again for an attempt that then cannot start is closed.
+  async startFreshAttempt(hooks?: FreshAttemptHooks): Promise<FreshAttemptResult> {
+    if (this.setupConfig === undefined) return attemptUnavailable('The adapter was never set up.')
+    const remote = this.remote
+    if (remote !== undefined) return this.freshRemoteAttempt(remote, hooks)
+    await this.endContext()
+    // The latched flag, not isConnected(), which can lag the disconnect.
+    if (!this.disconnected && this.browser !== null) {
+      try {
+        await this.openSession()
+        return { ok: true, sessionReplaced: false }
+      } catch {
+        await this.endContext()
+      }
+    }
+    const cleanups = this.cleanups
+    let launched: Browser | undefined
+    try {
+      launched = await this.relaunchBrowser()
+      await this.openSession()
+      if (this.cleanups !== cleanups) throw new Error('The adapter was cleaned up meanwhile.')
+      return { ok: true, sessionReplaced: false }
+    } catch (error) {
+      // Held here and not read back from the adapter, which a cleanup meanwhile may have emptied.
+      if (launched !== undefined) {
+        await this.endContext()
+        if (this.browser === launched) this.browser = null
+        try { await launched.close() } catch { /* best-effort */ }
+      }
+      return attemptUnavailable(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  // A remote session is billed and limited, so a live one is kept and only its context is new:
+  // the hook for a replaced session is not called. A reused default context is reset in place,
+  // since closing it drops the service's whole connection. A silent remote may never answer, so
+  // the end of the old context runs inside the remote bound, and the opening of the new one gets
+  // the remote's connect timeout, as the first open did. A half that fails or runs out counts as
+  // the session gone.
+  private async freshRemoteAttempt(
+    remote: RemoteBrowserConfig,
+    hooks: FreshAttemptHooks | undefined,
+  ): Promise<FreshAttemptResult> {
+    // The latched flags, not isConnected(), which can lag the disconnect.
+    const gone = this.browser === null || this.disconnected || this.leaseEnded !== undefined
+    const halves: Promise<unknown>[] = []
+    const half = (step: () => Promise<void>, ms: number): Promise<boolean> => {
+      const running = step()
+      halves.push(running)
+      return settlesWithin(() => running, ms)
+    }
+    if (!gone) {
+      this.heartbeat?.stop()
+      this.heartbeat = undefined
+      const openMs = remote.connectTimeoutMs
+      const fresh = this.ownsContext
+        ? (await half(() => this.endContext(), REMOTE_CLEANUP_BOUND_MS)) &&
+          (await half(() => this.openSession(), openMs))
+        : (await half(() => this.resetReusedContext(), REMOTE_CLEANUP_BOUND_MS)) &&
+          (await half(() => this.readySession(), openMs))
+      if (fresh) return { ok: true, sessionReplaced: false }
+    }
+    return this.replaceRemoteSession(remote, hooks, halves)
+  }
+
+  // One new session, never a second: the caller marks the old one in its hook, the old one is
+  // given up and its lease released, and only then is a new one connected or leased.
+  private async replaceRemoteSession(
+    remote: RemoteBrowserConfig,
+    hooks: FreshAttemptHooks | undefined,
+    halves: readonly Promise<unknown>[],
+  ): Promise<FreshAttemptResult> {
+    const beforeSessionReplaced = hooks?.beforeSessionReplaced
+    if (beforeSessionReplaced !== undefined) {
+      await settlesWithin(() => beforeSessionReplaced(), REMOTE_CLEANUP_BOUND_MS)
+    }
+    await this.giveUpRemoteSession(halves)
+    let opening: Promise<void> | undefined
+    try {
+      await this.openBrowser()
+      opening = this.openSession()
+      await withinConnectTimeout(opening, this.remote ?? remote, this.pluginConnect)
+    } catch (error) {
+      await this.giveUpRemoteSession(opening === undefined ? [] : [opening])
+      return this.replacementFailed(error, remote)
+    }
+    await this.takeLeaseLink()
+    return { ok: true, sessionReplaced: true }
+  }
+
+  // A refusal keeps its sentence and is remembered for the run, as setup's are; anything else says
+  // no session could be had. Both name the remote by name, protocol and origin, and every string
+  // is scrubbed of the old and the new endpoint.
+  private replacementFailed(error: unknown, previous: RemoteBrowserConfig): FreshAttemptResult {
+    const current = this.remote ?? previous
+    const scrub = (text: string) =>
+      scrubRemoteEndpoint(scrubRemoteEndpoint(text, current), previous)
+    const remote: InfrastructureRemote = {
+      name: current.name,
+      protocol: current.protocol,
+      origin: remoteOriginText(current.url),
+    }
+    if (error instanceof RemoteRefusalError) {
+      const refused = this.options.refusalMemory?.remember(current.name, error) ?? error
+      const message = scrub(refused.message)
+      return { ok: false, outcome: { cause: 'remote-refused', message, remote } }
+    }
+    const configured = this.setupConfig?.browser?.remote
+    const label =
+      configured !== undefined && isPluginRemote(configured)
+        ? remoteLabel({ name: configured.name, plugin: configured.plugin.entry })
+        : remoteLabel(current)
+    const reason = `The session on remote ${label} is gone, and no new session could be had for this attempt.`
+    return attemptUnavailable(scrub(reason), remote)
+  }
+
+  // Ends what was bound to the remote session and its lease and keeps the config, so a new session
+  // can be opened. A session that is gone answers nothing and a silent one holds every step, so
+  // the browser goes first: a step still waiting on it, an abandoned half's included, then
+  // rejects, and the context's release that follows ends what is bound here.
+  private async giveUpRemoteSession(halves: readonly Promise<unknown>[]): Promise<void> {
+    this.unregisterRelease?.()
+    this.unregisterRelease = undefined
+    this.unwatchLease?.()
+    this.unwatchLease = undefined
+    this.heartbeat?.stop()
+    this.heartbeat = undefined
+    this.heartbeatSession = undefined
+    // Dropped first, so the old browser's late events cannot mark the new one.
+    const old = this.browser
+    this.browser = null
+    // On a connected browser close() only disconnects.
+    const disconnect = old?.close() ?? Promise.resolve()
+    await withinBound(Promise.allSettled([disconnect, ...halves]), REMOTE_CLEANUP_SETTLE_MS)
+    await withinBound(this.releaseContextState(this.context), REMOTE_CLEANUP_BOUND_MS)
+    this.context = null
+    this.page = null
+    this.webdriverScript = undefined
+    this.operationCapture = null
+    this.operationCaptureSupport = undefined
+    this.place = undefined
+    this.remoteIsMac = undefined
+    const releaseLease = this.releaseLease
+    this.lease = undefined
+    this.link = undefined
+    this.releaseLease = undefined
+    if (releaseLease !== undefined) await withinBound(releaseLease(), REMOTE_CLEANUP_BOUND_MS)
+  }
+
+  // A plugin's started is a courtesy; the session it leased is already open.
+  private async takeLeaseLink(): Promise<void> {
+    const lease = this.lease
+    if (lease === undefined) return
+    let started: { link?: string } = {}
+    try {
+      started = await lease.started({})
+    } catch {
+      // The link then comes from the acquire's answer.
+    }
+    this.link = started.link ?? lease.link
+  }
+
+  // Resets a remote's reused default context without closing it: the context's release, agent-qa's
+  // init script and its own pages go, and the storage is set to the saved login or to nothing. The
+  // service's own pages, the HTTP cache and service workers are left as they are.
+  private async resetReusedContext(): Promise<void> {
+    const context = this.context
+    if (context === null) throw new Error('WebPlatformAdapter has no context to reset')
+    const borrowedPages = this.borrowedPages
+    try { await this.releaseContextState(context) } catch { /* best-effort */ }
+    this.page = null
+    const script = this.webdriverScript
+    this.webdriverScript = undefined
+    try { await script?.dispose() } catch { /* best-effort */ }
+    for (const page of context.pages()) {
+      if (borrowedPages.has(page)) continue
+      try { await page.close() } catch { /* best-effort */ }
+    }
+    const storageStatePath = this.keptConfig().authState?.storageStatePath
+    const authState = storageStatePath ? await readAuthStateFile(storageStatePath) : undefined
+    this.sessionStorageEntries = authState?.sessionStorage ?? new Map()
+    await context.setStorageState(authState?.playwright ?? EMPTY_STORAGE_STATE)
+  }
+
+  // Drops the old browser first, so its late disconnect cannot mark the new one, then launches
+  // again with the kept options; openBrowser resets the flags and listens on the new browser.
+  private async relaunchBrowser(): Promise<Browser> {
+    const old = this.browser
+    this.browser = null
+    if (old !== null) {
+      try { await old.close() } catch { /* best-effort */ }
+    }
+    return this.openBrowser()
+  }
+
+  // The context's release, then its close, each best-effort; what was bound to it is dropped.
+  private async endContext(): Promise<void> {
+    const context = this.context
+    try { await this.releaseContextState(context) } catch { /* best-effort */ }
+    if (context !== null && !this.disconnected) {
+      try { await context.close() } catch { /* best-effort */ }
+    }
+    this.context = null
+    this.page = null
+    this.webdriverScript = undefined
+    this.operationCapture = null
+    this.operationCaptureSupport = undefined
   }
 
   get isBrowserDisconnected(): boolean {
@@ -1809,7 +2152,11 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
         }
         // `throttle` is Chromium-only via CDP; other browsers reject `newCDPSession`.
         try {
-          const cdp = await this.context!.newCDPSession(page)
+          let cdp = this.throttleSessions.get(page)
+          if (cdp === undefined) {
+            cdp = await this.context!.newCDPSession(page)
+            this.throttleSessions.set(page, cdp)
+          }
           await cdp.send('Network.emulateNetworkConditions', {
             offline: false,
             latency: action.latencyMs,
@@ -1837,21 +2184,18 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
 
       case 'handleDialog': {
         // Drop the pending arm first, or stacked `page.once` handlers both answer the next dialog.
-        if (this.pendingDialogArm) {
-          page.off('dialog', this.pendingDialogArm)
-          this.pendingDialogArm = null
-        }
+        this.disarmDialog()
         const accept = action.accept
         const promptText = action.promptText
         const handler = (dialog: Dialog): void => {
-          this.pendingDialogArm = null
+          if (this.dialogArm?.handler === handler) this.dialogArm = null
           if (accept) {
             void dialog.accept(promptText)
           } else {
             void dialog.dismiss()
           }
         }
-        this.pendingDialogArm = handler
+        this.dialogArm = { page, handler }
         page.once('dialog', handler)
         return { success: true }
       }

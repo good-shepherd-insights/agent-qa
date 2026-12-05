@@ -34,11 +34,18 @@ import type {
   ExtractionMethod,
   Planner,
   PlannerConfig,
+  RerunFreshStart,
   StepContext as RunnerStepContext,
   VariableExtractor,
   Verifier,
 } from '../loop/types.js'
-import type { ConfigDigests, HookExecutorPort, MemberEventSink, MemberEvidenceContext } from './ports.js'
+import type {
+  ConfigDigests,
+  HookExecutorPort,
+  MemberEventSink,
+  MemberEvidenceContext,
+  MemberRerun,
+} from './ports.js'
 import type { HookDefinition } from '../hooks/types.js'
 import { VariableStore } from '../variables/store.js'
 import { interpolateVariables, interpolateVariablesWithProvenance, findUnresolvedTemplates } from '../variables/interpolate.js'
@@ -50,6 +57,7 @@ import { redactSecretValue } from '@vostride/agent-qa-ctrl'
 import { parseHookInline, stripHookInline, parseRunJSInline, parseAppiumInline } from './inline-steps.js'
 import { generateFailureSummary } from './failure-summary.js'
 import { deriveMemberOutcome } from './verdict.js'
+import { mayStartAnotherAttempt } from './retry-rule.js'
 import { describeBoundSurface } from '../tools/builder.js'
 import { defaultRegistry } from '../tools/index.js'
 import { createStepReadFinalizer } from './step-read-finalization.js'
@@ -175,6 +183,7 @@ export interface MemberRunConfig {
   suiteVars?: Record<string, string>
   cliVars?: Record<string, string>
   hookSetupVars?: Record<string, string>
+  variableStore?: VariableStore
 
   // --- inline hooks ---
   hookExecutor?: HookExecutorPort
@@ -212,8 +221,16 @@ export interface MemberRunConfig {
   }
   timeouts?: { step?: number; test?: number; navigation?: number }
   retries?: number
+  // A suite member's one attempt takes this from the shell; a later attempt of this loop has its own.
+  rerun?: MemberRerun
+  // The host states what a re-run attempt starts afresh; the planner is told only that.
+  rerunFreshStart?: RerunFreshStart
   // Runs once a test has passed, before its video is settled. The result it returns is the member's.
   afterPass?: (result: TestResult) => Promise<TestResult>
+  // Runs at the top of every attempt; a failed answer is that attempt's result and no step runs.
+  beginAttempt?: (attempt: number) => Promise<AttemptStart>
+  // Runs after every attempt that began, once its video is settled; a throw is ignored.
+  endAttempt?: (attempt: number, result: TestResult) => Promise<void>
   plannerConfig?: PlannerConfig
   logger?: LoopLogger
   logCapture?: { console?: boolean; network?: boolean }
@@ -230,6 +247,10 @@ export interface MemberRunConfig {
   executeStep?: typeof defaultExecuteStep
   extractorFactory?: (model: LanguageModel | undefined, method: string) => VariableExtractor
 }
+
+export type AttemptStart =
+  | { hookSetupVars?: Record<string, string> }
+  | { failed: TestResult }
 
 interface RerunContext {
   attempt: number
@@ -372,17 +393,20 @@ async function runMemberAttempt(
 
   const runnerLog = config.logger?.createScopedLogger('runner')
   // The capture-over-non-capture warning goes through the injected warn seam; no console calls.
-  const variableStore = new VariableStore({
+  const variableStore = config.variableStore ?? new VariableStore({
     onWarn: (message: string) => {
       config.onWarn?.(message)
       runnerLog?.warn(message)
     },
   })
-  // Seeding order preserved: env → inline → suite → cli → hook (last write wins).
-  if (config.envFileVars) variableStore.setAll(config.envFileVars, 'env')
-  if (config.inlineVars) variableStore.setAll(config.inlineVars, 'inline')
-  if (config.suiteVars) variableStore.setAll(config.suiteVars, 'suite')
-  if (config.cliVars) variableStore.setAll(config.cliVars, 'cli')
+  // A handed store arrives seeded, so only this member's hook values go in; a store built here
+  // is seeded env → inline → suite → cli → hook (last write wins).
+  if (!config.variableStore) {
+    if (config.envFileVars) variableStore.setAll(config.envFileVars, 'env')
+    if (config.inlineVars) variableStore.setAll(config.inlineVars, 'inline')
+    if (config.suiteVars) variableStore.setAll(config.suiteVars, 'suite')
+    if (config.cliVars) variableStore.setAll(config.cliVars, 'cli')
+  }
   if (config.hookSetupVars) variableStore.setAll(config.hookSetupVars, 'hook')
 
   const executeStep = config.executeStep ?? defaultExecuteStep
@@ -767,6 +791,8 @@ async function runMemberAttempt(
       isRerun: rerunContext !== undefined,
       rerunAttempt: rerunContext?.attempt,
       previousFailureSummary: rerunContext?.previousFailureSummary,
+      ...(rerunContext !== undefined && config.rerunFreshStart !== undefined
+        ? { rerunFreshStart: config.rerunFreshStart } : {}),
       plannerConfig: config.plannerConfig,
       contextWindow: config.contextWindow,
     }
@@ -1075,6 +1101,9 @@ async function runMemberAttempt(
     steps,
     duration: performance.now() - startTime,
     failureSummary: failureSummary || undefined,
+    ...(isDisconnected && !cancelled && failureSummary !== undefined
+      ? { infrastructure: { cause: 'session-disconnected' as const, message: failureSummary } }
+      : {}),
   } }
 }
 
@@ -1097,12 +1126,13 @@ export async function runMemberTest(
       : {}),
     toolSchemaDigest,
   })
-  const maxRetries = config.retries ?? 0
-  let lastResult: TestResult | undefined
+  // The rule alone ends the loop, so a count it cannot compare reads as no retry.
+  const retries = config.retries ?? 0
+  const maxRetries = Number.isFinite(retries) && retries > 0 ? Math.floor(retries) : 0
   let firstFailedAttempt: TestResult['firstFailedAttempt']
   let previousFailureSummary: string | undefined
 
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+  for (let attempt = 0; ; attempt++) {
     if (attempt > 0) {
       config.sink.testRetryScheduled({
         testId: member.testId,
@@ -1112,38 +1142,57 @@ export async function runMemberTest(
         ...(previousFailureSummary !== undefined ? { reason: previousFailureSummary } : {}),
       })
     }
-    const rerunContext: RerunContext | undefined = attempt > 0 ? { attempt, previousFailureSummary } : undefined
-    const { result: attemptResult, recording } =
-      await runMemberAttempt(member, config, toolSchemaDigest, rerunContext)
+    const rerunContext: RerunContext | undefined =
+      attempt > 0 ? { attempt, previousFailureSummary } : config.rerun
+    const start = config.beginAttempt ? await config.beginAttempt(attempt) : undefined
+    let attemptResult: TestResult
+    let recording: AttemptRecording
+    if (start && 'failed' in start) {
+      attemptResult = start.failed
+      recording = { state: 'absent', reason: 'not-captured' }
+    } else {
+      const attemptConfig = start?.hookSetupVars !== undefined
+        ? { ...config, hookSetupVars: start.hookSetupVars }
+        : config
+      ;({ result: attemptResult, recording } =
+        await runMemberAttempt(member, attemptConfig, toolSchemaDigest, rerunContext))
+    }
     const passedAttempt = attemptResult.status === 'passed'
     const result = passedAttempt && config.afterPass
       ? await config.afterPass(attemptResult)
       : attemptResult
+    const outcome = deriveMemberOutcome(result)
     // A test that passed is not run again when afterPass fails it.
-    const willRetry = !passedAttempt && attempt < maxRetries
+    const mayRetry = (): boolean => !passedAttempt && mayStartAnotherAttempt({
+      attempt,
+      maxRetries,
+      cancelled: config.abortSignal.aborted,
+      members: [{ result, outcome, quarantined: false }],
+    })
+    const willRetry = mayRetry()
     // A healed test's status is passed, so on-failure reads the derived outcome.
-    const plainPass = deriveMemberOutcome(result) === 'passed'
+    const plainPass = outcome === 'passed'
     const entry = settleMemberRecording(recording, config,
       willRetry || (config.video === 'on-failure' && plainPass))
+    if (config.endAttempt) {
+      try {
+        await config.endAttempt(attempt, result)
+      } catch {}
+    }
 
-    if (passedAttempt) {
+    // Asked again: a cancel that landed while the attempt's end ran starts no other attempt.
+    if (!willRetry || !mayRetry()) {
       return {
         ...result, recording: entry, duration: performance.now() - startTime, retryCount: attempt,
         ...(firstFailedAttempt !== undefined ? { firstFailedAttempt } : {}),
       }
     }
 
-    if (firstFailedAttempt === undefined && result.status === 'failed' && attempt < maxRetries) {
+    if (firstFailedAttempt === undefined && result.status === 'failed') {
       // Detach before another attempt can mutate evidence; only one attempt is retained.
       const { firstFailedAttempt: _nested, ...original } = result
       firstFailedAttempt = { attempt, result: structuredClone(original) }
     }
-    lastResult = { ...result, ...(!willRetry ? { recording: entry } : {}) }
     previousFailureSummary = result.failureSummary || undefined
-  }
-
-  return {
-    ...lastResult!, duration: performance.now() - startTime, retryCount: maxRetries,
-    ...(firstFailedAttempt !== undefined ? { firstFailedAttempt } : {}),
   }
 }

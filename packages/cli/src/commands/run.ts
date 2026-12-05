@@ -38,6 +38,7 @@ import {
 import { memberPlannerConfig, plannerLimitsInfoLines, plannerLimitsRecord, type MemberPlannerConfig, type MemberPlannerLimits } from '../run-planner-limits.js'
 import type {
   DeclaredModelProfile,
+  InfrastructureOutcome,
   MaskFn,
   ModelCapabilities,
   Platform,
@@ -58,10 +59,10 @@ import type {
 import type { SecretStore, SecretRedactor, SecretRedactorPort, SecretResolver, HookDefinition, NonActionToolMap, SandboxRunnerOptions } from '@vostride/agent-qa-runner'
 import { DockerHookExecutor } from '@vostride/agent-qa-runner-local'
 import type { TestResult, PlatformAdapter, PlatformConfig, RemoteBrowserConfig, RemoteDeviceConfig, RemoteFailureKind, RemotePlaceEvidence, RemoteLease, RemoteLeaseOutcome, RemoteLeaseSource, RemotePluginBrowserConfig, RemotePluginDeviceConfig, RemoteProtocol, RemoteRefusalMemory, RemoteSessionRegistry } from '@vostride/agent-qa-runner'
-import { isPluginRemote, WorkingMemoryStore, runMemberTest, createStepModelScope, createRemoteRefusalMemory, memberStepText, redactSecretValue, RemoteRefusalError, RunSecretRedactor } from '@vostride/agent-qa-runner'
+import { isPluginRemote, VariableStore, WorkingMemoryStore, runMemberTest,createStepModelScope, createRemoteRefusalMemory, memberStepText, redactSecretValue, RemoteRefusalError, RunSecretRedactor } from '@vostride/agent-qa-runner'
 import { createCliStepModelScopeFactory } from '../composition/step-model-scope.js'
 import type { CliStepModelScopeOptions } from '../composition/step-model-scope.js'
-import type { RunMemberDescriptor, ConfigDigests, MemberTestRunContext, MemberTestExecutor, StepModelScopeFactory, RemoteProgressRelay } from '@vostride/agent-qa-runner'
+import type { RunMemberDescriptor, ConfigDigests, MemberTestRunContext, MemberTestExecutor, StepModelScopeFactory, RemoteProgressRelay, GroupAttemptsPort, AttemptStart, RerunFreshStart } from '@vostride/agent-qa-runner'
 // The run-start ledger fold lives at the local composition root; the CLI names no knowledge.
 import { resolveRunQuarantineSnapshot } from '@vostride/agent-qa-agent-local'
 // The door renders the core's refusal; the in-process drive composes the core.
@@ -879,6 +880,7 @@ function formatFrameworkError(message: string, error?: unknown): FormattedFramew
 export function failedToStartResult(
   member: { readonly testId: string; readonly name: string; readonly filePath: string },
   err: unknown,
+  selected?: SelectedPlace,
 ): TestResult {
   const { failureSummary } = formatFrameworkError(
     err instanceof Error ? err.message : String(err),
@@ -892,7 +894,9 @@ export function failedToStartResult(
     steps: [],
     duration: 0,
     failureSummary,
-    ...(isRemoteRefusal(err) ? { remoteRefusal: true as const } : {}),
+    ...(isRemoteRefusal(err)
+      ? { remoteRefusal: true as const, infrastructure: refusalOutcome(failureSummary, selected) }
+      : {}),
   }
 }
 
@@ -1486,6 +1490,7 @@ export interface RunTerminal {
   printRunAttributes(attributes: RunAttributes): void
   printDebugLine(line: string): void
   printPlaceNote(note: string): void
+  printRunNote(note: string): void
 }
 
 const RUN_TERMINAL: RunTerminal = {
@@ -1493,6 +1498,25 @@ const RUN_TERMINAL: RunTerminal = {
   printRunAttributes,
   printDebugLine: (line) => printRunText(pc.dim(line), (text) => console.log(text)),
   printPlaceNote: (note) => printRunText(pc.dim(`  ${note}`), (text) => console.log(text)),
+  printRunNote: (note) => printRunText(pc.dim(`  ${note}`), (text) => console.log(text)),
+}
+
+// A suite retries on its own count, else the project's; a count a test keeps for itself does not
+// apply inside it. Said only when neither sets one and a test does.
+function unusedTestRetriesNote(
+  suiteName: string,
+  projectUse: { retries?: unknown } | undefined,
+  suiteUse: { retries?: unknown } | undefined,
+  memberUses: ReadonlyArray<{ retries?: unknown } | undefined>,
+): string | undefined {
+  if (projectUse?.retries !== undefined || suiteUse?.retries !== undefined) return undefined
+  const counting = memberUses.filter((use) => {
+    const retries = use?.retries
+    return typeof retries === 'number' && Number.isInteger(retries) && retries > 0
+  }).length
+  if (counting === 0) return undefined
+  return `Note: suite "${suiteName}": ${counting} of its tests set use.retries, `
+    + 'which does not apply inside a suite. Set use.retries on the suite to retry it as a whole.'
 }
 
 // Printed at the terminal door only, before the first test and at every log level. A test's own
@@ -2366,9 +2390,50 @@ function refusedArtifactPlace(selected: SelectedPlace, refusal: Error): RunArtif
   return place.place === 'remote' && kind !== undefined ? { ...place, failureKind: kind } : place
 }
 
+// Only a place's name, protocol and origin, never its path, query, headers or credentials.
+function outcomeRemote(place: RunArtifactPlace | undefined): InfrastructureOutcome['remote'] {
+  if (place?.place !== 'remote' || !('origin' in place)) return undefined
+  return { name: place.name, protocol: place.protocol, origin: place.origin }
+}
+
+function refusalOutcome(sentence: string, selected: SelectedPlace): InfrastructureOutcome {
+  const remote = outcomeRemote(selectedArtifactPlace(selected))
+  return { cause: 'remote-refused', message: sentence, ...(remote === undefined ? {} : { remote }) }
+}
+
+// A dropped session's outcome names the remote the adapter reported being on.
+function nameDroppedRemote(result: TestResult, place: RemotePlaceEvidence | undefined): void {
+  const outcome = result.infrastructure
+  if (outcome?.cause !== 'session-disconnected' || outcome.remote !== undefined) return
+  const remote = outcomeRemote(place)
+  if (remote !== undefined) result.infrastructure = { ...outcome, remote }
+}
+
 // Duck-typed like the member runner's adapter flags; the web and mobile adapters report a place.
 function adapterPlaceEvidence(adapter: unknown): RemotePlaceEvidence | undefined {
   return (adapter as { placeEvidence?: RemotePlaceEvidence } | null | undefined)?.placeEvidence
+}
+
+// A suite's tests share one session, so what one test set is undone before the next; a part left
+// is a recorded warning and never fails the test.
+async function undoMemberLeaks(
+  adapter: PlatformAdapter,
+  testName: string,
+  ctx: MemberTestRunContext,
+): Promise<void> {
+  if (typeof adapter.undoMemberLeaks !== 'function') return
+  let left: string
+  try {
+    const { notUndone } = await adapter.undoMemberLeaks()
+    if (notUndone.length === 0) return
+    left = notUndone.join(', ')
+  } catch (error) {
+    left = error instanceof Error ? error.message : String(error)
+  }
+  ctx.warn?.(
+    'member-leak-not-undone',
+    `After "${testName}", agent-qa could not undo: ${left}. The next test of this suite may be affected.`,
+  )
 }
 
 function adapterRemoteLink(adapter: unknown): string | undefined {
@@ -2429,6 +2494,19 @@ async function markRemoteSession(
     const message = error instanceof Error ? error.message : String(error)
     debug(`  The remote's plugin did not take the session's outcome: ${message}`)
   }
+}
+
+// What a later attempt starts afresh, which the planner is told on a re-run; nothing when the
+// adapter cannot start a fresh attempt.
+function freshStartOf(
+  adapter: PlatformAdapter | null,
+  appState: string | undefined,
+): RerunFreshStart | undefined {
+  if (typeof adapter?.startFreshAttempt !== 'function') return undefined
+  if (adapter.platform === 'web') return 'browser'
+  if (appState === 'reset') return 'app-reset'
+  if (appState === 'preserve') return 'app-preserved'
+  return undefined
 }
 
 function withArtifactPlace(
@@ -3294,13 +3372,30 @@ export async function produceSuiteRunMembers(
     suiteArtifact: Record<string, unknown> | undefined
     product: string | undefined
     testFileContents: string[]
-    // Mutable run-state filled during execution.
+    // Mutable run-state filled during execution; the attempt's own fields are reset by its setup.
     suiteHookVars: Record<string, string>
+    // The attempt's one variable store, built by its setup and handed to every member.
+    variableStore: VariableStore | undefined
+    // Printed by the first attempt's setup, then cleared.
+    unusedRetriesNote: string | undefined
     suiteSandboxOptions: RunSuiteConfig['sandboxOptions']
     results: TestResult[]
+    // The last ended attempt's results, which mark a session the next attempt's fresh start replaces.
+    endedAttemptResults: TestResult[]
+    // What a later attempt starts afresh, handed to every member.
+    freshStart: RerunFreshStart | undefined
     perMemberDigests: ConfigDigests[]
     bootstrapFailure: string | undefined
     bootstrapRemoteRefusal: boolean
+    bootstrapInfrastructure: InfrastructureOutcome | undefined
+    // A mistake in the file, such as a hook id the project lacks, which no attempt can fix.
+    bootstrapMistake: boolean
+    // Counts the attempts an attempt end closed; the first attempt is 0.
+    attempt: number
+    // The adapter's first setup returned, so a later attempt does not set it up again.
+    adapterSetUp: boolean
+    // The current attempt's teardown hooks ran, so the final teardown does not run them again.
+    attemptHooksEnded: boolean
     // The latest member's signal, which a cancel of the run aborts.
     memberSignal: AbortSignal | undefined
     // Teardown-time composition side effects.
@@ -3645,7 +3740,8 @@ export async function produceSuiteRunMembers(
       actionCache = ctx.cache
     }
 
-    // One run-scoped working-memory store spans all suite members, flushed redacted at suite end.
+    // One working-memory store spans the suite's members inside an attempt; the next attempt's setup
+    // empties it, and the last attempt's is flushed redacted at suite end.
     const suiteWorkingMemory = new WorkingMemoryStore(variableContext?.secretRedactor)
 
     // One run-scoped storage-state store; the runner loop records only `{ name, fingerprint }`.
@@ -3725,7 +3821,6 @@ export async function produceSuiteRunMembers(
             failureSummary: formatAuthStateCaptureFailure(suiteAuthStateCapturePaths),
           }
         : undefined,
-      createAdapter: () => createPlatformAdapter(suitePlatform, suiteAdapterOptions),
       resolveUrl: (targetName: string) => {
         try { return resolveTarget(config, targetName).url } catch { return undefined }
       },
@@ -3757,11 +3852,25 @@ export async function produceSuiteRunMembers(
       product: resolvedTarget?.product,
       testFileContents: suiteMembers.map((m) => (typeof m.rawYaml === 'string' ? m.rawYaml : '')),
       suiteHookVars: {},
+      variableStore: undefined,
+      unusedRetriesNote: unusedTestRetriesNote(
+        suite.name,
+        config.use,
+        suite.use,
+        testEntries.map(({ test: entry }) => entry.use),
+      ),
       suiteSandboxOptions: initialSuiteSandboxOptions,
       results: [],
+      endedAttemptResults: [],
+      freshStart: freshStartOf(adapter, mobileResolved?.appState),
       perMemberDigests: [],
       bootstrapFailure: undefined,
       bootstrapRemoteRefusal: false,
+      bootstrapInfrastructure: undefined,
+      bootstrapMistake: false,
+      attempt: 0,
+      adapterSetUp: false,
+      attemptHooksEnded: false,
       memberSignal: undefined,
       suiteWorkingMemory,
       suitePlace,
@@ -3793,13 +3902,30 @@ export async function produceSuiteRunMembers(
     suiteSnapshots.emit(memberIndex === undefined ? snapshot : { ...snapshot, memberIndex })
   }
 
-  // Suite-level SETUP the shell runs on the first member of each suite (lazy lifecycle). Fires
-  // onSuiteStart/onRunStart, runs suite setup hooks (→ suiteHookVars), then adapter.setup + the
-  // suite-URL navigation. A hook/nav failure records `bootstrapFailure` so the member closures
-  // synthesize a bootstrap failure (the shell then group-fail-fasts the remaining members, except
-  // after a remote refusal, which every member records itself).
+  // Suite SETUP, run by the first member of every attempt. Each attempt starts from empty results,
+  // no bootstrap failure, no hook variables and an empty working memory, then runs the setup hooks
+  // (→ suiteHookVars), builds the attempt's variable store and runs the suite-URL navigation. The
+  // first attempt that reaches the adapter sets it up; a later one starts it fresh instead, and
+  // neither cleans it up. A hook, fresh-start or nav failure records `bootstrapFailure` so the
+  // member closures synthesize a bootstrap failure (the shell then group-fail-fasts the remaining
+  // members, except after a remote refusal, which every member records itself).
   const suiteSetup = async (prepared: PreparedSuite): Promise<void> => {
     const { suite, suiteConfig, testEntries } = prepared
+    if (prepared.attempt > 0) prepared.suiteWorkingMemory.dispose()
+    // The final teardown destructures `results`, so it is emptied in place.
+    prepared.results.length = 0
+    prepared.bootstrapFailure = undefined
+    prepared.bootstrapRemoteRefusal = false
+    prepared.bootstrapInfrastructure = undefined
+    prepared.bootstrapMistake = false
+    prepared.attemptHooksEnded = false
+    prepared.suiteHookVars = {}
+    prepared.variableStore = undefined
+
+    if (prepared.unusedRetriesNote !== undefined) {
+      input.terminal?.printRunNote(suiteRunMask(prepared.unusedRetriesNote))
+      prepared.unusedRetriesNote = undefined
+    }
 
     if ((suite as any).setup?.length && suiteConfig.resolvedHooks && prepared.suiteSandboxOptions) {
       const hookDefs: HookDefinition[] = []
@@ -3811,6 +3937,7 @@ export async function produceSuiteRunMembers(
       }
       if (hookMissing) {
         prepared.bootstrapFailure = 'Suite setup hook not found'
+        prepared.bootstrapMistake = true
         return
       }
       if (hookDefs.length > 0) {
@@ -3833,28 +3960,64 @@ export async function produceSuiteRunMembers(
       }
     }
 
-    const { suitePlace, suiteDevicePlace } = prepared
-    const suiteSelected =
-      suiteDevicePlace ?? (suitePlace.kind === 'remote' ? suitePlace.remote : undefined)
-    try {
-      await suiteConfig.adapter.setup(suiteConfig.platformConfig)
-    } catch (err) {
-      // A signal ends the plugin calls a setup waits on; that is the run's cancel, not a refusal.
-      if (input.runCancelled?.() === true) {
-        prepared.bootstrapFailure = 'The run was cancelled before this suite started.'
+    // Every member reads and writes this one store, and the last write wins.
+    const suiteRunnerLog = suiteConfig.logger?.createScopedLogger('runner')
+    const variableStore = new VariableStore({ onWarn: (message) => suiteRunnerLog?.warn(message) })
+    if (suiteConfig.envFileVars) variableStore.setAll(suiteConfig.envFileVars, 'env')
+    if (suiteConfig.inlineVars) variableStore.setAll(suiteConfig.inlineVars, 'inline')
+    variableStore.setAll(prepared.suiteHookVars, 'suite')
+    if (suiteConfig.cliVars) variableStore.setAll(suiteConfig.cliVars, 'cli')
+    prepared.variableStore = variableStore
+
+    if (!prepared.adapterSetUp) {
+      const { suitePlace, suiteDevicePlace } = prepared
+      const suiteSelected =
+        suiteDevicePlace ?? (suitePlace.kind === 'remote' ? suitePlace.remote : undefined)
+      try {
+        await suiteConfig.adapter.setup(suiteConfig.platformConfig)
+      } catch (err) {
+        // A signal ends the plugin calls a setup waits on; that is the run's cancel, not a refusal.
+        if (input.runCancelled?.() === true) {
+          prepared.bootstrapFailure = 'The run was cancelled before this suite started.'
+          return
+        }
+        // A refused remote ends this suite's members with its sentence; later suites still run.
+        if (!isRemoteRefusal(err)) throw err
+        suiteRemoteRefusal ??= err
+        prepared.bootstrapFailure = err.message
+        prepared.bootstrapRemoteRefusal = true
+        prepared.bootstrapInfrastructure = refusalOutcome(err.message, suiteSelected)
+        emitSuitePlace(prepared, refusedArtifactPlace(suiteSelected, err))
         return
       }
-      // A refused remote ends this suite's members with its sentence; later suites still run.
-      if (!isRemoteRefusal(err)) throw err
-      suiteRemoteRefusal ??= err
-      prepared.bootstrapFailure = err.message
-      prepared.bootstrapRemoteRefusal = true
-      emitSuitePlace(prepared, refusedArtifactPlace(suiteSelected, err))
-      return
+      prepared.adapterSetUp = true
+      const setUpPlace = adapterPlaceEvidence(suiteConfig.adapter)
+      if (setUpPlace !== undefined) emitSuitePlace(prepared, setUpPlace)
+      printPlaceNotes(input.terminal, setUpPlace, suiteRunMask, adapterRemoteLink(suiteConfig.adapter))
+    } else if (suiteConfig.adapter.startFreshAttempt !== undefined) {
+      const adapter = suiteConfig.adapter
+      const fresh = await suiteConfig.adapter.startFreshAttempt({
+        // A session the adapter replaces gets its one mark now, with the ended attempt's outcome.
+        beforeSessionReplaced: () => markRemoteSession(
+          adapter,
+          sessionMarkOf(prepared.endedAttemptResults, false, suiteRunMask),
+          (line) => {
+            if (effectiveLogLevel === 'debug') input.terminal?.printDebugLine(suiteRunMask(line))
+          },
+        ),
+      })
+      if (!fresh.ok) {
+        prepared.bootstrapFailure = fresh.outcome.message
+        prepared.bootstrapInfrastructure = fresh.outcome
+        prepared.bootstrapRemoteRefusal = fresh.outcome.cause === 'remote-refused'
+        return
+      }
+      if (fresh.sessionReplaced) {
+        const freshPlace = adapterPlaceEvidence(adapter)
+        if (freshPlace !== undefined) emitSuitePlace(prepared, freshPlace)
+        printPlaceNotes(input.terminal, freshPlace, suiteRunMask, adapterRemoteLink(adapter))
+      }
     }
-    const setUpPlace = adapterPlaceEvidence(suiteConfig.adapter)
-    if (setUpPlace !== undefined) emitSuitePlace(prepared, setUpPlace)
-    printPlaceNotes(input.terminal, setUpPlace, suiteRunMask, adapterRemoteLink(suiteConfig.adapter))
 
     const initialTargetName = suite.target ?? testEntries[0]?.test.target
     if (suiteConfig.resolveUrl && initialTargetName) {
@@ -3862,15 +4025,10 @@ export async function produceSuiteRunMembers(
       if (rawSuiteUrl) {
         try {
           // Resolved as a direct test's url is: variables, then the step secrets.
-          const { VariableStore, interpolateVariables, resolveSecretTemplatesInValue } =
+          const { interpolateVariables, resolveSecretTemplatesInValue } =
             await import('@vostride/agent-qa-runner')
-          const suiteUrlVariables = new VariableStore()
-          if (suiteConfig.envFileVars) suiteUrlVariables.setAll(suiteConfig.envFileVars, 'env')
-          if (suiteConfig.inlineVars) suiteUrlVariables.setAll(suiteConfig.inlineVars, 'inline')
-          suiteUrlVariables.setAll(prepared.suiteHookVars, 'suite')
-          if (suiteConfig.cliVars) suiteUrlVariables.setAll(suiteConfig.cliVars, 'cli')
           const suiteUrl = resolveSecretTemplatesInValue(
-            interpolateVariables(rawSuiteUrl, suiteUrlVariables),
+            interpolateVariables(rawSuiteUrl, variableStore),
             (suiteConfig as { secretStore?: SecretStore }).secretStore,
           )
           const navResult = await suiteConfig.adapter.execute({ type: 'navigate', to: 'url', url: suiteUrl } as any)
@@ -3884,9 +4042,46 @@ export async function produceSuiteRunMembers(
     }
   }
 
-  // Runs at a suite boundary or at finalize; auth-state capture needs every member to have passed.
+  // The suite's teardown hooks, each best-effort, with the current attempt's hook variables.
+  const runSuiteTeardownHooks = async (prepared: PreparedSuite): Promise<void> => {
+    const { suite, suiteConfig } = prepared
+    if (!(suite as any).teardown?.length || !suiteConfig.resolvedHooks || !prepared.suiteSandboxOptions) return
+    const teardownVars: Record<string, string> = {}
+    if (suiteConfig.envFileVars) Object.assign(teardownVars, suiteConfig.envFileVars)
+    if (suiteConfig.inlineVars) Object.assign(teardownVars, suiteConfig.inlineVars)
+    if (suiteConfig.cliVars) Object.assign(teardownVars, suiteConfig.cliVars)
+    Object.assign(teardownVars, prepared.suiteHookVars)
+    const { runHooks } = await import('@vostride/agent-qa-runner')
+    for (const hookId of (suite as any).teardown) {
+      const hook = suiteConfig.resolvedHooks.get(hookId)
+      if (!hook) continue
+      try {
+        await runHooks([hook], {
+          ...prepared.suiteSandboxOptions,
+          secretStore: suiteConfig.secretStore,
+          secretRedactor: suiteConfig.secretRedactor,
+          envVars: { ...prepared.suiteSandboxOptions.envVars, ...teardownVars },
+        })
+      } catch {}
+    }
+  }
+
+  // Ends an attempt another attempt follows: its teardown hooks only. The adapter stays for the
+  // next attempt, which starts it fresh; the final teardown cleans it up and flushes working memory
+  // once.
+  const suiteAttemptEnd = async (prepared: PreparedSuite): Promise<void> => {
+    prepared.endedAttemptResults = [...prepared.results]
+    // Set first, so a cancel while the hooks run does not lead the final teardown to run them again.
+    prepared.attemptHooksEnded = true
+    await runSuiteTeardownHooks(prepared)
+    prepared.attempt += 1
+  }
+
+  // Runs once, at a suite boundary or at finalize, on the last attempt's results: the capture (when
+  // every member passed), the teardown hooks unless that attempt's end already ran them, the
+  // session's one mark, the adapter's cleanup and the working-memory flush.
   const suiteTeardown = async (prepared: PreparedSuite): Promise<void> => {
-    const { suite, suiteConfig, suiteRunId, results } = prepared
+    const { suiteConfig, suiteRunId, results } = prepared
     const totalMembers = prepared.testEntries.length
 
     if (
@@ -3910,26 +4105,7 @@ export async function produceSuiteRunMembers(
       }
     }
 
-    if ((suite as any).teardown?.length && suiteConfig.resolvedHooks && prepared.suiteSandboxOptions) {
-      const teardownVars: Record<string, string> = {}
-      if (suiteConfig.envFileVars) Object.assign(teardownVars, suiteConfig.envFileVars)
-      if (suiteConfig.inlineVars) Object.assign(teardownVars, suiteConfig.inlineVars)
-      if (suiteConfig.cliVars) Object.assign(teardownVars, suiteConfig.cliVars)
-      Object.assign(teardownVars, prepared.suiteHookVars)
-      const { runHooks } = await import('@vostride/agent-qa-runner')
-      for (const hookId of (suite as any).teardown) {
-        const hook = suiteConfig.resolvedHooks.get(hookId)
-        if (!hook) continue
-        try {
-          await runHooks([hook], {
-            ...prepared.suiteSandboxOptions,
-            secretStore: suiteConfig.secretStore,
-            secretRedactor: suiteConfig.secretRedactor,
-            envVars: { ...prepared.suiteSandboxOptions.envVars, ...teardownVars },
-          })
-        } catch {}
-      }
-    }
+    if (!prepared.attemptHooksEnded) await runSuiteTeardownHooks(prepared)
 
     // The suite's one session gets one mark before cleanup releases it.
     await markRemoteSession(
@@ -3977,7 +4153,7 @@ export async function produceSuiteRunMembers(
         { project: config.use, suite: prepared.suite.use, test: test.use },
         5,
       )
-      // The suite's own merge has no test layer, so each member merges for itself.
+      // Settles the member's video and test timeout; its retry count is the suite's, not its own.
       const memberSettings = resolveMemberRunSettings(
         { project: config.use, suite: prepared.suite.use, test: test.use },
         memberFlags,
@@ -4011,6 +4187,7 @@ export async function produceSuiteRunMembers(
         hooks: {
           setup: () => suiteSetup(prepared),
           teardown: () => suiteTeardown(prepared),
+          endAttempt: () => suiteAttemptEnd(prepared),
         },
         // Read only for the live-stream declaration, after `ensureReady` ran `adapter.setup()`.
         adapter: prepared.suiteConfig.adapter,
@@ -4022,6 +4199,10 @@ export async function produceSuiteRunMembers(
               steps: [], duration: 0, failureSummary: prepared.bootstrapFailure,
               metadata: { phase: 'suite-bootstrap' },
               ...(prepared.bootstrapRemoteRefusal ? { remoteRefusal: true as const } : {}),
+              ...(prepared.bootstrapInfrastructure === undefined
+                ? {}
+                : { infrastructure: prepared.bootstrapInfrastructure }),
+              ...(prepared.bootstrapMistake ? { noRetry: true as const } : {}),
             }
             prepared.results.push(bootstrapResult)
             return bootstrapResult
@@ -4033,12 +4214,13 @@ export async function produceSuiteRunMembers(
           const secretStore = (suiteConfig as any).secretStore
           const secretRedactor = (suiteConfig as any).secretRedactor
 
-          // Per-test SETUP hooks (before each test).
+          // Per-test SETUP hooks (before each test, on every attempt of the suite).
           let perTestHookVars: Record<string, string> = {}
           let perTestSetupFailed = false
+          // A hook id the project lacks is a mistake in the file, which no attempt can fix.
+          let hookMissing = false
           if ((patched as any).setup?.length && suiteConfig.resolvedHooks && prepared.suiteSandboxOptions) {
             const hookDefs: HookDefinition[] = []
-            let hookMissing = false
             for (const hookId of (patched as any).setup) {
               const hook = suiteConfig.resolvedHooks.get(hookId)
               if (!hook) { hookMissing = true; break }
@@ -4058,10 +4240,10 @@ export async function produceSuiteRunMembers(
                   secretRedactor,
                   envVars: { ...prepared.suiteSandboxOptions.envVars, ...allVars, ...perTestHookVars },
                   emit: ctx.events,
-                  identity: { phase: 'setup', scope: 'test', testIndex: memberSuiteIndex },
+                  identity: { phase: 'setup', scope: 'test', testIndex: ctx.testIndex },
                 })
                 const hr = hookResult.results.get(hookDef.name)
-                if (!hr?.success) { hookMissing = true; break }
+                if (!hr?.success) { perTestSetupFailed = true; break }
                 Object.assign(perTestHookVars, hr.variables)
                 Object.assign(allVars, hr.variables)
               }
@@ -4073,6 +4255,7 @@ export async function produceSuiteRunMembers(
             const setupFailureResult: TestResult = {
               runId: undefined, name: test.name, filePath: absolutePath, status: 'failed', steps: [],
               duration: 0, failureSummary: 'Setup hook failed', metadata: { phase: 'per-test-setup' },
+              ...(hookMissing ? { noRetry: true as const } : {}),
             }
             prepared.results.push(setupFailureResult)
             return setupFailureResult
@@ -4130,7 +4313,13 @@ export async function produceSuiteRunMembers(
             suiteContext: (prepared.suite as any).context,
             filePath: absolutePath,
           }), {
-            retries: memberSettings.retries,
+            // The shell runs the whole suite again, so a member is never retried on its own.
+            retries: 0,
+            // The attempt's store arrives seeded, so the runner applies only this member's hook values.
+            ...(prepared.variableStore === undefined ? {} : { variableStore: prepared.variableStore }),
+            // Set by the shell only for a member whose own latest run failed.
+            ...(ctx.rerun === undefined ? {} : { rerun: ctx.rerun }),
+            ...(prepared.freshStart === undefined ? {} : { rerunFreshStart: prepared.freshStart }),
             video: memberSettings.video,
             modelProfiles: prepared.modelProfiles,
             onEvidenceContext: ctx.setEvidenceContext,
@@ -4140,6 +4329,8 @@ export async function produceSuiteRunMembers(
           if (memberEndPlace?.place === 'remote' && memberEndPlace.failureKind !== undefined) {
             emitSuitePlace(prepared, memberEndPlace, ctx.testIndex)
           }
+          nameDroppedRemote(result, memberEndPlace)
+          await undoMemberLeaks(suiteConfig.adapter, test.name, ctx)
 
           // Per-test TEARDOWN hooks (after each test).
           if ((patched as any).teardown?.length && suiteConfig.resolvedHooks && prepared.suiteSandboxOptions) {
@@ -4158,7 +4349,7 @@ export async function produceSuiteRunMembers(
                   secretRedactor,
                   envVars: { ...prepared.suiteSandboxOptions.envVars, ...teardownVars },
                   emit: ctx.events,
-                  identity: { phase: 'teardown', scope: 'test', testIndex: memberSuiteIndex },
+                  identity: { phase: 'teardown', scope: 'test', testIndex: ctx.testIndex },
                 })
               } catch { /* teardown hook failure is best-effort */ }
             }
@@ -4206,6 +4397,15 @@ export async function produceSuiteRunMembers(
 
   const lifecycle = createSuiteLifecycle()
   const executor = buildSuiteMemberExecutor({ lifecycle, bindings })
+  // A suite's count merges the project's and the suite's `use`; a member's own count is not read.
+  const suiteRetries = new Map(preparedSuites.map((prepared) => [
+    prepared.suiteKey,
+    resolveMemberRunSettings({ project: config.use, suite: prepared.suite.use }, memberFlags).retries,
+  ]))
+  const groupAttempts: GroupAttemptsPort = {
+    retriesFor: (group) => suiteRetries.get(group) ?? 0,
+    restart: (group) => lifecycle.restart(group),
+  }
 
   // The run line reads the project, and the suite's block when the run is one suite; members whose
   // own limits differ are listed per test.
@@ -4229,6 +4429,7 @@ export async function produceSuiteRunMembers(
   return {
     members,
     executor,
+    groupAttempts,
     configDigests: runDigests.runLevel,
     product: runProduct,
     plannerLimits: suitePlannerLimits,
@@ -4356,6 +4557,8 @@ export interface CliRunLoggerHandle {
 export interface ProducedCliRunMembers {
   readonly members: readonly RunMemberDescriptor[]
   readonly executor: MemberTestExecutor
+  // Suite runs only: each suite's retry count and its restart, so the shell runs a suite again.
+  readonly groupAttempts?: GroupAttemptsPort
   readonly configDigests: ConfigDigests
   readonly product: string
   // Effective planner limits and the members that differ, from the member closures' own resolution.
@@ -4506,9 +4709,6 @@ export async function produceDirectRunMembers(
   let singleRunProduct = 'unknown'
   let singleBuildOrdinal = 0
 
-  // One run-scoped working-memory store per run, redacting at capture and flushed redacted at end.
-  const singleWorkingMemory = new WorkingMemoryStore(runtimeSecrets.secretRedactor)
-
   // One run-scoped storage-state store per run, threaded into the loop's `storageState` port.
   const singleStorageState = await buildStorageStateStore(configDir)
 
@@ -4554,6 +4754,9 @@ export async function produceDirectRunMembers(
     plannerConfig: MemberPlannerConfig,
   ): Promise<TestResult> => {
     const { test, filePath, fileContent: testFileContent } = binding
+    // Each test has its own working memory, redacting at capture and flushed redacted at its end,
+    // so tests run at the same time stay apart.
+    const singleWorkingMemory = new WorkingMemoryStore(runtimeSecrets.secretRedactor)
     let currentPlatform: 'web' | 'android' | 'ios' | null = null
     let currentAdapterKey: string | null = null
     let adapter: import('@vostride/agent-qa-runner').PlatformAdapter | null = null
@@ -4891,64 +5094,134 @@ export async function produceDirectRunMembers(
         : sandboxOptions
       const authAwareSandboxOptions = getAuthAwareSandboxOptions()
 
-      let perTestSetupVars: Record<string, string> = {}
-      let testStartTime = Date.now()
-      let setupHookFailed = false
-      let setupFailureResult: TestResult | undefined
-      if (resolvedHooks && authAwareSandboxOptions && (testDef as any).setup?.length) {
-        const { runHooks } = await import('@vostride/agent-qa-runner')
-        const hookDefs: HookDefinition[] = []
-        let hookSetupError: string | undefined
-        for (const hookId of (testDef as any).setup) {
-          const hook = resolvedHooks.get(hookId)
-          if (!hook) { hookSetupError = `Hook ID "${hookId}" not found in hooks registry`; break }
-          hookDefs.push(hook)
-        }
+      const setupHookIds: string[] = (testDef as any).setup ?? []
+      const teardownHookIds: string[] = (testDef as any).teardown ?? []
+      // The setup values of the attempt under way, which its teardown hooks also receive.
+      let attemptSetupVars: Record<string, string> = {}
 
-        if (!hookSetupError && hookDefs.length > 0) {
-          const allVars: Record<string, string> = { ...envFileVars }
-          if (inlineVars) Object.assign(allVars, inlineVars)
-          if ((testDef as any).variables) Object.assign(allVars, (testDef as any).variables)
-          if (cliVars) Object.assign(allVars, cliVars)
+      const testAdapter = adapter
+      const freshStart = freshStartOf(testAdapter, testMobileResolved?.appState)
+      // The result of the attempt that ended last, which marks a session a fresh attempt replaces.
+      let endedAttemptResult: TestResult | undefined
 
-          for (const hookDef of hookDefs) {
-            const hookResult = await runHooks([hookDef], {
-              ...authAwareSandboxOptions,
-              envVars: { ...authAwareSandboxOptions.envVars, ...allVars, ...perTestSetupVars },
-              emit: ctx.events,
-              identity: { phase: 'setup', scope: 'test', testIndex: ctx.testIndex },
-            })
-            const hr = hookResult.results.get(hookDef.name)
-            if (!hr?.success) {
-              hookSetupError = `Setup hook "${hookDef.name}" failed: ${hr?.error ?? 'unknown'}`
-              break
-            }
-            Object.assign(perTestSetupVars, hr.variables)
-            Object.assign(allVars, hr.variables)
+      // A later attempt starts the adapter fresh; one that gets no browser or session fails with
+      // the infrastructure outcome, which ends the retries.
+      const startFreshTestAttempt = async (): Promise<AttemptStart | undefined> => {
+        if (testAdapter?.startFreshAttempt === undefined) return undefined
+        const startedAt = Date.now()
+        const fresh = await testAdapter.startFreshAttempt({
+          beforeSessionReplaced: () => markRemoteSession(
+            testAdapter,
+            sessionMarkOf(endedAttemptResult === undefined ? [] : [endedAttemptResult], false, singleRunMask),
+            (line) => {
+              if (effectiveLogLevel === 'debug') input.terminal?.printDebugLine(singleRunMask(line))
+            },
+          ),
+        })
+        if (!fresh.ok) {
+          return {
+            failed: {
+              runId,
+              name: test.name,
+              filePath,
+              status: 'failed',
+              steps: [],
+              duration: Date.now() - startedAt,
+              failureSummary: fresh.outcome.message,
+              infrastructure: fresh.outcome,
+              ...(fresh.outcome.cause === 'remote-refused' ? { remoteRefusal: true as const } : {}),
+            },
           }
         }
+        if (fresh.sessionReplaced) {
+          const freshPlace = adapterPlaceEvidence(testAdapter)
+          emitDirectSnapshot(freshPlace)
+          printPlaceNotes(input.terminal, freshPlace, singleRunMask, adapterRemoteLink(testAdapter))
+        }
+        // The fresh attempt dropped the stream viewers had, so the adapter's current one is declared.
+        registerAdapterLiveStream(ctx, testAdapter)
+        return undefined
+      }
 
-        if (hookSetupError) {
-          setupHookFailed = true
-          const setupResult: TestResult = {
+      // Every attempt starts with the test's setup hooks, and a later one then starts fresh; a
+      // failed start is that attempt's result.
+      const beginAttempt = async (attempt: number): Promise<AttemptStart> => {
+        // A later attempt remembers nothing the earlier one captured.
+        if (attempt > 0) singleWorkingMemory.dispose()
+        attemptSetupVars = {}
+        const hooksStart = await runAttemptSetupHooks()
+        if (attempt === 0 || 'failed' in hooksStart) return hooksStart
+        return (await startFreshTestAttempt()) ?? hooksStart
+      }
+
+      const runAttemptSetupHooks = async (): Promise<AttemptStart> => {
+        // The saved login an earlier attempt captured is read at call time.
+        const attemptSandboxOptions = getAuthAwareSandboxOptions()
+        if (!resolvedHooks || !attemptSandboxOptions || setupHookIds.length === 0) return {}
+        const startedAt = Date.now()
+        const failedStart = (failureSummary: string, noRetry: boolean): AttemptStart => ({
+          failed: {
             runId,
             name: test.name,
             filePath,
             status: 'failed',
             steps: [],
-            duration: Date.now() - testStartTime,
-            failureSummary: hookSetupError,
-          }
-          results.push(setupResult)
-          setupFailureResult = setupResult
-          input.terminal?.printRunAttributes(testAttributes)
+            duration: Date.now() - startedAt,
+            failureSummary,
+            ...(noRetry ? { noRetry: true as const } : {}),
+          },
+        })
+        const hookDefs: HookDefinition[] = []
+        for (const hookId of setupHookIds) {
+          const hook = resolvedHooks.get(hookId)
+          // A hook the project lacks is a mistake in the file, so no attempt follows.
+          if (!hook) return failedStart(`Hook ID "${hookId}" not found in hooks registry`, true)
+          hookDefs.push(hook)
         }
+
+        const { runHooks } = await import('@vostride/agent-qa-runner')
+        const allVars: Record<string, string> = { ...envFileVars }
+        if (inlineVars) Object.assign(allVars, inlineVars)
+        if ((testDef as any).variables) Object.assign(allVars, (testDef as any).variables)
+        if (cliVars) Object.assign(allVars, cliVars)
+
+        for (const hookDef of hookDefs) {
+          const hookResult = await runHooks([hookDef], {
+            ...attemptSandboxOptions,
+            envVars: { ...attemptSandboxOptions.envVars, ...allVars, ...attemptSetupVars },
+            emit: ctx.events,
+            identity: { phase: 'setup', scope: 'test', testIndex: ctx.testIndex },
+          })
+          const hr = hookResult.results.get(hookDef.name)
+          if (!hr?.success) {
+            return failedStart(`Setup hook "${hookDef.name}" failed: ${hr?.error ?? 'unknown'}`, false)
+          }
+          Object.assign(attemptSetupVars, hr.variables)
+          Object.assign(allVars, hr.variables)
+        }
+        return { hookSetupVars: { ...attemptSetupVars } }
       }
 
-      if (setupHookFailed) {
-        // Synthesized failed TestResult feeds the shell's member-outcome derivation.
-        completedResult = setupFailureResult
-        return setupFailureResult!
+      // Every attempt that began ends with the test's teardown hooks; a failed one changes nothing.
+      const endAttempt = async (_attempt: number, result: TestResult): Promise<void> => {
+        endedAttemptResult = result
+        const teardownSandboxOptions = getAuthAwareSandboxOptions()
+        if (!resolvedHooks || !teardownSandboxOptions || teardownHookIds.length === 0) return
+        const { runHooks } = await import('@vostride/agent-qa-runner')
+        for (const hookId of teardownHookIds) {
+          const hook = resolvedHooks.get(hookId)
+          if (!hook) continue
+          try {
+            const allVars: Record<string, string> = { ...envFileVars, ...attemptSetupVars }
+            if (cliVars) Object.assign(allVars, cliVars)
+            await runHooks([hook], {
+              ...teardownSandboxOptions,
+              envVars: { ...teardownSandboxOptions.envVars, ...allVars },
+              emit: ctx.events,
+              identity: { phase: 'teardown', scope: 'test', testIndex: ctx.testIndex },
+            })
+          } catch {}
+        }
       }
 
       // Declare the direct adapter's live stream before the first step, so viewers see it.
@@ -4979,7 +5252,6 @@ export async function produceDirectRunMembers(
         envFileVars,
         inlineVars,
         cliVars,
-        hookSetupVars: perTestSetupVars,
         inlineHookDefs: resolvedHooks,
         sandboxOptions: authAwareSandboxOptions,
         secretStore: runtimeSecrets.secretStore,
@@ -5002,9 +5274,12 @@ export async function produceDirectRunMembers(
         filePath,
       }), {
         retries: memberSettings.retries,
+        ...(freshStart === undefined ? {} : { rerunFreshStart: freshStart }),
         video: memberSettings.video,
         modelProfiles: { planner: plannerDeclared, verifier: verifierDeclared },
         onEvidenceContext: ctx.setEvidenceContext,
+        beginAttempt,
+        endAttempt,
         // A capture that fails makes the test failed, and its video is settled on that result.
         ...(testAuthStateCapturePaths ? {
           afterPass: async (passed: TestResult): Promise<TestResult> => {
@@ -5031,29 +5306,10 @@ export async function produceDirectRunMembers(
       if (endPlace?.place === 'remote' && endPlace.failureKind !== undefined) {
         emitDirectSnapshot(endPlace)
       }
+      nameDroppedRemote(result, endPlace)
 
       if (!result.runId) result.runId = runId
       completedResult = result
-
-      const teardownSandboxOptions = getAuthAwareSandboxOptions()
-
-      if (resolvedHooks && teardownSandboxOptions && (testDef as any).teardown?.length) {
-        const { runHooks } = await import('@vostride/agent-qa-runner')
-        for (const hookId of (testDef as any).teardown) {
-          const hook = resolvedHooks.get(hookId)
-          if (!hook) continue
-          try {
-            const allVars: Record<string, string> = { ...envFileVars, ...perTestSetupVars }
-            if (cliVars) Object.assign(allVars, cliVars)
-            await runHooks([hook], {
-              ...teardownSandboxOptions,
-              envVars: { ...teardownSandboxOptions.envVars, ...allVars },
-              emit: ctx.events,
-              identity: { phase: 'teardown', scope: 'test', testIndex: ctx.testIndex },
-            })
-          } catch {}
-        }
-      }
 
       results.push(result)
       input.terminal?.printRunAttributes(testAttributes)
@@ -5166,7 +5422,12 @@ export async function produceDirectRunMembers(
           duration: 0,
         }
       }
-      const failed = failedToStartResult(member, err)
+      const placed = filtered[ctx.testIndex]
+      const failed = failedToStartResult(
+        member,
+        err,
+        placed === undefined ? undefined : directRemotes.get(placed) ?? directDevicePlaces.get(placed),
+      )
       const refusal = failed.remoteRefusal === true
       if (frameworkError === undefined || (!refusal && isRemoteRefusal(frameworkError))) {
         frameworkError = err

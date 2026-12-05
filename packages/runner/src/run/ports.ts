@@ -157,6 +157,18 @@ export interface MemberTestRunContext {
     capability: LiveStreamCapability | undefined,
     fallback?: LiveStreamCapability,
   ): void
+  // The shell's attempt of this member's unit, from 0; absent on a host that runs no shell.
+  attempt?: number
+  // Set only for a member whose own latest run in this unit failed; every other member gets none.
+  rerun?: MemberRerun
+  // Records a masked `runWarning` on the run and changes no result; absent on a host with no shell.
+  warn?(code: string, message: string): void
+}
+
+// The attempt a member runs again in, and where its own latest run failed.
+export interface MemberRerun {
+  attempt: number
+  previousFailureSummary?: string
 }
 
 // The CLI wraps core's `runTest` here, because core depends on runner and never the reverse.
@@ -168,6 +180,12 @@ export type MemberTestExecutor = (
 // The host's plugin progress, bound to a run's bus once it opens; the returned function detaches.
 export interface RemoteProgressRelay {
   attach(publish: (payload: RemoteProgressPayload) => void): () => void
+}
+
+// A fail-fast group's retry count, and the host's restart of the group before its next attempt.
+export interface GroupAttemptsPort {
+  retriesFor(group: string): number
+  restart(group: string, next: { attempt: number }): Promise<void>
 }
 
 // All optional: an absent leg means no persistence, memory-only telemetry or the default clock.
@@ -216,4 +234,6 @@ export interface RunConfig {
   plannerLimits?: PlannerLimitsRecord
   // Config-resolved, never request-supplied, so no caller can raise concurrency; below 1 means 1.
   workers?: number
+  // A failed group runs again from its first member while retries are left; absent, it never does.
+  groupAttempts?: GroupAttemptsPort
 }

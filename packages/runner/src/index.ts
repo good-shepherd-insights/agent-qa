@@ -235,6 +235,7 @@ export type {
   ExtractorInput,
   CaptureResult,
   VariableExtractor,
+  RerunFreshStart,
 } from './loop/types.js'
 // A class value, so the replay engine classifies planner failures by identity, not message.
 export { LLMPlanner, PlanningLimitReachedError, PlanningTurnError } from './loop/planner.js'
@@ -375,6 +376,7 @@ export type {
   PostVerdictStepInput,
   PostVerdictOutcome,
   RemoteProgressRelay,
+  GroupAttemptsPort,
 } from './run/ports.js'
 export { POST_VERDICT_STEP_BUDGET_MS } from './run/ports.js'
 export { createStepModelScope, withStepModelCall } from './run/step-model-observations.js'
@@ -394,6 +396,7 @@ export type {
   MemberTest,
   MemberStepSpec,
   MemberRunConfig,
+  AttemptStart,
   RunJsHandler,
   AppiumScriptHandler,
   AccessibilityCheckHandler,
@@ -421,6 +424,7 @@ export {
   mapVerdictToExitCode,
   isTestTimeoutMessage,
 } from './run/verdict.js'
+export { mayStartAnotherAttempt } from './run/retry-rule.js'
 // One spelling of the `unknown` verdict; a second would drift silently and still typecheck.
 export { deterministicVerdict, UNKNOWN_SIGNAL_RATIONALE } from './run/root-cause.js'
 // Downstream corpora build floor verdicts as the shell does, so no impossible pair slips in.

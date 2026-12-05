@@ -280,6 +280,113 @@ describe("a plugin remote's leased session", () => {
     expect(connectedAtRelease).toBe(false)
   })
 
+  it('after its session ended runs the hook, releases the old lease, then acquires one new lease', async () => {
+    const server = await startPlaywrightServer()
+    teardowns.push(() => server.close())
+    const leases = fakeLeases({ protocol: 'playwright', url: server.wsEndpoint })
+    const calls: string[] = []
+    const source: RemoteLeaseSource = {
+      acquire(request) {
+        calls.push('acquire')
+        return leases.source.acquire(request)
+      },
+    }
+    leases.release.mockImplementation(() => {
+      calls.push('release')
+      return Promise.resolve()
+    })
+    const adapter = await setupOn(pluginRemote(), { pluginSessions: source })
+    const first = leases.leases[0]
+    calls.splice(0)
+    const message = 'Remote lab-chrome: plugin entry lab stopped unexpectedly.'
+    leases.end({ kind: 'lost', message })
+    expect(adapter.isBrowserDisconnected).toBe(true)
+    let leaseAtHook: RemoteLease | undefined
+    const beforeSessionReplaced = vi.fn(() => {
+      calls.push('beforeSessionReplaced')
+      leaseAtHook = adapter.remoteLease
+      return Promise.resolve()
+    })
+
+    const result = await adapter.startFreshAttempt({ beforeSessionReplaced })
+
+    expect(result).toEqual({ ok: true, sessionReplaced: true })
+    expect(calls).toEqual(['beforeSessionReplaced', 'release', 'acquire'])
+    expect(leaseAtHook).toBe(first)
+    expect(leases.leases).toHaveLength(2)
+    expect(adapter.remoteLease).toBe(leases.leases[1])
+    expect(leases.started).toHaveBeenCalledTimes(2)
+    expect(adapter.isBrowserDisconnected).toBe(false)
+    expect(leases.listeners.size).toBe(1)
+    const step = await adapter.execute({ type: 'navigate', to: 'url', url: 'about:blank' })
+    expect(step.success).toBe(true)
+
+    leases.end({ kind: 'lost', message })
+    expect(adapter.isBrowserDisconnected).toBe(true)
+    await adapter.cleanup()
+    expect(leases.release).toHaveBeenCalledTimes(2)
+  })
+
+  it('answers that the remote refused when the new acquire is refused, asks once and releases nothing twice', async () => {
+    const server = await startPlaywrightServer()
+    teardowns.push(() => server.close())
+    const leases = fakeLeases({ protocol: 'playwright', url: server.wsEndpoint })
+    let asked = 0
+    const acquire = vi.fn<RemoteLeaseSource['acquire']>((request) => {
+      asked += 1
+      if (asked === 1) return leases.source.acquire(request)
+      return Promise.reject(
+        new RemoteRefusalError('Remote lab-chrome: no free session.', {
+          remote: 'lab-chrome',
+          kind: 'capacity',
+        }),
+      )
+    })
+    const refusalMemory = createRemoteRefusalMemory()
+    const adapter = await setupOn(pluginRemote(), { pluginSessions: { acquire }, refusalMemory })
+    leases.end({
+      kind: 'lost',
+      message: 'Remote lab-chrome: plugin entry lab stopped unexpectedly.',
+    })
+
+    const result = await adapter.startFreshAttempt()
+
+    expect(result).toEqual({
+      ok: false,
+      outcome: {
+        cause: 'remote-refused',
+        message: 'Remote lab-chrome: no free session.',
+        remote: {
+          name: 'lab-chrome',
+          protocol: 'playwright',
+          origin: `ws://127.0.0.1:${new URL(server.wsEndpoint).port}`,
+        },
+      },
+    })
+    expect(acquire).toHaveBeenCalledTimes(2)
+    expect(refusalMemory.refusalFor('lab-chrome')?.kind).toBe('capacity')
+    expect(leases.release).toHaveBeenCalledTimes(1)
+    expect(adapter.remoteLease).toBeUndefined()
+    await adapter.cleanup()
+    expect(leases.release).toHaveBeenCalledTimes(1)
+  })
+
+  it('on a live session neither runs the hook nor asks the lease source again', async () => {
+    const server = await startPlaywrightServer()
+    teardowns.push(() => server.close())
+    const leases = fakeLeases({ protocol: 'playwright', url: server.wsEndpoint })
+    const adapter = await setupOn(pluginRemote(), { pluginSessions: leases.source })
+    const beforeSessionReplaced = vi.fn(() => Promise.resolve())
+
+    const result = await adapter.startFreshAttempt({ beforeSessionReplaced })
+
+    expect(result).toEqual({ ok: true, sessionReplaced: false })
+    expect(beforeSessionReplaced).not.toHaveBeenCalled()
+    expect(leases.requests).toHaveLength(1)
+    expect(leases.release).not.toHaveBeenCalled()
+    expect(adapter.remoteLease).toBe(leases.leases[0])
+  })
+
   it('ends the test as lost, naming the remote, when the plugin that leased it stops', async () => {
     const server = await startPlaywrightServer()
     teardowns.push(() => server.close())

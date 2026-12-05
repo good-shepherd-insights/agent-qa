@@ -10,6 +10,7 @@ import type { VerifierVerdict } from '../handoff/step-evidence'
 import type { AriaEvidenceEntry, StepEvidenceEntries, VariableSnapshot } from './evidence'
 import type { ModelTokenUsage, ModelUsage } from './model-usage'
 import type { RecordingEntry } from './recording'
+import type { InfrastructureOutcome } from './infrastructure-outcome'
 
 /** The bus schema version, declared once per run in `runStarted.payload.busSchemaVersion`. */
 export const CURRENT_BUS_SCHEMA_VERSION = 2
@@ -134,6 +135,7 @@ export interface TestFinishedPayload {
   failureSummary?: string
   retryCount?: number
   recording?: RecordingEntry
+  infrastructure?: InfrastructureOutcome
   // Set only on a skipped member, which has no `testStarted` to name it.
   name?: string
   filePath?: string
@@ -217,13 +219,17 @@ export interface HookFinishedPayload extends HookStartedPayload {
   kind?: 'hook' | 'appium-script' | 'runjs'
 }
 
-// Only the final attempt emits `testFinished`; this resets a subscriber's per-test counts.
+// Resets a subscriber's per-test counts. On a suite retry it is published for every member, and
+// a member that passed in the abandoned attempt has already published `testFinished`.
 export interface TestRetryScheduledPayload {
   testId: string
   testIndex: number
   attempt: number
   maxAttempts: number
   reason?: string
+  // On a suite retry: the handle index and name of the member whose failure started it.
+  failedTestIndex?: number
+  failedTestName?: string
 }
 
 // --- Post-processing chip payloads -----------------------------------------

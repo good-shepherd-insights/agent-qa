@@ -3,14 +3,18 @@ import { describe, expect, it, vi } from 'vitest'
 import type { LanguageModel } from 'ai'
 import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
 import type { PlatformAdapter } from '@vostride/agent-qa-ctrl/adapter'
-import type { StepResult } from '../../result.js'
+import type { TestRetryScheduledPayload } from '@vostride/agent-qa-schema'
+import type { StepResult, TestResult } from '../../result.js'
 import type { EvidenceArtifactStorePort, LoopPorts } from '../../loop/ports.js'
 import type { StepContext, VariableExtractor } from '../../loop/types.js'
 import type { HookExecutorPort } from '../ports.js'
 import type { HookDefinition } from '../../hooks/types.js'
+import { createRunEventBus } from '../bus.js'
+import { createMemberEventSink } from '../event-sink.js'
 import { runMemberTest } from '../member-runner.js'
-import type { MemberRunConfig, MemberTest } from '../member-runner.js'
+import type { AttemptStart, MemberRunConfig, MemberTest } from '../member-runner.js'
 import { withCtrlSession } from '../../loop/__tests__/loop-harness.js'
+import { VariableStore } from '../../variables/store.js'
 
 const fakeModel = {} as unknown as LanguageModel
 const VALID_HOOK_ID = 'h_amber-birch-coral-delta-ember-falcon-garden-harbor-island-jungle'
@@ -236,6 +240,396 @@ describe('runMemberTest — retry loop', () => {
     expect(result.status).toBe('failed')
     expect(result.retryCount).toBe(1)
     expect(sink.testRetryScheduled.map(r => r.attempt)).toEqual([1])
+  })
+})
+
+// ---- attempt begin and end ------------------------------------------------
+
+function failedStart(overrides: Partial<TestResult> = {}): TestResult {
+  return {
+    name: 'Member test',
+    filePath: '/tests/member.yaml',
+    status: 'failed',
+    steps: [],
+    duration: 0,
+    failureSummary: 'setup hook failed',
+    ...overrides,
+  }
+}
+
+describe('runMemberTest — attempt begin and end', () => {
+  it("begins and ends every attempt around it, and hands each end its attempt's result", async () => {
+    const log: string[] = []
+    const sink = makeSink()
+    const retryScheduled = sink.sink.testRetryScheduled
+    sink.sink.testRetryScheduled = (input) => {
+      log.push(`retry ${input.attempt}`)
+      retryScheduled(input)
+    }
+    const rec = recordingExecuteStep((call) => {
+      log.push('attempt')
+      return call === 0 ? stepResult({ status: 'failed', error: 'boom' }) : stepResult()
+    })
+    const ends: TestResult[] = []
+    const result = await runMemberTest(member(), baseConfig({
+      retries: 1,
+      sink: sink.sink,
+      executeStep: rec.fn,
+      beginAttempt: async (attempt) => {
+        log.push(`begin ${attempt}`)
+        return {}
+      },
+      endAttempt: async (attempt, attemptResult) => {
+        log.push(`end ${attempt}`)
+        ends.push(attemptResult)
+      },
+    }))
+    expect(log).toEqual(['begin 0', 'attempt', 'end 0', 'retry 1', 'begin 1', 'attempt', 'end 1'])
+    expect(ends.map(r => r.status)).toEqual(['failed', 'passed'])
+    expect(ends[0].failureSummary).toContain('boom')
+    expect(result.status).toBe('passed')
+    expect(result.retryCount).toBe(1)
+  })
+
+  it("reads the setup-hook values a begin answers as that attempt's hook values, replaced by the next begin", async () => {
+    const rec = recordingExecuteStep((call) =>
+      call === 0 ? stepResult({ status: 'failed', error: 'boom' }) : stepResult(),
+    )
+    const answers: Record<string, string>[] = [{ FIRST: 'one' }, { SECOND: 'two' }]
+    await runMemberTest(member(), baseConfig({
+      retries: 1,
+      executeStep: rec.fn,
+      hookSetupVars: { CONFIGURED: 'config' },
+      beginAttempt: async (attempt) => ({ hookSetupVars: answers[attempt] }),
+    }))
+    expect(rec.contexts.map(c => c.variables)).toEqual([{ FIRST: 'one' }, { SECOND: 'two' }])
+  })
+
+  it('runs no step after a begin that answers a failed result, still ends it, and starts the next attempt', async () => {
+    const rec = recordingExecuteStep([stepResult()])
+    const started = failedStart()
+    const ends: { attempt: number; result: TestResult }[] = []
+    const begin = vi.fn(async (attempt: number): Promise<AttemptStart> =>
+      attempt === 0 ? { failed: started } : {})
+    const result = await runMemberTest(member(), baseConfig({
+      retries: 1,
+      executeStep: rec.fn,
+      beginAttempt: begin,
+      endAttempt: async (attempt, attemptResult) => { ends.push({ attempt, result: attemptResult }) },
+    }))
+    expect(begin).toHaveBeenCalledTimes(2)
+    expect(rec.instructions).toHaveLength(1)
+    expect(ends[0]).toEqual({ attempt: 0, result: started })
+    expect(ends[1].attempt).toBe(1)
+    expect(result.status).toBe('passed')
+    expect(result.retryCount).toBe(1)
+    expect(result.firstFailedAttempt?.result.failureSummary).toBe('setup hook failed')
+  })
+
+  it('publishes a masked retry reason when a begin answers a failed result holding a declared secret', async () => {
+    const secret = 'made-up-hook-secret'
+    const bus = createRunEventBus({ runId: 'run-retry-reason' })
+    const published: TestRetryScheduledPayload[] = []
+    bus.subscribe(1, (event) => {
+      if (event.type === 'testRetryScheduled') published.push(event.payload as TestRetryScheduledPayload)
+    })
+    const rec = recordingExecuteStep([stepResult()])
+    const result = await runMemberTest(member(), baseConfig({
+      retries: 1,
+      sink: createMemberEventSink({
+        bus,
+        mask: (text) => text.replaceAll(secret, '[secret:TOKEN]'),
+        testIndex: 0,
+      }),
+      executeStep: rec.fn,
+      beginAttempt: async (attempt): Promise<AttemptStart> =>
+        attempt === 0
+          ? { failed: failedStart({ failureSummary: `Setup hook "seed" failed: ${secret}` }) }
+          : {},
+    }))
+    expect(result.status).toBe('passed')
+    expect(published).toEqual([{
+      testId: 't_member',
+      testIndex: 0,
+      attempt: 1,
+      maxAttempts: 2,
+      reason: 'Setup hook "seed" failed: [secret:TOKEN]',
+    }])
+  })
+
+  it('keeps the result and starts the next attempt when an end throws', async () => {
+    const rec = recordingExecuteStep((call) =>
+      call === 0 ? stepResult({ status: 'failed', error: 'boom' }) : stepResult(),
+    )
+    const end = vi.fn(async () => { throw new Error('teardown hook crashed') })
+    const result = await runMemberTest(member(), baseConfig({
+      retries: 1,
+      executeStep: rec.fn,
+      endAttempt: end,
+    }))
+    expect(end).toHaveBeenCalledTimes(2)
+    expect(rec.instructions).toHaveLength(2)
+    expect(result.status).toBe('passed')
+    expect(result.retryCount).toBe(1)
+    expect(result.failureSummary).toBeUndefined()
+  })
+})
+
+// ---- what ends a test's attempts ------------------------------------------
+
+describe("runMemberTest — what ends a test's attempts", () => {
+  it('a cancelled attempt is not followed by another', async () => {
+    const ac = new AbortController()
+    const sink = makeSink()
+    const begin = vi.fn(async (): Promise<AttemptStart> => ({}))
+    const rec = recordingExecuteStep(() => {
+      ac.abort(new Error('The run was cancelled before this test finished.'))
+      return stepResult()
+    })
+    const result = await runMemberTest(member(), baseConfig({
+      retries: 2,
+      sink: sink.sink,
+      executeStep: rec.fn,
+      abortSignal: ac.signal,
+      beginAttempt: begin,
+    }))
+    expect(result.status).toBe('cancelled')
+    expect(result.retryCount).toBe(0)
+    expect(sink.testRetryScheduled).toEqual([])
+    expect(begin).toHaveBeenCalledOnce()
+    expect(rec.instructions).toHaveLength(1)
+  })
+
+  it('a cancel that lands while a failed attempt ends is not followed by another', async () => {
+    const ac = new AbortController()
+    const sink = makeSink()
+    const begin = vi.fn(async (): Promise<AttemptStart> => ({}))
+    const end = vi.fn(async () => {
+      ac.abort(new Error('The run was cancelled before this test finished.'))
+    })
+    const rec = recordingExecuteStep([stepResult({ status: 'failed', error: 'boom' })])
+    const result = await runMemberTest(member(), baseConfig({
+      retries: 2,
+      sink: sink.sink,
+      executeStep: rec.fn,
+      abortSignal: ac.signal,
+      beginAttempt: begin,
+      endAttempt: end,
+    }))
+    expect(sink.testRetryScheduled).toEqual([])
+    expect(begin).toHaveBeenCalledOnce()
+    expect(end).toHaveBeenCalledOnce()
+    expect(rec.instructions).toHaveLength(1)
+    expect(result.status).toBe('failed')
+    expect(result.retryCount).toBe(0)
+  })
+
+  const unchangeable: [string, Partial<TestResult>][] = [
+    ['marked noRetry', { noRetry: true }],
+    ['with no browser or session to be had', {
+      infrastructure: { cause: 'session-unavailable', message: 'No browser could be started.' },
+    }],
+    ['refused on its remote', {
+      infrastructure: { cause: 'remote-refused', message: 'The remote refused the session.' },
+    }],
+  ]
+  for (const [label, fields] of unchangeable) {
+    it(`ends the attempts after a begin answers a failed result ${label}, with retries left`, async () => {
+      const sink = makeSink()
+      const started = failedStart(fields)
+      const begin = vi.fn(async (): Promise<AttemptStart> => ({ failed: started }))
+      const end = vi.fn(async () => {})
+      const result = await runMemberTest(member(), baseConfig({
+        retries: 2,
+        sink: sink.sink,
+        beginAttempt: begin,
+        endAttempt: end,
+      }))
+      expect(begin).toHaveBeenCalledOnce()
+      expect(end).toHaveBeenCalledExactlyOnceWith(0, started)
+      expect(sink.testRetryScheduled).toEqual([])
+      expect(result).toMatchObject({ ...fields, status: 'failed', retryCount: 0 })
+      expect(result.firstFailedAttempt).toBeUndefined()
+    })
+  }
+
+  it('runs a test again after its session disconnected, while retries are left', async () => {
+    const adapter = makeAdapter({ isBrowserDisconnected: false })
+    const flags = adapter as unknown as { isBrowserDisconnected: boolean }
+    const rec = recordingExecuteStep((call) => {
+      flags.isBrowserDisconnected = call === 0
+      return stepResult()
+    })
+    const result = await runMemberTest(member(), baseConfig({
+      adapter,
+      retries: 1,
+      executeStep: rec.fn,
+    }))
+    expect(rec.instructions).toHaveLength(2)
+    expect(result.status).toBe('passed')
+    expect(result.retryCount).toBe(1)
+    expect(result.firstFailedAttempt?.result.infrastructure?.cause).toBe('session-disconnected')
+  })
+
+  it('does not run a passed test again when its after-pass step fails it', async () => {
+    const begin = vi.fn(async (): Promise<AttemptStart> => ({}))
+    const rec = recordingExecuteStep([stepResult()])
+    const result = await runMemberTest(member(), baseConfig({
+      retries: 2,
+      executeStep: rec.fn,
+      beginAttempt: begin,
+      afterPass: async (passed) => ({ ...passed, status: 'failed', failureSummary: 'after pass' }),
+    }))
+    expect(begin).toHaveBeenCalledOnce()
+    expect(rec.instructions).toHaveLength(1)
+    expect(result.status).toBe('failed')
+    expect(result.retryCount).toBe(0)
+  })
+
+  it('reads a retry count that is not a finite number of 0 or more as no retry', async () => {
+    for (const retries of [Number.NaN, Number.POSITIVE_INFINITY, -1]) {
+      const rec = recordingExecuteStep([stepResult({ status: 'failed', error: 'boom' })])
+      const result = await runMemberTest(member(), baseConfig({ retries, executeStep: rec.fn }))
+      expect(rec.instructions).toHaveLength(1)
+      expect(result.status).toBe('failed')
+      expect(result.retryCount).toBe(0)
+    }
+  })
+
+  it('gives the number of the last attempt that ran as the retry count when the attempts end early', async () => {
+    const sink = makeSink()
+    const rec = recordingExecuteStep([stepResult({ status: 'failed', error: 'boom' })])
+    const result = await runMemberTest(member(), baseConfig({
+      retries: 3,
+      sink: sink.sink,
+      executeStep: rec.fn,
+      beginAttempt: async (attempt): Promise<AttemptStart> =>
+        attempt === 1 ? { failed: failedStart({ noRetry: true }) } : {},
+    }))
+    expect(sink.testRetryScheduled.map(r => r.attempt)).toEqual([1])
+    expect(result.status).toBe('failed')
+    expect(result.noRetry).toBe(true)
+    expect(result.retryCount).toBe(1)
+    expect(result.firstFailedAttempt?.attempt).toBe(0)
+  })
+})
+
+// ---- a handed variable store and re-run context ---------------------------
+
+function settingStep(name: string, value: string, status: StepResult['status'] = 'passed'): Recorder {
+  const rec = recordingExecuteStep([stepResult({ status, ...(status === 'failed' ? { error: 'boom' } : {}) })])
+  const record = rec.fn
+  rec.fn = async (instruction, ports, context) => {
+    const result = await record(instruction, ports, context)
+    ports.onSetVariable?.(name, value)
+    return result
+  }
+  return rec
+}
+
+describe('runMemberTest — a handed variable store', () => {
+  it("lets a later member read a value an earlier member's step set, over its own env-file value", async () => {
+    const variableStore = new VariableStore()
+    variableStore.setAll({ ORDER: 'from-env' }, 'env')
+    await runMemberTest(member({ testId: 't_first' }), baseConfig({
+      variableStore,
+      envFileVars: { ORDER: 'from-env' },
+      executeStep: settingStep('ORDER', 'from-step').fn,
+    }))
+    const second = recordingExecuteStep([stepResult()])
+    await runMemberTest(member({ testId: 't_second' }), baseConfig({
+      variableStore,
+      testIndex: 1,
+      envFileVars: { ORDER: 'from-env' },
+      executeStep: second.fn,
+    }))
+    expect(second.contexts[0].variables).toEqual({ ORDER: 'from-step' })
+    expect(variableStore.getSource('ORDER')).toBe('step')
+  })
+
+  it('adds only its own setup-hook values to a handed store, as hook values', async () => {
+    const variableStore = new VariableStore()
+    await runMemberTest(member(), baseConfig({
+      variableStore,
+      envFileVars: { FROM_ENV: 'env' },
+      inlineVars: { FROM_INLINE: 'inline' },
+      suiteVars: { FROM_SUITE: 'suite' },
+      cliVars: { FROM_CLI: 'cli' },
+      hookSetupVars: { FROM_HOOK: 'hook' },
+      executeStep: recordingExecuteStep([stepResult()]).fn,
+    }))
+    expect(variableStore.snapshot()).toEqual({ FROM_HOOK: { value: 'hook', source: 'hook' } })
+  })
+
+  it('builds a new store for every attempt when none is handed', async () => {
+    const rec = settingStep('ORDER', 'from-step', 'failed')
+    await runMemberTest(member(), baseConfig({
+      retries: 1,
+      envFileVars: { FROM_ENV: 'env' },
+      executeStep: rec.fn,
+    }))
+    expect(rec.contexts.map(c => c.variables)).toEqual([{ FROM_ENV: 'env' }, { FROM_ENV: 'env' }])
+  })
+})
+
+describe('runMemberTest — a handed re-run context', () => {
+  it('gives its steps the handed re-run context for its one attempt, and none when none is handed', async () => {
+    const handed = recordingExecuteStep([stepResult()])
+    await runMemberTest(member(), baseConfig({
+      executeStep: handed.fn,
+      rerun: { attempt: 1, previousFailureSummary: 'Step 2 failed: the cart was empty' },
+    }))
+    expect(handed.contexts[0]).toMatchObject({
+      isRerun: true,
+      rerunAttempt: 1,
+      previousFailureSummary: 'Step 2 failed: the cart was empty',
+    })
+
+    const plain = recordingExecuteStep([stepResult()])
+    await runMemberTest(member(), baseConfig({ executeStep: plain.fn }))
+    expect(plain.contexts[0].isRerun).toBe(false)
+    expect(plain.contexts[0].rerunAttempt).toBeUndefined()
+    expect(plain.contexts[0].previousFailureSummary).toBeUndefined()
+  })
+
+  it("uses the loop's own re-run context in a test's second attempt, whatever was handed", async () => {
+    const rec = recordingExecuteStep((call) =>
+      call === 0 ? stepResult({ status: 'failed', error: 'boom' }) : stepResult(),
+    )
+    await runMemberTest(member(), baseConfig({
+      retries: 1,
+      executeStep: rec.fn,
+      rerun: { attempt: 3, previousFailureSummary: 'handed' },
+    }))
+    expect(rec.contexts[0]).toMatchObject({ isRerun: true, rerunAttempt: 3, previousFailureSummary: 'handed' })
+    expect(rec.contexts[1].isRerun).toBe(true)
+    expect(rec.contexts[1].rerunAttempt).toBe(1)
+    expect(rec.contexts[1].previousFailureSummary).toContain('boom')
+  })
+
+  it('gives the stated fresh start to the steps of a re-run attempt and not to a first attempt', async () => {
+    const rec = recordingExecuteStep((call) =>
+      call === 0 ? stepResult({ status: 'failed', error: 'boom' }) : stepResult(),
+    )
+    await runMemberTest(member(), baseConfig({
+      retries: 1,
+      executeStep: rec.fn,
+      rerunFreshStart: 'browser',
+    }))
+    expect(rec.contexts).toHaveLength(2)
+    expect(rec.contexts[0].isRerun).toBe(false)
+    expect(rec.contexts[0].rerunFreshStart).toBeUndefined()
+    expect(rec.contexts[1]).toMatchObject({ isRerun: true, rerunAttempt: 1, rerunFreshStart: 'browser' })
+  })
+
+  it('gives the stated fresh start to the steps of a member handed a re-run context', async () => {
+    const rec = recordingExecuteStep([stepResult()])
+    await runMemberTest(member(), baseConfig({
+      executeStep: rec.fn,
+      rerun: { attempt: 1 },
+      rerunFreshStart: 'app-preserved',
+    }))
+    expect(rec.contexts[0]).toMatchObject({ isRerun: true, rerunFreshStart: 'app-preserved' })
   })
 })
 

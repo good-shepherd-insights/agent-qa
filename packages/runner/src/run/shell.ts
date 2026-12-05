@@ -5,6 +5,7 @@ import type {
   MemberTestOutcome,
   PerTestOutcome,
   PostProcessingDisposition,
+  RecordingRef,
   RunCompletion,
   RunSession,
   RunStatus,
@@ -17,6 +18,7 @@ import {
 import { createRunEventBus } from './bus.js'
 import { createLiveStreamHub } from './live-stream-hub.js'
 import { deriveAggregateVerdict, deriveMemberOutcome } from './verdict.js'
+import { mayStartAnotherAttempt } from './retry-rule.js'
 import { classifyRootCause } from './root-cause.js'
 import { createMemberEventSink, guardEmit } from './event-sink.js'
 import { assembleHandoff, assemblePerTestOutcome, skippedPerTestOutcome } from './handoff-assembly.js'
@@ -87,6 +89,74 @@ function isMemberQuarantined(
 // One expression for the roster and the stamps, so announced handles match event handles.
 function memberHandleIndex(member: RunMemberDescriptor, index: number): number {
   return member.testIndex ?? index
+}
+
+// What a unit reads of one member's run to decide whether the unit runs again.
+interface SettledMember {
+  result?: TestResult
+  outcome: MemberTestOutcome
+  quarantined: boolean
+}
+
+// A member's failed runs in its unit; it outlives a skip, so a skipped member keeps its hint.
+interface MemberFailureRecord {
+  first?: NonNullable<TestResult['firstFailedAttempt']>
+  latestSummary?: string
+}
+
+function recordFailure(
+  failures: Map<number, MemberFailureRecord>,
+  i: number,
+  attempt: number,
+  { result, outcome }: SettledMember,
+): void {
+  if (result === undefined || (outcome !== 'failed' && outcome !== 'timeout')) return
+  let first = failures.get(i)?.first
+  if (first === undefined && result.status === 'failed') {
+    // Detached as the member runner keeps a single test's, before another attempt can mutate it.
+    const { firstFailedAttempt: _nested, ...original } = result
+    first = { attempt, result: structuredClone(original) }
+  }
+  const latestSummary = result.failureSummary || undefined
+  failures.set(i, {
+    ...(first !== undefined ? { first } : {}),
+    ...(latestSummary !== undefined ? { latestSummary } : {}),
+  })
+}
+
+// Consecutive members sharing a fail-fast group and a lane run, and run again, as one unit.
+interface MemberUnit {
+  indices: readonly number[]
+  group?: string
+  lane?: string
+}
+
+function groupIntoUnits(members: readonly RunMemberDescriptor[]): MemberUnit[] {
+  const units: { indices: number[]; group?: string; lane?: string }[] = []
+  members.forEach((member, i) => {
+    const last = units.at(-1)
+    if (
+      last !== undefined &&
+      member.failFastGroup !== undefined &&
+      member.exclusiveLane !== undefined &&
+      last.group === member.failFastGroup &&
+      last.lane === member.exclusiveLane
+    ) {
+      last.indices.push(i)
+      return
+    }
+    units.push({
+      indices: [i],
+      ...(member.failFastGroup !== undefined ? { group: member.failFastGroup } : {}),
+      ...(member.exclusiveLane !== undefined ? { lane: member.exclusiveLane } : {}),
+    })
+  })
+  return units
+}
+
+// A count that is not a whole number of 0 or more reads as 0, so no host can loop a group forever.
+function retryCountFrom(count: number): number {
+  return Number.isSafeInteger(count) && count >= 0 ? count : 0
 }
 
 /**
@@ -180,9 +250,15 @@ export function startRun(config: RunConfig): RunSession {
       memberCount,
     )
     const poisonedGroups = new Set<string>()
+    // The hash of each member's kept recording; equal bytes share one stored file.
+    const keptRecordings = new Map<number, string>()
 
     // Fail-fast poisoning stops new members from starting; members already in flight finish.
-    const runMember = async (i: number): Promise<void> => {
+    const runMember = async (
+      i: number,
+      attempt: number,
+      failure?: MemberFailureRecord,
+    ): Promise<SettledMember> => {
       const member = config.members[i]
       const testIndex = memberHandleIndex(member, i)
       const name = member.name
@@ -200,7 +276,7 @@ export function startRun(config: RunConfig): RunSession {
           name: member.name,
           filePath: member.filePath,
         }))
-        return
+        return { outcome: 'skipped', quarantined }
       }
 
       // A poisoned same-group predecessor skips this member; the executor is never invoked.
@@ -214,7 +290,7 @@ export function startRun(config: RunConfig): RunSession {
           name: member.name,
           filePath: member.filePath,
         }))
-        return
+        return { outcome: 'skipped', quarantined }
       }
 
       // Descriptor fields are structural identity and unmasked; `stepTexts` is authored, so masked.
@@ -261,6 +337,22 @@ export function startRun(config: RunConfig): RunSession {
           registerLiveStream(capability, fallback) {
             liveStreams.register(testIndex, capability, fallback)
           },
+          attempt,
+          warn(code, message) {
+            guardEmit(bus, () => {
+              bus.publish('runWarning', { code, message: mask(message) })
+            })
+          },
+          ...(failure !== undefined
+            ? {
+                rerun: {
+                  attempt,
+                  ...(failure.latestSummary !== undefined
+                    ? { previousFailureSummary: failure.latestSummary }
+                    : {}),
+                },
+              }
+            : {}),
         })
         .then(
           (r): RaceOutcome => ({ kind: 'result', result: r }),
@@ -287,7 +379,8 @@ export function startRun(config: RunConfig): RunSession {
       if (raced.kind === 'result') {
         result = raced.result
       } else if (raced.kind === 'error') {
-        // An executor throw becomes a runWarning plus a synthesized failed result, never a crash.
+        // An executor throw becomes a runWarning plus a synthesized failed result, never a crash,
+        // and no attempt follows it.
         bus.publish('runWarning', {
           code: 'member-executor-error',
           message: raced.error instanceof Error ? raced.error.message : String(raced.error),
@@ -298,6 +391,7 @@ export function startRun(config: RunConfig): RunSession {
           status: 'failed',
           steps: [],
           duration: performance.now() - memberStartedAt,
+          noRetry: true,
         }
       } else {
         // Abort won the race — the member did not settle after a run-level cancel. Finalize it
@@ -311,6 +405,17 @@ export function startRun(config: RunConfig): RunSession {
           status: 'cancelled',
           steps: [],
           duration: performance.now() - memberStartedAt,
+        }
+      }
+
+      // Only a member that failed earlier in its unit is a re-run, so only it can be classed flaky.
+      if (failure !== undefined) {
+        result = {
+          ...result,
+          retryCount: attempt,
+          ...(result.firstFailedAttempt === undefined && failure.first !== undefined
+            ? { firstFailedAttempt: failure.first }
+            : {}),
         }
       }
 
@@ -375,6 +480,8 @@ export function startRun(config: RunConfig): RunSession {
       outcomeSlots[i] = perTest
       memberOutcomeSlots[i] = outcome
       memberQuarantinedSlots[i] = quarantined
+      if (result.recording?.state === 'present') keptRecordings.set(i, result.recording.ref.sha)
+      else keptRecordings.delete(i)
       // Enrich testFinished from the TestResult; the projection masks failureSummary.
       bus.publish(
         'testFinished',
@@ -383,8 +490,106 @@ export function startRun(config: RunConfig): RunSession {
           failureSummary: result.failureSummary,
           retryCount: result.retryCount,
           ...(result.recording !== undefined ? { recording: result.recording } : {}),
+          ...(result.infrastructure !== undefined ? { infrastructure: result.infrastructure } : {}),
         }),
       )
+      return { result, outcome, quarantined }
+    }
+
+    // An abandoned attempt's saved videos go, except a file another kept member still names.
+    const removeAbandonedRecordings = (
+      indices: readonly number[],
+      settled: readonly SettledMember[],
+    ): void => {
+      const abandoned = new Map<string, RecordingRef>()
+      for (const { result } of settled) {
+        if (result?.recording?.state === 'present') {
+          abandoned.set(result.recording.ref.sha, result.recording.ref)
+        }
+      }
+      for (const i of indices) keptRecordings.delete(i)
+      const named = new Set(keptRecordings.values())
+      for (const [sha, ref] of abandoned) {
+        if (named.has(sha)) continue
+        try {
+          ports.evidenceArtifacts?.removeRecording?.(ref)
+        } catch (error) {
+          bus.publish('runWarning', {
+            code: 'recording-remove-failed',
+            message: mask(error instanceof Error ? error.message : String(error)),
+          })
+        }
+      }
+    }
+
+    // Runs the unit's members in index order, and runs them all again while the rule allows it.
+    // Each run of a member overwrites its own slots, so the slots keep the last attempt's values.
+    const runUnit = async (unit: MemberUnit): Promise<void> => {
+      const group = unit.group
+      const groupAttempts = config.groupAttempts
+      const maxRetries =
+        group === undefined || groupAttempts === undefined
+          ? 0
+          : retryCountFrom(groupAttempts.retriesFor(group))
+      const failures = new Map<number, MemberFailureRecord>()
+      for (let attempt = 0; ; attempt += 1) {
+        const settled: SettledMember[] = []
+        for (const i of unit.indices) {
+          const member = await runMember(i, attempt, failures.get(i))
+          settled.push(member)
+          if (maxRetries > 0) recordFailure(failures, i, attempt, member)
+        }
+        if (group === undefined || groupAttempts === undefined) return
+        if (
+          !mayStartAnotherAttempt({
+            attempt,
+            maxRetries,
+            cancelled: runController.signal.aborted,
+            members: settled,
+          })
+        ) {
+          return
+        }
+        const next = attempt + 1
+        try {
+          await groupAttempts.restart(group, { attempt: next })
+        } catch (error) {
+          bus.publish('runWarning', {
+            code: 'group-restart-failed',
+            message: mask(error instanceof Error ? error.message : String(error)),
+          })
+          return
+        }
+        // A cancel that landed while the restart ran ends the unit before any retry is announced.
+        if (runController.signal.aborted) return
+        poisonedGroups.delete(group)
+        removeAbandonedRecordings(unit.indices, settled)
+        const failedAt = settled.findIndex(
+          ({ outcome, quarantined }) =>
+            (outcome === 'failed' || outcome === 'timeout') && !quarantined,
+        )
+        const failedIndex = unit.indices[failedAt]
+        const failedMember = failedIndex === undefined ? undefined : config.members[failedIndex]
+        const failure = settled[failedAt]?.result?.failureSummary
+        for (const i of unit.indices) {
+          const member = config.members[i]
+          const testIndex = memberHandleIndex(member, i)
+          // The member's sink masks the reason and the failed member's name.
+          createMemberEventSink({ bus, mask, testIndex }).testRetryScheduled({
+            testId: member.testId,
+            testIndex,
+            attempt: next,
+            maxAttempts: maxRetries + 1,
+            ...(failure !== undefined ? { reason: failure } : {}),
+            ...(failedMember !== undefined && failedIndex !== undefined
+              ? {
+                  failedTestIndex: memberHandleIndex(failedMember, failedIndex),
+                  failedTestName: failedMember.name,
+                }
+              : {}),
+          })
+        }
+      }
     }
 
     // Members sharing an `exclusiveLane` share one resource, so they never interleave.
@@ -394,16 +599,16 @@ export function startRun(config: RunConfig): RunSession {
       Math.min(memberCount, Number.isFinite(requestedWorkers) ? requestedWorkers : 1),
     )
 
-    // One FIFO tail per lane. A lane member chains onto its lane's tail, so lane members execute in
-    // the order they were claimed — which is index order, because indices are claimed in order.
+    // One FIFO tail per lane. A lane unit chains onto its lane's tail, so lane units execute in the
+    // order they were claimed — which is index order, because units are claimed in order.
     const laneTails = new Map<string, Promise<void>>()
-    const runInLane = async (lane: string, i: number): Promise<void> => {
+    const runInLane = async (lane: string, unit: MemberUnit): Promise<void> => {
       const previous = laneTails.get(lane) ?? Promise.resolve()
       const settled: Promise<void> = previous.then(
-        () => runMember(i),
-        () => runMember(i),
+        () => runUnit(unit),
+        () => runUnit(unit),
       )
-      // The stored tail swallows rejection so one member's throw cannot wedge its lane; the
+      // The stored tail swallows rejection so one unit's throw cannot wedge its lane; the
       // returned promise does NOT, so a throw still propagates exactly as it did from the loop.
       laneTails.set(
         lane,
@@ -415,15 +620,17 @@ export function startRun(config: RunConfig): RunSession {
       await settled
     }
 
-    let nextIndex = 0
+    // Each worker claims the next unit in order; a member that shares no group and lane with its
+    // neighbour is a unit of its own.
+    const units = groupIntoUnits(config.members)
+    let nextUnit = 0
     const worker = async (): Promise<void> => {
       for (;;) {
-        const i = nextIndex
-        nextIndex += 1
-        if (i >= memberCount) return
-        const lane = config.members[i].exclusiveLane
-        if (lane === undefined) await runMember(i)
-        else await runInLane(lane, i)
+        const unit = units[nextUnit]
+        nextUnit += 1
+        if (unit === undefined) return
+        if (unit.lane === undefined) await runUnit(unit)
+        else await runInLane(unit.lane, unit)
       }
     }
 
