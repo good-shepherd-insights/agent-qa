@@ -7,7 +7,6 @@ export default {
   'status.timedOut': 'Timeout',
   'status.cancelled': 'Abgebrochen',
   'status.healed': 'Repariert',
-  'status.flaky': 'Instabil',
   'status.skipped': 'Übersprungen',
   'status.running': 'Läuft',
   'status.pending': 'Ausstehend',
@@ -24,4 +23,6 @@ export default {
   'status.name.skipped': 'übersprungen',
   'status.name.cancelled': 'abgebrochen',
   'status.name.timeout': 'Timeout',
+  'status.hint.healed':
+    'Repariert: Ein zwischengespeicherter oder aufgezeichneter Pfad ist fehlgeschlagen, und agent-qa hat ihn repariert',
 } satisfies Translation<typeof en>

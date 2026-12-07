@@ -7,7 +7,6 @@ export default {
   'status.timedOut': 'Expiré',
   'status.cancelled': 'Annulé',
   'status.healed': 'Réparé',
-  'status.flaky': 'Instable',
   'status.skipped': 'Ignoré',
   'status.running': 'En cours',
   'status.pending': 'En attente',
@@ -24,4 +23,6 @@ export default {
   'status.name.skipped': 'ignoré',
   'status.name.cancelled': 'annulé',
   'status.name.timeout': 'expiré',
+  'status.hint.healed':
+    'Réparé : un chemin en cache ou enregistré a échoué, et agent-qa l’a réparé',
 } satisfies Translation<typeof en>

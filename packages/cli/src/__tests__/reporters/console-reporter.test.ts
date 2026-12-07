@@ -7,6 +7,7 @@ import type {
   RunEventEnvelope,
   RunEventType,
   StepStartedPayload,
+  TestRetryScheduledPayload,
 } from '@vostride/agent-qa-schema'
 
 import {
@@ -21,6 +22,7 @@ import {
   QUARANTINED_CHECKOUT,
   QUARANTINED_ELSEWHERE,
   buildReporterFixture,
+  buildSingleTestAttemptsStream,
   buildSuiteAttemptsStream,
   createCapture,
 } from './fixtures.js'
@@ -54,9 +56,9 @@ describe('createConsoleReporter', () => {
     expect(output).toContain('seed-db')
     expect(output).toContain('Login test')
     expect(output).toContain('Checkout test')
-    // aggregate summary block
+    // aggregate summary block; the test that passed on its retry counts as flaky
     expect(output).toContain('Tests:')
-    expect(output).toMatch(/1 of 2 passed/)
+    expect(output).toMatch(/0 of 2 passed, 1 flaky/)
   })
 
   it('testRetryScheduled resets per-test step accumulation (no double count)', () => {
@@ -227,7 +229,7 @@ describe('createConsoleReporter — the quarantine disposition', () => {
   it('annotates the failing member and counts it separately in the summary', () => {
     const { output } = renderFixture(true, [QUARANTINED_CHECKOUT])
     expect(output).toContain(` FAIL  Checkout test 1s${ANNOTATION}`)
-    expect(output).toContain(`Tests:  1 of 2 passed${SEGMENT}`)
+    expect(output).toContain(`Tests:  0 of 2 passed, 1 flaky${SEGMENT}`)
     // the failed-tests block names it too — the reader scanning red rows learns why the build is green
     expect(output).toContain(`  ✗ Checkout test${ANNOTATION}`)
   })
@@ -236,8 +238,8 @@ describe('createConsoleReporter — the quarantine disposition', () => {
     const { output } = renderFixture(true, [QUARANTINED_CHECKOUT])
     expect(output).toContain(' FAIL  Checkout test')
     expect(output).not.toContain(' PASS  Checkout test')
-    // 1 of 2 passed: the quarantined failure is NOT promoted into the passed tally
-    expect(output).toMatch(/Tests:  1 of 2 passed/)
+    // 0 of 2 passed beside 1 flaky: the quarantined failure is NOT promoted into the passed tally
+    expect(output).toMatch(/Tests:  0 of 2 passed, 1 flaky/)
     // the failed-tests block is still rendered at all
     expect(output).toContain('Failed tests:')
   })
@@ -800,14 +802,14 @@ describe('the console when a suite starts again', () => {
   const retryLines = (output: string): string[] =>
     output.split('\n').filter((line) => line.startsWith('↻'))
 
-  it('totals the last attempt only when the suite passes on its second attempt', () => {
+  it('totals the last attempt and counts the test that failed in the first apart as flaky when the suite passes on its second attempt', () => {
     const output = render({
       attempts: [
         ['passed', 'passed', 'failed'],
         ['passed', 'passed', 'passed'],
       ],
     })
-    expect(output).toContain('Tests:  3 of 3 passed\n')
+    expect(output).toContain('Tests:  2 of 3 passed, 1 flaky\n')
     expect(output).toContain('Steps:  6 passed, 6 total\n')
     expect(output).toContain('Cache:  3 hits, 3 misses\n')
     expect(output).toContain('Time:   6s\n')
@@ -865,14 +867,181 @@ describe('the console when a suite starts again', () => {
       },
       [{ ...QUARANTINED_CHECKOUT, filePath: 'tests/login.yaml', testName: 'Login' }],
     )
-    expect(output).toContain('Tests:  2 of 3 passed · 1 quarantined failure\n')
+    expect(output).toContain('Tests:  1 of 3 passed, 1 flaky · 1 quarantined failure\n')
     expect(output.split(`  ✗ Login ${QUARANTINE_TEST_ANNOTATION}\n`)).toHaveLength(2)
+  })
+
+  const quarantinedLoginFailsBesideCart: SuiteAttemptsOptions = {
+    attempts: [
+      ['failed', 'failed', 'skipped'],
+      ['passed', 'passed', 'passed'],
+    ],
+    failedTestIndex: 1,
+    failureSummary: (member) => `${member} could not finish`,
+  }
+  const quarantinedLogin = [
+    { ...QUARANTINED_CHECKOUT, filePath: 'tests/login.yaml', testName: 'Login' },
+  ]
+
+  it('counts a quarantined member that failed and then passed as flaky, beside the member the retry names', () => {
+    const output = render(quarantinedLoginFailsBesideCart, quarantinedLogin)
+    expect(output).toContain(
+      'Flaky tests:\n'
+      + '  ✓ Login failed in attempt 1 at step 2 (Login step 2): Login could not finish\n'
+      + '  ✓ Cart failed in attempt 1 at step 2 (Cart step 2): Cart could not finish\n'
+      + 'Tests:  1 of 3 passed, 2 flaky\n',
+    )
+    expect(output).not.toContain('Checkout failed in attempt')
+    expect(retryLines(output)).toEqual([
+      '↻ "Cart" failed: Cart could not finish. Running the suite again, attempt 2 of 2.',
+    ])
+  })
+
+  it('prints no other member\'s sentence on the flaky line of a member that failed with no sentence of its own', () => {
+    const output = render(
+      {
+        members: ['Login', 'Cart'],
+        attempts: [
+          ['threw', 'failed'],
+          ['passed', 'passed'],
+        ],
+        failedTestIndex: 1,
+        failureSummary: (member) => `${member} could not finish`,
+      },
+      quarantinedLogin,
+    )
+    expect(output).toContain(
+      'Flaky tests:\n'
+      + '  ✓ Login failed in attempt 1\n'
+      + '  ✓ Cart failed in attempt 1 at step 2 (Cart step 2): Cart could not finish\n'
+      + 'Tests:  0 of 2 passed, 2 flaky\n',
+    )
+  })
+
+  it('counts only the member a retry names when its events say nothing of the ended attempt', () => {
+    const capture = createCapture()
+    const reporter = createConsoleReporter({
+      colors: COLOURS_OFF,
+      env: {},
+      write: capture.write,
+      quarantined: quarantinedLogin,
+    })
+    for (const envelope of buildSuiteAttemptsStream(quarantinedLoginFailsBesideCart)) {
+      if (envelope.type !== 'testRetryScheduled') {
+        reporter.handler(envelope)
+        continue
+      }
+      const { previous: _previous, ...payload } = envelope.payload as TestRetryScheduledPayload
+      reporter.handler({ ...envelope, payload } as RunEventEnvelope)
+    }
+    const output = capture.output()
+    expect(output).toContain('Tests:  2 of 3 passed, 1 flaky\n')
+    expect(output).not.toContain('Login failed in attempt')
+    expect(output).toContain('  ✓ Cart failed in attempt 1 at step 2 (Cart step 2): Cart could not finish\n')
   })
 
   it('prints no suite line when a single test retries', () => {
     const { output } = renderFixture(true)
     expect(output).not.toContain('↻')
     expect(output).not.toContain('Running the suite again')
+  })
+})
+
+describe('the console counts flaky tests apart from passes', () => {
+  const render = (envelopes: readonly RunEventEnvelope[]): string => {
+    const capture = createCapture()
+    const reporter = createConsoleReporter({ colors: COLOURS_OFF, env: {}, write: capture.write })
+    for (const envelope of envelopes) reporter.handler(envelope)
+    return capture.output()
+  }
+  const block = (output: string): string[] => {
+    const lines = output.split('\n')
+    const start = lines.indexOf('Flaky tests:')
+    if (start < 0) return []
+    const end = lines.findIndex((line, index) => index > start && line.startsWith('Tests:'))
+    return lines.slice(start, end)
+  }
+
+  it('prints 3 of 4 passed, 1 flaky and a line with the attempt, the step and the sentence', () => {
+    const output = render(
+      buildSuiteAttemptsStream({
+        members: ['Login', 'Cart', 'Search', 'Checkout'],
+        attempts: [
+          ['passed', 'passed', 'passed', 'failed'],
+          ['passed', 'passed', 'passed', 'passed'],
+        ],
+      }),
+    )
+    expect(output).toContain('Tests:  3 of 4 passed, 1 flaky\n')
+    expect(block(output)).toEqual([
+      'Flaky tests:',
+      '  ✓ Checkout failed in attempt 1 at step 2 (Checkout step 2): Expected the order total',
+    ])
+    expect(output).not.toContain('Failed tests:')
+  })
+
+  it('prints a line for each failed attempt of a test that failed twice before passing', () => {
+    const output = render(buildSingleTestAttemptsStream({ attempts: ['failed', 'failed', 'passed'] }))
+    expect(block(output)).toEqual([
+      'Flaky tests:',
+      '  ✓ Pay failed in attempt 1 at step 2 (Click Pay): The order total was missing in attempt 1',
+      '    failed in attempt 2 at step 2 (Click Pay): The order total was missing in attempt 2',
+    ])
+    expect(output).toContain('Tests:  0 of 1 passed, 1 flaky\n')
+  })
+
+  it('prints no flaky count and no flaky block when no test is flaky', () => {
+    const output = render(
+      buildSuiteAttemptsStream({ attempts: [['passed', 'passed', 'passed']] }),
+    )
+    expect(output).toContain('Tests:  3 of 3 passed\n')
+    expect(output).not.toContain('flaky')
+    expect(output).not.toContain('Flaky tests:')
+  })
+
+  it('lists a test that failed every attempt under failed tests and not as flaky', () => {
+    const output = render(buildSingleTestAttemptsStream({ attempts: ['failed', 'failed'] }))
+    expect(output).toContain('Failed tests:\n  ✗ Pay\n    The order total was missing in attempt 2\n')
+    expect(output).toContain('Tests:  0 of 1 passed\n')
+    expect(output).not.toContain('flaky')
+  })
+
+  it('prints no failed test for a run whose only failures were retried away', () => {
+    const output = render(
+      buildSuiteAttemptsStream({
+        attempts: [
+          ['failed', 'passed', 'passed'],
+          ['passed', 'failed', 'passed'],
+          ['passed', 'passed', 'passed'],
+        ],
+      }),
+    )
+    expect(output).not.toContain('Failed tests:')
+    expect(output).toContain('Tests:  1 of 3 passed, 2 flaky\n')
+  })
+
+  it('keeps the line printed when a suite starts again', () => {
+    const output = render(
+      buildSuiteAttemptsStream({
+        attempts: [
+          ['passed', 'passed', 'failed'],
+          ['passed', 'passed', 'passed'],
+        ],
+      }),
+    )
+    expect(output.split('\n').filter((line) => line.startsWith('↻'))).toEqual([
+      '↻ "Checkout" failed: Expected the order total. Running the suite again, attempt 2 of 2.',
+    ])
+  })
+
+  it('colours the flaky heading and the flaky line icon yellow', () => {
+    const capture = createCapture()
+    const reporter = createConsoleReporter({ colors: COLOURS_ON, env: {}, write: capture.write })
+    for (const envelope of buildSingleTestAttemptsStream({ attempts: ['failed', 'passed'] })) {
+      reporter.handler(envelope)
+    }
+    expect(capture.output()).toContain(`${COLOURS_ON.yellow('Flaky tests:')}\n`)
+    expect(capture.output()).toContain(`  ${COLOURS_ON.yellow('✓')} Pay failed in attempt 1`)
   })
 })
 

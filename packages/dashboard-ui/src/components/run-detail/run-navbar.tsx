@@ -6,8 +6,8 @@ import {
   ArrowUpRight, Clock, Cpu,
   RotateCcw, ChevronRight, Keyboard, PanelRightOpen,
 } from "lucide-react"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { OutcomeBadge } from "@/components/outcome-badge"
 import { ShortcutLegend } from "@/components/shortcut-hints"
 import { PostProcessingChips } from "@/components/run-detail/post-processing-chips"
 import { RetrievalRungBanner } from "@/components/run-detail/retrieval-rung-banner"
@@ -17,30 +17,23 @@ import { Tooltip, TooltipTrigger } from "@/components/ui/tooltip"
 import type { PostProcessingView } from "@/lib/post-processing-view"
 import type { RunRow } from "@/lib/api"
 import { triggerRun } from "@/lib/api"
-import { TOKEN_USAGE_TRIGGER_LABEL, tokenPairLine } from "@/lib/run-detail-view"
-import { statusBadgeLook } from "@/lib/status"
+import {
+  TOKEN_USAGE_TRIGGER_LABEL,
+  tokenPairLine,
+  type RunHeaderOutcome,
+} from "@/lib/run-detail-view"
 import { useTranslation } from "@/i18n"
-import { cn, formatDuration } from "@/lib/utils"
+import { formatDuration } from "@/lib/utils"
 import type { RecordedRetrievalRung, RunModelSummary, RunTokenTotals } from "@vostride/agent-qa-schema"
-
-// The badge root carries the raw status for DOM cells, as its visible text is a title-cased label.
-function StatusBadge({ status }: { status: string }) {
-  const { label, ...look } = statusBadgeLook(status)
-  return (
-    <Badge
-      data-verdict-badge={status}
-      {...look}
-      className={cn(look.className, "text-sm font-medium px-2 py-1 rounded-sm")}
-    >
-      {label}
-    </Badge>
-  )
-}
 
 interface RunNavbarProps {
   run: RunRow
   // `undefined` means no answer yet and renders nothing; an unmeasured run renders its sentence.
   tokens?: RunTokenTotals
+  // The last attempts' sum, sent only when the run kept an earlier attempt.
+  lastAttemptTokens?: RunTokenTotals
+  // Worked out by the page from every kept attempt, so it never follows the selected attempt.
+  outcome?: RunHeaderOutcome
   // `undefined` renders no model line; the row's legacy model fields describe the host, not a run.
   models?: RunModelSummary
   shortcutsOpen: boolean
@@ -64,6 +57,8 @@ interface RunNavbarProps {
 export function RunNavbar({
   run,
   tokens,
+  lastAttemptTokens,
+  outcome,
   models,
   shortcutsOpen,
   onToggleShortcuts,
@@ -122,7 +117,14 @@ export function RunNavbar({
           </a>
         ) : null}
         {/* The verdict, then the feedback entry's slot after it. */}
-        <StatusBadge status={run.status} />
+        <OutcomeBadge
+          status={run.status}
+          flaky={outcome?.flaky}
+          infrastructure={outcome?.infrastructure}
+          hint={outcome?.hint}
+          data-verdict-badge={run.status}
+          className="text-sm font-medium px-2 py-1 rounded-sm [&>svg]:size-3.5"
+        />
         {feedbackEntry === undefined ? null : (
           <FeedbackEntryButton scope="test" {...feedbackEntry} />
         )}
@@ -152,7 +154,7 @@ export function RunNavbar({
                 <span className="sr-only">{TOKEN_USAGE_TRIGGER_LABEL()}</span>
               </span>
             </TooltipTrigger>
-            <RunUsageCard tokens={tokens} models={models} />
+            <RunUsageCard tokens={tokens} lastAttemptTokens={lastAttemptTokens} models={models} />
           </Tooltip>
         )}
         <span data-run-duration className="text-xs text-muted-foreground flex items-center gap-1">

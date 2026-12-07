@@ -7,7 +7,6 @@ export default {
   'status.timedOut': 'Tiempo agotado',
   'status.cancelled': 'Cancelado',
   'status.healed': 'Reparado',
-  'status.flaky': 'Inestable',
   'status.skipped': 'Omitido',
   'status.running': 'En curso',
   'status.pending': 'Pendiente',
@@ -24,4 +23,5 @@ export default {
   'status.name.skipped': 'omitido',
   'status.name.cancelled': 'cancelado',
   'status.name.timeout': 'tiempo agotado',
+  'status.hint.healed': 'Reparado: una ruta en caché o grabada falló, y agent-qa la reparó',
 } satisfies Translation<typeof en>

@@ -131,4 +131,12 @@ export default {
   'live.run.testFallback': 'テスト{{number}}',
   'live.steps.empty': '最初のステップを待っています',
   'live.steps.memberFallback': 'メンバー{{number}}',
+  'live.run.retry.suiteAtStep':
+    '「{{test}}」がステップ{{step}}で失敗しました。スイートを再実行します（試行{{attempt}}／{{total}}）。',
+  'live.run.retry.suite':
+    '「{{test}}」が失敗しました。スイートを再実行します（試行{{attempt}}／{{total}}）。',
+  'live.run.retry.testAtStep':
+    '「{{test}}」がステップ{{step}}で失敗しました。テストを再実行します（試行{{attempt}}／{{total}}）。',
+  'live.run.retry.test':
+    '「{{test}}」が失敗しました。テストを再実行します（試行{{attempt}}／{{total}}）。',
 } satisfies Translation<typeof en>

@@ -18,7 +18,7 @@ import { EmptyState } from "@/components/empty-state"
 import { useOptionalProductTour } from "@/components/product-tour"
 import { RunNavbar } from "@/components/run-detail/run-navbar"
 import { ArtifactDrawer, type ArtifactDrawerTab } from "@/components/run-detail/artifact-drawer"
-import { StepTree } from "@/components/run-detail/step-tree"
+import { StepTree, type StepTreeAttemptUnit } from "@/components/run-detail/step-tree"
 import { FailureBanner } from "@/components/run-detail/failure-banner"
 import { TabPanels } from "@/components/run-detail/tab-panels"
 import { FeedbackComposer } from "@/components/run-detail/feedback-composer"
@@ -32,24 +32,39 @@ import { Timeline } from '@/components/run-detail/timeline'
 import type { ReasoningPipelineHandle } from "@/components/reasoning-pipeline"
 import { fetchRun, fetchRunAnalysis, fetchRunDetail, fetchRunKnowledge, triggerRun, fetchExecutionLogs, fetchRunArtifact, watchPostProcessing, markRun } from "@/lib/api"
 import type { RunRow, ExecutionLogEntry, RunArtifactResponse, KnowledgeRead, PostProcessingRead } from "@/lib/api"
-import type { AnalysisGetOutput, RunDetailProjection, RunDetailSubAction } from "@vostride/agent-qa-schema"
+import type {
+  AnalysisGetOutput,
+  RunDetailMember,
+  RunDetailProjection,
+  RunDetailSubAction,
+} from "@vostride/agent-qa-schema"
 import {
+  ATTEMPT_PARAM,
   MEMBER_FILTER_ALL,
   RUN_DETAIL_UNAVAILABLE_LABEL,
   filterGroups,
+  flakyMembers,
   groupRunDetail,
   memberDisplayName,
   memberHandleLabel,
+  parseAttemptSelection,
   parseMemberFilter,
+  runDetailUnits,
+  runHeaderOutcome,
+  selectionAfterPick,
   showMemberChrome,
+  writeAttemptSelection,
+  type AttemptSelection,
+  type RunDetailUnitView,
 } from "@/lib/run-detail-view"
+import { AttemptsBlock } from "@/components/run-detail/attempt-picker"
 import { projectPostProcessingView } from "@/lib/post-processing-view"
 import { bannerRung, projectKnowledgeView, type StepAddress, type StepRefContext } from "@/lib/knowledge-view"
 import { projectAnalysisView, type OnMark, type MarkDenial } from "@/lib/analysis-view"
 import { runStatusClass, shouldRouteRunToLive } from "@/lib/status"
 import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts"
-import { RunNotice } from '@/components/run-detail/run-notice'
-import { isPreMilestoneRun } from '@/lib/run-notice-view'
+import { AttemptsNotKeptNotice, RunNotice } from '@/components/run-detail/run-notice'
+import { earlierAttemptsNotKept, isPreMilestoneRun } from '@/lib/run-notice-view'
 import { usePageTitle } from "@/hooks/use-page-title"
 import { useTranslation } from "@/i18n"
 import { getRunFaviconState, useRunStatusFavicon } from "@/hooks/use-run-status-favicon"
@@ -94,6 +109,37 @@ function getSelectionFromUrlOrFirst(
   }
 
   return null
+}
+
+// Each unit that kept two or more attempts has a switcher; the wire lists retried units only.
+function retriedUnitsOf(projection: RunDetailProjection): RunDetailUnitView[] {
+  return runDetailUnits(projection).filter((unit) => unit.attempts.length > 1)
+}
+
+// The pane-level switcher governs a run that is one retried unit; any other run puts each
+// retried unit's switcher in the tree.
+function paneAttemptUnit(
+  projection: RunDetailProjection,
+  retried: readonly RunDetailUnitView[],
+): RunDetailUnitView | undefined {
+  const unit = retried[0]
+  if (retried.length !== 1 || unit === undefined) return undefined
+  const covered = new Set(unit.testIndexes)
+  return projection.members.every((member) => covered.has(member.testIndex)) ? unit : undefined
+}
+
+function readAttemptSelection(
+  units: readonly RunDetailUnitView[],
+  searchParams: URLSearchParams,
+): AttemptSelection {
+  return parseAttemptSelection(searchParams.getAll(ATTEMPT_PARAM), units)
+}
+
+// The sentence of the member that failed in the picked attempt, else any it recorded.
+function attemptFailure(members: readonly RunDetailMember[]): string | undefined {
+  const failed = members.find(member =>
+    member.failureSummary && runStatusClass(member.outcome ?? '') === 'fail')
+  return (failed ?? members.find(member => member.failureSummary))?.failureSummary
 }
 
 // The list scrolls inside the step tree, not the panel root, so every scrolling ancestor up to the
@@ -150,6 +196,8 @@ export default function RunDetailPage() {
   useRunStatusFavicon(getRunFaviconState(run?.status))
   // `undefined` is not asked yet and `null` a failed read; both differ from an empty projection.
   const [detail, setDetail] = useState<RunDetailProjection | null | undefined>(undefined)
+  // The run id `detail` was read for; the page stays mounted when only the route's id changes.
+  const [detailFor, setDetailFor] = useState<string>()
   const [markDenial, setMarkDenial] = useState<MarkDenialCode & { testIndex: number; stepIndex?: number }>()
   const [markPending, setMarkPending] = useState(false)
   const markingRef = useRef<object | undefined>(undefined)
@@ -162,6 +210,7 @@ export default function RunDetailPage() {
     setMarkPending(false)
     setMarkDenial(undefined)
     setDetail(undefined)
+    setDetailFor(undefined)
     return () => { markRunRef.current = undefined; markGeneration.current += 1 }
   }, [id])
 
@@ -169,7 +218,10 @@ export default function RunDetailPage() {
     if (!id) return undefined
     const projection = await fetchRunDetail(id)
     if (markRunRef.current !== id || markGeneration.current !== generation) return undefined
-    if (projection.runId === id) setDetail(projection)
+    if (projection.runId === id) {
+      setDetail(projection)
+      setDetailFor(id)
+    }
     return projection
   }, [id])
 
@@ -376,7 +428,10 @@ export default function RunDetailPage() {
           if (cancelled) return
           if (projection === undefined) return
           const groups = filterGroups(
-            groupRunDetail(projection),
+            groupRunDetail(
+              projection,
+              readAttemptSelection(retriedUnitsOf(projection), searchParams),
+            ),
             parseMemberFilter(searchParams.get("member")),
           )
           const first = getSelectionFromUrlOrFirst(displayStepsForGroups(groups), searchParams)
@@ -387,6 +442,7 @@ export default function RunDetailPage() {
         } catch {
           if (cancelled) return
           setDetail(null)
+          setDetailFor(id)
           setSelection(null)
         }
       } catch (err) {
@@ -489,10 +545,90 @@ export default function RunDetailPage() {
   }, [])
 
   const memberFilter = parseMemberFilter(searchParams.get("member"))
-  const recordedGroups = useMemo(
-    () => (detail ? groupRunDetail(detail) : []),
-    [detail],
+  const attemptUnits = useMemo(() => (detail ? retriedUnitsOf(detail) : []), [detail])
+  const attemptUnit = useMemo(
+    () => (detail ? paneAttemptUnit(detail, attemptUnits) : undefined),
+    [detail, attemptUnits],
   )
+  const unitOfMember = useMemo(
+    () => new Map(
+      attemptUnits.flatMap(unit => unit.testIndexes.map(index => [index, unit] as const)),
+    ),
+    [attemptUnits],
+  )
+  // Keyed on the values themselves, so other address changes do not regroup the tree.
+  const attemptValues = JSON.stringify(searchParams.getAll(ATTEMPT_PARAM))
+  const attemptSelection = useMemo<AttemptSelection>(
+    () => parseAttemptSelection(JSON.parse(attemptValues) as string[], attemptUnits),
+    [attemptValues, attemptUnits],
+  )
+  const selectedFor = useCallback(
+    (unit: RunDetailUnitView) => attemptSelection.get(unit.handle) ?? unit.lastAttempt,
+    [attemptSelection],
+  )
+  const selectedAttempt = attemptUnit ? selectedFor(attemptUnit) : undefined
+  const recordedGroups = useMemo(
+    () => (detail ? groupRunDetail(detail, attemptSelection) : []),
+    [detail, attemptSelection],
+  )
+  const onEarlierAttempt = attemptUnit !== undefined && selectedAttempt !== undefined
+    && selectedAttempt < attemptUnit.lastAttempt
+  // A pick's address lands after its selection, so the page's own writers wait for it.
+  const [pendingPick, setPendingPick] = useState<{ unit: RunDetailUnitView; attempt: number }>()
+  const pickPending = pendingPick !== undefined
+    && selectedFor(pendingPick.unit) !== pendingPick.attempt
+  useEffect(() => {
+    if (pendingPick !== undefined && selectedFor(pendingPick.unit) === pendingPick.attempt) {
+      setPendingPick(undefined)
+    }
+  }, [pendingPick, selectedFor])
+  useEffect(() => { setPendingPick(undefined) }, [id])
+  const lastAttemptGroups = useMemo(() => (detail ? groupRunDetail(detail) : []), [detail])
+  const runFlakyMembers = useMemo(() => (detail ? flakyMembers(detail) : undefined), [detail])
+  const headerOutcome = useMemo(
+    () => (detail && run ? runHeaderOutcome(run.status, detail) : undefined),
+    [detail, run, t],
+  )
+  const earlierFailure = useMemo(
+    () => onEarlierAttempt
+      ? attemptFailure(recordedGroups.map(group => group.member))
+      : undefined,
+    [onEarlierAttempt, recordedGroups],
+  )
+  // Layout B: each retried unit's block sits in the tree, named for its unit.
+  const treeAttemptUnits = useMemo<StepTreeAttemptUnit[]>(() => {
+    if (attemptUnit) return []
+    return attemptUnits.map((unit) => {
+      const selected = selectedFor(unit)
+      const members = recordedGroups
+        .map(group => group.member)
+        .filter(member => unit.testIndexes.includes(member.testIndex))
+      const first = members[0]
+      const suiteName = first?.suiteId === undefined ? undefined : unit.name
+      const failure = selected < unit.lastAttempt ? attemptFailure(members) : undefined
+      return {
+        unit,
+        selected,
+        name: unit.name ?? (first ? memberDisplayName(first) : memberHandleLabel(unit.handle)),
+        ...(suiteName === undefined ? {} : { suiteName }),
+        ...(failure === undefined ? {} : { failure }),
+      }
+    })
+  }, [attemptUnit, attemptUnits, selectedFor, recordedGroups, t])
+  // Hook rows of every attempt arrive in one read; a row with none is the only kept attempt's. A
+  // row follows its member's unit; a run-scoped row of a run of several units names none.
+  const attemptLogs = useMemo(() => {
+    if (attemptUnits.length === 0) return allExecutionLogs
+    const carriesAttempt = allExecutionLogs.some(log => typeof log.attempt === 'number')
+    return allExecutionLogs.filter(log => {
+      const unit = typeof log.testIndex === 'number' ? unitOfMember.get(log.testIndex) : attemptUnit
+      if (unit === undefined) return true
+      const selected = selectedFor(unit)
+      return typeof log.attempt === 'number'
+        ? log.attempt === selected
+        : !carriesAttempt && selected === unit.lastAttempt
+    })
+  }, [allExecutionLogs, attemptUnits, attemptUnit, unitOfMember, selectedFor])
   const { groups, ready: mediaDurationsReady, decodedDurations } = useRecordingDurations(recordedGroups, id ?? '')
   const visibleGroups = useMemo(() => filterGroups(groups, memberFilter), [groups, memberFilter])
   // The op's bytes and the chip word, joined to member handles. The page composes no sentence.
@@ -501,7 +637,7 @@ export default function RunDetailPage() {
     [analysis, analysisChip, detail, t],
   )
   // Moves scroll and focus only; `preventScroll` keeps focus from scrolling a second time.
-  const openVerdict = useCallback(() => {
+  const revealVerdict = useCallback(() => {
     const container: ParentNode = stepTreeScrollRef.current ?? document
     const target =
       container.querySelector<HTMLElement>('[data-verdict-block]')
@@ -521,6 +657,100 @@ export default function RunDetailPage() {
     if (!hasStepId(selection)) return null
     return displaySteps.find(s => s.id === selection.stepId) ?? null
   }, [selection, displaySteps])
+  // The step unit's selected attempt, only below its last, so a last-attempt read is unchanged.
+  const stepUnit = selectedStep?.testIndex === undefined
+    ? undefined
+    : unitOfMember.get(selectedStep.testIndex)
+  const evidenceAttempt = stepUnit && selectedFor(stepUnit) < stepUnit.lastAttempt
+    ? selectedFor(stepUnit)
+    : undefined
+
+  // A pick is a history entry; the tree, the player and the timeline follow the regrouped detail.
+  const pickedWith = useCallback((unit: RunDetailUnitView, attempt: number): AttemptSelection => {
+    const picked = new Map(attemptSelection)
+    picked.set(unit.handle, attempt)
+    return picked
+  }, [attemptSelection])
+
+  const moveToAttempt = useCallback((
+    unit: RunDetailUnitView,
+    attempt: number,
+    after: Selection | null,
+    edit?: (next: URLSearchParams) => void,
+  ) => {
+    const next = writeAttemptSelection(searchParams, attemptUnits, pickedWith(unit, attempt))
+    next.delete('sub')
+    if (hasStepId(after)) next.set('step', after.stepId)
+    else next.delete('step')
+    edit?.(next)
+    setPendingPick({ unit, attempt })
+    setSearchParams(next, { replace: false })
+    setSelection(after)
+  }, [attemptUnits, pickedWith, searchParams, setSearchParams, setSelection])
+
+  // One handler for every switcher: the unit's handle says which unit's attempt changes.
+  const handleAttemptPick = useCallback((handle: number, attempt: number) => {
+    const unit = attemptUnits.find(candidate => candidate.handle === handle)
+    if (!detail || !unit) return
+    const after = selectionAfterPick(
+      filterGroups(groupRunDetail(detail, pickedWith(unit, attempt)), memberFilter),
+      selection,
+    )
+    moveToAttempt(unit, attempt, after)
+  }, [detail, attemptUnits, pickedWith, memberFilter, selection, moveToAttempt])
+
+  // A link names a step of the last attempt, so under an earlier one of the step's unit it
+  // selects that unit's last attempt first.
+  const openOnLastAttempt = useCallback((testIndex: number, stepIndex: number): boolean => {
+    const unit = unitOfMember.get(testIndex)
+    if (!unit || selectedFor(unit) >= unit.lastAttempt) return false
+    const exists = lastAttemptGroups.some(
+      (entry) =>
+        entry.member.testIndex === testIndex
+        && entry.steps.some(({ step }) => step.stepIndex === stepIndex),
+    )
+    if (!exists) return true
+    const hidden = !filterGroups(lastAttemptGroups, memberFilter)
+      .some((entry) => entry.member.testIndex === testIndex)
+    moveToAttempt(
+      unit,
+      unit.lastAttempt,
+      { type: 'step', stepId: runDetailStepKey(testIndex, stepIndex) },
+      (next) => { if (hidden) next.delete('member') },
+    )
+    return true
+  }, [unitOfMember, selectedFor, lastAttemptGroups, memberFilter, moveToAttempt])
+
+  // A mark names a step of the last attempt, so the composer follows the step links' rule.
+  const onShowFeedbackStep = useCallback((testIndex: number, stepIndex: number) => {
+    if (openOnLastAttempt(testIndex, stepIndex)) return
+    setSelection({ type: 'step', stepId: runDetailStepKey(testIndex, stepIndex) })
+  }, [openOnLastAttempt, setSelection])
+
+  // The verdict is drawn on the last attempt only, so the door picks that first and reveals the
+  // verdict once the address names it. It reveals the first verdict among the members the filter
+  // lets through, so only that member's unit can be in the way.
+  const verdictBehind = useMemo(() => {
+    const first = filterGroups(lastAttemptGroups, memberFilter)
+      .find(group => analysisView.has(group.member.testIndex))
+    const unit = first === undefined ? undefined : unitOfMember.get(first.member.testIndex)
+    return unit !== undefined && selectedFor(unit) < unit.lastAttempt ? unit : undefined
+  }, [lastAttemptGroups, memberFilter, analysisView, unitOfMember, selectedFor])
+  const [pendingVerdict, setPendingVerdict] = useState(false)
+  useEffect(() => { setPendingVerdict(false) }, [id])
+  const openVerdict = useCallback(() => {
+    if (verdictBehind === undefined) {
+      revealVerdict()
+      return
+    }
+    handleAttemptPick(verdictBehind.handle, verdictBehind.lastAttempt)
+    setPendingVerdict(true)
+  }, [verdictBehind, revealVerdict, handleAttemptPick])
+  useEffect(() => {
+    if (!pendingVerdict || pickPending) return
+    setPendingVerdict(false)
+    revealVerdict()
+  }, [pendingVerdict, pickPending, revealVerdict])
 
   // Page state held by a hook, so `onMark` stays the one writer.
   const feedback = useRunFeedback({
@@ -532,10 +762,12 @@ export default function RunDetailPage() {
     selectedStep: selectedStep?.testIndex !== undefined && selectedStep.stepIndex !== undefined
       ? { testIndex: selectedStep.testIndex, stepIndex: selectedStep.stepIndex }
       : null,
+    viewingEarlierAttempt: evidenceAttempt !== undefined,
     memberFilter: memberFilter === MEMBER_FILTER_ALL ? undefined : memberFilter,
     markDenial: shownMarkDenial,
     reloadDetail,
     setSelection,
+    onShowStep: onShowFeedbackStep,
   })
   // The open seed is in percent, as numeric panel sizes are pixels in react-resizable-panels 4.
   const feedbackOpen = feedback.composer !== undefined
@@ -652,28 +884,28 @@ export default function RunDetailPage() {
   const expandedStepId = hasStepId(selection) ? selection.stepId : null
 
   const setupHooks = useMemo(() =>
-    allExecutionLogs.filter(l => l.stepId === null && l.phase === 'setup'),
-    [allExecutionLogs]
+    attemptLogs.filter(l => l.stepId === null && l.phase === 'setup'),
+    [attemptLogs]
   )
   const teardownHooks = useMemo(() =>
-    allExecutionLogs.filter(l => l.stepId === null && l.phase === 'teardown'),
-    [allExecutionLogs]
+    attemptLogs.filter(l => l.stepId === null && l.phase === 'teardown'),
+    [attemptLogs]
   )
   const stepExecutionLogs = useMemo(() =>
-    allExecutionLogs.filter(l => l.stepId !== null),
-    [allExecutionLogs]
+    attemptLogs.filter(l => l.stepId !== null),
+    [attemptLogs]
   )
   const selectedHookLog = useMemo(() =>
     selection?.type === 'hook'
-      ? allExecutionLogs.find(l => l.id === selection.hookId) ?? null
+      ? attemptLogs.find(l => l.id === selection.hookId) ?? null
       : null,
-    [selection, allExecutionLogs]
+    [selection, attemptLogs]
   )
   const selectedExecutionLog = useMemo(() =>
     selection?.type === 'execution'
-      ? allExecutionLogs.find(l => l.id === selection.logId) ?? null
+      ? attemptLogs.find(l => l.id === selection.logId) ?? null
       : null,
-    [selection, allExecutionLogs]
+    [selection, attemptLogs]
   )
 
   const navItems = useMemo(() => {
@@ -738,7 +970,9 @@ export default function RunDetailPage() {
 
   const shortcuts = useMemo(() => {
     const navigationIgnored = (event: KeyboardEvent) => event.target instanceof Element
-      && event.target.closest('[role="dialog"]:not([data-state="closed"]), dialog[open], [role="listbox"], [role="combobox"]') !== null
+      && event.target.closest(
+        '[role="dialog"]:not([data-state="closed"]), dialog[open], [role="combobox"]',
+      ) !== null
     const moveMarker = (event: KeyboardEvent, direction: number) => {
       if (isTimelineKeyIgnored(event)) return false
       const markers = visibleGroups.flatMap(group => buildTimelineModel(group).markers)
@@ -831,12 +1065,14 @@ export default function RunDetailPage() {
 
   // The step param is the selection key itself; a stale `?run=` is deleted from the query.
   useEffect(() => {
-    if (isLoading || detail === undefined || pendingCitationSha) return
+    if (isLoading || detail === undefined || detailFor !== id) return
+    if (pendingCitationSha || pickPending) return
     const step = hasStepId(selection)
       ? displaySteps.find(s => s.id === selection.stepId)
       : null
 
-    const next = new URLSearchParams(searchParams)
+    // An `attempt` value naming no kept attempt is dropped here, unannounced.
+    const next = writeAttemptSelection(searchParams, attemptUnits, attemptSelection)
     if (step) {
       next.set('step', step.id)
     } else {
@@ -857,7 +1093,8 @@ export default function RunDetailPage() {
     if (next.toString() !== searchParams.toString()) {
       setSearchParams(next, { replace: true })
     }
-  }, [selection, playhead, activeTab, displaySteps, searchParams, setSearchParams, isLoading, detail, pendingCitationSha])
+  }, [selection, playhead, activeTab, displaySteps, searchParams, setSearchParams, isLoading,
+    detail, detailFor, id, pendingCitationSha, attemptUnits, attemptSelection, pickPending])
 
   const selectedRow = useMemo(() => selectedRowAttribute(selection), [selection])
   const selectedRowKey = selectedRow?.key ?? null
@@ -890,6 +1127,7 @@ export default function RunDetailPage() {
 
   // A cited step with no row is a no-op; one the filter hides widens the filter first.
   const onCitedStep = useCallback((testIndex: number, stepIndex: number) => {
+    if (openOnLastAttempt(testIndex, stepIndex)) return
     const stepId = runDetailStepKey(testIndex, stepIndex)
     const exists = groups.some(
       (entry) =>
@@ -904,11 +1142,12 @@ export default function RunDetailPage() {
       setSearchParams(next, { replace: false })
     }
     setSelection({ type: 'step', stepId })
-  }, [groups, displaySteps, searchParams, setSearchParams])
+  }, [groups, displaySteps, searchParams, setSearchParams, openOnLastAttempt])
 
   // A hidden step is selected only after the widened tree renders, or the guard pulls it back.
   const [pendingKnowledgeStep, setPendingKnowledgeStep] = useState<string | null>(null)
   const onKnowledgeStep = useCallback((address: StepAddress) => {
+    if (openOnLastAttempt(address.testIndex, address.stepIndex)) return
     const stepId = runDetailStepKey(address.testIndex, address.stepIndex)
     if (displaySteps.some((step) => step.id === stepId)) {
       onCitedStep(address.testIndex, address.stepIndex)
@@ -924,7 +1163,7 @@ export default function RunDetailPage() {
     next.delete('member')
     setSearchParams(next, { replace: false })
     setPendingKnowledgeStep(stepId)
-  }, [displaySteps, groups, onCitedStep, searchParams, setSearchParams])
+  }, [displaySteps, groups, onCitedStep, searchParams, setSearchParams, openOnLastAttempt])
   useEffect(() => {
     if (pendingKnowledgeStep === null) return
     if (!displaySteps.some((step) => step.id === pendingKnowledgeStep)) return
@@ -934,7 +1173,7 @@ export default function RunDetailPage() {
 
   const knowledgeStepRefs = useMemo<StepRefContext>(() => ({
     onSelect: onKnowledgeStep,
-    resolvable: (address) => groups.some(
+    resolvable: (address) => lastAttemptGroups.some(
       (entry) =>
         entry.member.testIndex === address.testIndex
         && entry.steps.some(({ step }) => step.stepIndex === address.stepIndex),
@@ -942,7 +1181,7 @@ export default function RunDetailPage() {
     testNames: groups.length > 1
       ? new Map(groups.map(({ member }) => [member.testIndex, memberDisplayName(member)]))
       : new Map(),
-  }), [groups, onKnowledgeStep, t])
+  }), [groups, lastAttemptGroups, onKnowledgeStep, t])
 
   // Writes `?member=`, the picker's own spelling, so the link and picker are one control.
   const onSelectMember = useCallback((testIndex: number) => {
@@ -955,11 +1194,11 @@ export default function RunDetailPage() {
   // is filtered out) can leave `selection` pointing at a step nobody can see, and a highlighted row
   // with no row is a panel showing details for something off-screen.
   useEffect(() => {
-    if (isLoading) return
+    if (isLoading || pickPending) return
     if (!hasStepId(selection)) return
     if (displaySteps.some((step) => step.id === selection.stepId)) return
     setSelection(displaySteps.length > 0 ? { type: 'step', stepId: displaySteps[0].id } : null)
-  }, [displaySteps, selection, isLoading])
+  }, [displaySteps, selection, isLoading, pickPending])
 
   if (isLoading) return <DetailSkeleton />
 
@@ -975,6 +1214,29 @@ export default function RunDetailPage() {
     )
   }
 
+  // One member filter that fetches nothing, absent on a single-member run. It shares the pane's
+  // toolbar row with the attempt picker of a run of one retried unit.
+  const memberFilterControl = hasMemberChrome ? (
+    <Select
+      value={memberFilter === MEMBER_FILTER_ALL ? MEMBER_FILTER_ALL : String(memberFilter)}
+      onValueChange={handleMemberFilterChange}
+    >
+      <SelectTrigger className="min-w-40 flex-1 h-8 text-xs" data-member-filter>
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value={MEMBER_FILTER_ALL}>
+          {t('runDetail.page.allTestsCount', { count: groups.length })}
+        </SelectItem>
+        {groups.map(({ member }) => (
+          <SelectItem key={member.testIndex} value={String(member.testIndex)}>
+            {memberDisplayName(member)}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  ) : undefined
+
   return (
     <TooltipProvider>
       {lightboxSha && <PlayerLightbox runId={run.id} sha={lightboxSha} open onOpenChange={open => { if (!open) setLightboxSha(null) }} returnFocus={citationOpener.current} />}
@@ -983,6 +1245,8 @@ export default function RunDetailPage() {
         <RunNavbar
           run={run}
           tokens={detail?.tokens}
+          lastAttemptTokens={detail?.lastAttemptTokens}
+          outcome={headerOutcome}
           models={detail?.models}
           shortcutsOpen={shortcutsOpen}
           onToggleShortcuts={() => setShortcutsOpen(prev => !prev)}
@@ -999,6 +1263,9 @@ export default function RunDetailPage() {
         />
 
         {detail && isPreMilestoneRun(detail) && <RunNotice key={run.id} runId={run.id} />}
+        {detail && earlierAttemptsNotKept(detail) && (
+          <AttemptsNotKeptNotice key={run.id} runId={run.id} />
+        )}
 
         <ResizablePanelGroup
           groupRef={panelGroup}
@@ -1008,38 +1275,35 @@ export default function RunDetailPage() {
         >
           <ResizablePanel key="tree" id={panelIds.tree} defaultSize={35} minSize={20}>
             <div ref={stepTreeScrollRef} className="flex h-full min-h-0 min-w-0 flex-col overflow-y-auto">
-              {/* One member filter that fetches nothing, absent on a single-member run. */}
-              {hasMemberChrome ? (
-                <div className="border-b px-3 py-2 shrink-0">
-                  <Select
-                    value={memberFilter === MEMBER_FILTER_ALL ? MEMBER_FILTER_ALL : String(memberFilter)}
-                    onValueChange={handleMemberFilterChange}
-                  >
-                    <SelectTrigger className="w-full h-8 text-xs" data-member-filter>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value={MEMBER_FILTER_ALL}>
-                        {t('runDetail.page.allTestsCount', { count: groups.length })}
-                      </SelectItem>
-                      {groups.map(({ member }) => (
-                        <SelectItem key={member.testIndex} value={String(member.testIndex)}>
-                          {memberDisplayName(member)}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+              {attemptUnit && selectedAttempt !== undefined ? (
+                <AttemptsBlock
+                  variant="pane"
+                  handle={attemptUnit.handle}
+                  attempts={attemptUnit.attempts}
+                  selected={selectedAttempt}
+                  onPick={(attempt) => handleAttemptPick(attemptUnit.handle, attempt)}
+                  trailing={memberFilterControl}
+                />
+              ) : memberFilterControl ? (
+                <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-3 py-2">
+                  {memberFilterControl}
                 </div>
               ) : null}
 
-              {runStatusClass(run.status) === 'fail' && run.failureSummary && (
-                <FailureBanner summary={run.failureSummary} />
-              )}
-              {runStatusClass(run.status) === 'cancelled' && run.failureSummary && (
-                <FailureBanner summary={run.failureSummary} tone="neutral" />
+              {onEarlierAttempt ? (
+                earlierFailure && <FailureBanner summary={earlierFailure} />
+              ) : (
+                <>
+                  {runStatusClass(run.status) === 'fail' && run.failureSummary && (
+                    <FailureBanner summary={run.failureSummary} />
+                  )}
+                  {runStatusClass(run.status) === 'cancelled' && run.failureSummary && (
+                    <FailureBanner summary={run.failureSummary} tone="neutral" />
+                  )}
+                </>
               )}
 
-              {runStatusClass(run.status) === 'fail' && run.errorLog && (
+              {!onEarlierAttempt && runStatusClass(run.status) === 'fail' && run.errorLog && (
                 <Collapsible className="mx-2 mt-1">
                   <CollapsibleTrigger className="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors group w-full">
                     <ChevronRight className="h-3 w-3 transition-transform group-data-[state=open]:rotate-90" />
@@ -1065,6 +1329,7 @@ export default function RunDetailPage() {
                   groups={visibleGroups}
                   showMemberChrome={hasMemberChrome}
                   analysisView={analysisView}
+                  flakyMembers={runFlakyMembers}
                   onCitedStep={onCitedStep}
                   onSelectMember={onSelectMember}
                   onCitedArtifact={handleCitedArtifact}
@@ -1075,6 +1340,9 @@ export default function RunDetailPage() {
                   teardownHooks={teardownHooks}
                   inlineLogs={stepExecutionLogs}
                   feedback={detail ? feedback.tree : undefined}
+                  earlierAttempt={onEarlierAttempt}
+                  attemptUnits={treeAttemptUnits}
+                  onAttemptPick={handleAttemptPick}
                 />
               )}
             </div>
@@ -1122,6 +1390,7 @@ export default function RunDetailPage() {
                   knowledge={knowledgeView}
                   knowledgeStepRefs={knowledgeStepRefs}
                   onSelectStep={stepId => setSelection({ type: 'step', stepId })}
+                  evidenceAttempt={evidenceAttempt}
                 />
                 </div>
               </>}

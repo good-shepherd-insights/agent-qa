@@ -182,6 +182,17 @@ export const RunOverviewRecordingSchema = z.union([
   }).strict(),
 ])
 
+// `attempt` is zero-based; `failedStep` is the first step of that attempt that did not pass.
+const RunOverviewAttemptSchema = z.object({
+  attempt: index,
+  outcome: RunTestDetailSchema.shape.outcome,
+  failedStep: z.object({ stepIndex: index, text: RunOverviewTextSchema }).strict().optional(),
+  failureSummary: RunOverviewTextSchema.optional(),
+  durationMs: z.number().nonnegative().optional(),
+  infrastructure: RunTestDetailSchema.shape.infrastructure,
+  recording: RunOverviewRecordingSchema,
+}).strict()
+
 export const RunOverviewTestSchema = z.object({
   testIndex: index,
   testId: z.string(),
@@ -190,6 +201,9 @@ export const RunOverviewTestSchema = z.object({
   infrastructure: RunTestDetailSchema.shape.infrastructure,
   recording: RunOverviewRecordingSchema,
   steps: z.array(RunOverviewStepSchema),
+  // Every attempt in order, the last included; absent when the test ran once or its run was
+  // recorded before attempts were listed.
+  attempts: z.array(RunOverviewAttemptSchema).optional(),
 }).strict()
 
 export const RunOverviewLearnedSchema = z.object({

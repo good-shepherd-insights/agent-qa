@@ -1,7 +1,13 @@
-import { Badge } from "@/components/ui/badge"
-import { statusBadgeLook } from "@/lib/status"
+import { OutcomeBadge } from "@/components/outcome-badge"
 
-export function RunStatusBadge({ status }: { status: string }) {
-  const { label, ...look } = statusBadgeLook(status)
-  return <Badge {...look}>{label}</Badge>
+export function RunStatusBadge({
+  status,
+  className,
+  focusable,
+}: {
+  status: string
+  className?: string
+  focusable?: boolean
+}) {
+  return <OutcomeBadge status={status} className={className} focusable={focusable} />
 }

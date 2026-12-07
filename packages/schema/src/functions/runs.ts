@@ -174,6 +174,17 @@ export interface RunTestDetail {
     rationale: string
   }
   infrastructure?: InfrastructureOutcome
+  // Every attempt in order, numbered from zero, the last included; absent when the test ran once
+  // or its run was recorded before attempts were listed. The last entry has no step count, its
+  // steps being the test's own.
+  attempts?: {
+    attempt: number
+    outcome: MemberTestOutcome
+    stepCount?: number
+    failedStepIndex?: number
+    infrastructure?: InfrastructureOutcome
+    recording?: RecordingEntry
+  }[]
 }
 
 export interface RunDetail {
@@ -229,6 +240,14 @@ export const RunTestDetailSchema = z.object({
     rationale: z.string(),
   }).strict().optional(),
   infrastructure: InfrastructureOutcomeSchema.optional(),
+  attempts: z.array(z.object({
+    attempt: z.number().int().nonnegative(),
+    outcome: z.enum(memberTestOutcomeValues),
+    stepCount: z.number().int().nonnegative().optional(),
+    failedStepIndex: z.number().int().nonnegative().optional(),
+    infrastructure: InfrastructureOutcomeSchema.optional(),
+    recording: RecordingEntrySchema.optional(),
+  }).strict()).optional(),
 }).strict() satisfies z.ZodType<RunTestDetail>
 
 export const RunDetailSchema = z.object({
@@ -425,7 +444,12 @@ export interface RunDetailMember {
   failureSummary?: string
   retryCount?: number
   attempts: number
+  // The zero-based attempt the top level belongs to and its own duration; present only on a
+  // member that kept an attempt before it.
+  attempt?: number
+  attemptDurationMs?: number
   recording?: RecordingEntry
+  infrastructure?: InfrastructureOutcome
   // The latest mark per address: the run-level entry first, then steps ascending.
   marks?: readonly RunDetailMemberMark[]
 }
@@ -495,17 +519,62 @@ export const RunModelSummarySchema = z.object({
 }).strict()
 export type RunModelSummary = z.infer<typeof RunModelSummarySchema>
 
+export interface RunDetailEarlierMember {
+  testIndex: number
+  attempt: number
+  outcome?: MemberTestOutcome
+  durationMs?: number
+  failureSummary?: string
+  recording?: RecordingEntry
+  infrastructure?: InfrastructureOutcome
+}
+
+export interface RunDetailEarlierStep extends RunDetailStep {
+  attempt: number
+}
+
+export interface RunDetailEarlierSubAction extends RunDetailSubAction {
+  attempt: number
+}
+
+// Every attempt below each member's last, beside the top level and never in it, because a reader
+// takes a test index and a step index to name one row.
+export interface RunDetailEarlierAttempts {
+  members: readonly RunDetailEarlierMember[]
+  steps: readonly RunDetailEarlierStep[]
+  subActions: readonly RunDetailEarlierSubAction[]
+}
+
 // The token sum is not here: the op computes it with `projectRunTokenTotals`, its one producer.
 export interface RunDetailRows {
   runId: string
   members: readonly RunDetailMember[]
   steps: readonly RunDetailStep[]
   subActions: readonly RunDetailSubAction[]
+  earlierAttempts?: RunDetailEarlierAttempts
 }
 
+export interface RunDetailUnitAttempt {
+  attempt: number
+  durationMs?: number
+  tokens: RunTokenTotals
+}
+
+// What was retried as one: consecutive members sharing a suite, or one member with none. Its
+// handle is its first member's test index.
+export interface RunDetailUnit {
+  handle: number
+  name?: string
+  testIndexes: readonly number[]
+  attempts: readonly RunDetailUnitAttempt[]
+}
+
+// `tokens` counts every attempt; `lastAttemptTokens` counts each member's last attempt alone.
 export interface RunDetailProjection extends RunDetailRows {
   tokens: RunTokenTotals
   models?: RunModelSummary
+  units?: readonly RunDetailUnit[]
+  lastAttemptTokens?: RunTokenTotals
 }
 
 /**
@@ -563,8 +632,11 @@ export const RunDetailMemberSchema = z.object({
   failureSummary: z.string().optional(),
   retryCount: z.number().int().nonnegative().optional(),
   attempts: z.number().int().positive(),
+  attempt: z.number().int().nonnegative().optional(),
+  attemptDurationMs: durationMsSchema.optional(),
   marks: z.array(RunDetailMemberMarkSchema).optional(),
   recording: RecordingEntrySchema.optional(),
+  infrastructure: InfrastructureOutcomeSchema.optional(),
 }).strict() satisfies z.ZodType<RunDetailMember>
 
 export const RunStepTokenUsageSchema = z.object({
@@ -622,13 +694,44 @@ export const RunTokenTotalsSchema = z.object({
   cachedInputMeasuredTokens: z.number().int().nonnegative().optional(),
 }).strict() satisfies z.ZodType<RunTokenTotals>
 
+const attemptSchema = z.number().int().nonnegative()
+
+const RunDetailEarlierMemberSchema = RunDetailMemberSchema.pick({
+  testIndex: true,
+  outcome: true,
+  durationMs: true,
+  failureSummary: true,
+  recording: true,
+  infrastructure: true,
+}).extend({ attempt: attemptSchema }).strict() satisfies z.ZodType<RunDetailEarlierMember>
+
+const RunDetailEarlierAttemptsSchema = z.object({
+  members: z.array(RunDetailEarlierMemberSchema),
+  steps: z.array(RunDetailStepSchema.extend({ attempt: attemptSchema }).strict()),
+  subActions: z.array(RunDetailSubActionSchema.extend({ attempt: attemptSchema }).strict()),
+}).strict() satisfies z.ZodType<RunDetailEarlierAttempts>
+
+const RunDetailUnitSchema = z.object({
+  handle: z.number().int().nonnegative(),
+  name: z.string().optional(),
+  testIndexes: z.array(z.number().int().nonnegative()).nonempty(),
+  attempts: z.array(z.object({
+    attempt: attemptSchema,
+    durationMs: durationMsSchema.optional(),
+    tokens: RunTokenTotalsSchema,
+  }).strict() satisfies z.ZodType<RunDetailUnitAttempt>),
+}).strict() satisfies z.ZodType<RunDetailUnit>
+
 export const RunDetailProjectionSchema = z.object({
   runId: z.string(),
   members: z.array(RunDetailMemberSchema),
   steps: z.array(RunDetailStepSchema),
   subActions: z.array(RunDetailSubActionSchema),
+  earlierAttempts: RunDetailEarlierAttemptsSchema.optional(),
   tokens: RunTokenTotalsSchema,
   models: RunModelSummarySchema.optional(),
+  units: z.array(RunDetailUnitSchema).optional(),
+  lastAttemptTokens: RunTokenTotalsSchema.optional(),
 }).strict() satisfies z.ZodType<RunDetailProjection>
 
 // Lowercase only: the store names blobs in lowercase hex, so uppercase would look like a miss.
@@ -669,6 +772,8 @@ export const RunsEvidenceInputSchema = z.strictObject({
   testIndex: z.number().int().nonnegative(),
   stepIndex: z.number().int().nonnegative(),
   subActionIndex: z.number().int().nonnegative().optional(),
+  // Zero-based. A read that names no attempt answers for the member's last attempt.
+  attempt: z.number().int().nonnegative().optional(),
   kind: EvidenceKindSchema,
 }).refine(value => value.kind === 'aria' || value.subActionIndex === undefined, {
   error: 'Only ARIA evidence addresses a sub-action',

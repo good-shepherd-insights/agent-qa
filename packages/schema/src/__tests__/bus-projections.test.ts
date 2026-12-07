@@ -404,9 +404,21 @@ describe('projectTestFinished widened fields (durationMs/failureSummary/retryCou
     expect(JSON.parse(JSON.stringify(payload))).toEqual(payload)
   })
 
+  it("carries the last attempt's own duration beside a duration that spans every attempt", () => {
+    const payload = projectTestFinished(makePerTestOutcome(), mask, {
+      durationMs: 4200,
+      attemptDurationMs: 1300,
+      retryCount: 1,
+    })
+    expect(payload.durationMs).toBe(4200)
+    expect(payload.attemptDurationMs).toBe(1300)
+    expect(JSON.parse(JSON.stringify(payload))).toEqual(payload)
+  })
+
   it('omits the widened fields when the optional inputs are absent (no undefined holes)', () => {
     const payload = projectTestFinished(makePerTestOutcome(), mask)
     expect(payload).not.toHaveProperty('durationMs')
+    expect(payload).not.toHaveProperty('attemptDurationMs')
     expect(payload).not.toHaveProperty('failureSummary')
     expect(payload).not.toHaveProperty('retryCount')
     expect(JSON.parse(JSON.stringify(payload))).toEqual(payload)
@@ -447,5 +459,121 @@ describe('projectStepFinalized retrievalRung (read from the EVIDENCE, not from e
     )
     expect('retrievalRung' in payload).toBe(false)
     expect(JSON.parse(JSON.stringify(payload))).toEqual(payload)
+  })
+})
+
+describe('the attempt a retry event ends', () => {
+  const recording = {
+    state: 'present' as const,
+    ref: { id: `recording:${'a'.repeat(64)}` as const, sha: 'a'.repeat(64) },
+    contentType: 'video/webm' as const,
+    byteLength: 2048,
+    durationMs: 3100,
+  }
+
+  it('projectTestRetryScheduled carries the ended attempt with its infrastructure message masked', () => {
+    const payload = projectTestRetryScheduled({
+      testId: 'checkout::happy-path',
+      testIndex: 0,
+      attempt: 1,
+      maxAttempts: 2,
+      previous: {
+        outcome: 'failed',
+        durationMs: 3200,
+        recording,
+        infrastructure: {
+          cause: 'session-disconnected',
+          message: `The session dropped while sending ${SECRET}`,
+        },
+      },
+    }, mask)
+    expect(payload.previous).toEqual({
+      outcome: 'failed',
+      durationMs: 3200,
+      recording,
+      infrastructure: {
+        cause: 'session-disconnected',
+        message: 'The session dropped while sending [masked]',
+      },
+    })
+    expect(JSON.stringify(payload)).not.toContain(SECRET)
+  })
+
+  it('projectTestRetryScheduled given no ended attempt returns a payload with no previous key', () => {
+    const payload = projectTestRetryScheduled({
+      testId: 'checkout::happy-path',
+      testIndex: 0,
+      attempt: 1,
+      maxAttempts: 2,
+    }, mask)
+    expect('previous' in payload).toBe(false)
+  })
+})
+
+describe('the suite of a skipped member on testFinished', () => {
+  it('projectTestFinished carries the four suite fields, the suite name masked', () => {
+    const payload = projectTestFinished({ ...makePerTestOutcome(), outcome: 'skipped' }, mask, {
+      name: 'Pays by card',
+      filePath: 'suites/checkout.suite.yaml',
+      suiteId: 's_checkout',
+      suiteName: `Checkout ${SECRET}`,
+      suiteIndex: 1,
+      suiteTotal: 3,
+    })
+    expect(payload).toMatchObject({
+      suiteId: 's_checkout',
+      suiteName: 'Checkout [masked]',
+      suiteIndex: 1,
+      suiteTotal: 3,
+    })
+  })
+
+  it('projectTestFinished given no suite fields returns a payload with none of the keys', () => {
+    const payload = projectTestFinished(makePerTestOutcome(), mask, { name: 'Pays by card' })
+    for (const key of ['suiteId', 'suiteName', 'suiteIndex', 'suiteTotal']) {
+      expect(key in payload).toBe(false)
+    }
+  })
+})
+
+describe('the attempt on a projected member event', () => {
+  it('projectStepFinalized given no attempt returns a payload with no attempt key', () => {
+    const payload = projectStepFinalized(makeStepEvidence(false), { testIndex: 0, stepIndex: 0 }, mask)
+    expect('attempt' in payload).toBe(false)
+  })
+
+  it('projectSubActionRecorded given no attempt returns a payload with no attempt key', () => {
+    const payload = projectSubActionRecorded(
+      makeSubActionEvidence(),
+      { testIndex: 0, stepIndex: 0, subActionIndex: 0 },
+      mask,
+    )
+    expect('attempt' in payload).toBe(false)
+  })
+
+  it('projectHookStarted given no attempt returns a payload with no attempt key', () => {
+    const payload = projectHookStarted(
+      { hookName: 'seed-db', phase: 'setup', hookExecutionId: 'hx-1', testIndex: 0 },
+      mask,
+    )
+    expect('attempt' in payload).toBe(false)
+  })
+
+  it('projectHookFinished given no attempt returns a payload with no attempt key', () => {
+    const payload = projectHookFinished(
+      {
+        hookName: 'seed-db',
+        phase: 'setup',
+        hookExecutionId: 'hx-1',
+        testIndex: 0,
+        status: 'passed',
+        durationMs: 5,
+        stdout: '',
+        stderr: '',
+        variables: {},
+      },
+      mask,
+    )
+    expect('attempt' in payload).toBe(false)
   })
 })

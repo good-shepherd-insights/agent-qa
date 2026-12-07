@@ -42,7 +42,7 @@ export const RUN_EVENT_TYPES = [
   'curationStarted',
   'curationCompleted',
   'curationFailed',
-  // `testRetryScheduled` marks a per-test attempt reset so subscribers do not double-count retries.
+  // `testRetryScheduled` closes a member's attempt, so a subscriber can tell one attempt from the next.
   'hookStarted',
   'hookFinished',
   'testRetryScheduled',
@@ -115,6 +115,9 @@ export interface RemoteProgressPayload {
 export interface TestStartedPayload {
   testId: string
   testIndex: number
+  // Zero-based. In a suite it is published once per member per attempt. Absent on a record from
+  // before attempts were stamped.
+  attempt?: number
   name: string
   filePath?: string
   suiteId?: string
@@ -129,9 +132,13 @@ export interface TestStartedPayload {
 export interface TestFinishedPayload {
   testId: string
   testIndex: number
+  // Zero-based: the attempt of the result it carries. Absent on a record from before.
+  attempt?: number
   outcome: MemberTestOutcome
   // From the runner's `TestResult`, not `PerTestOutcome`; `failureSummary` is masked at the sink.
   durationMs?: number
+  // The last attempt's own duration, set when `durationMs` spans several attempts.
+  attemptDurationMs?: number
   failureSummary?: string
   retryCount?: number
   recording?: RecordingEntry
@@ -139,6 +146,10 @@ export interface TestFinishedPayload {
   // Set only on a skipped member, which has no `testStarted` to name it.
   name?: string
   filePath?: string
+  suiteId?: string
+  suiteName?: string
+  suiteIndex?: number
+  suiteTotal?: number
   readonly steps?: never
 }
 
@@ -147,6 +158,8 @@ export interface TestFinishedPayload {
 /** `stepStarted`: the owning `testIndex`, `stepIndex`, and `stepText`. */
 export interface StepStartedPayload {
   testIndex: number
+  // Zero-based. Absent on a record from before attempts were stamped.
+  attempt?: number
   stepIndex: number
   stepText: string
 }
@@ -154,6 +167,8 @@ export interface StepStartedPayload {
 // Only `briefDigest` travels; the `ServedBrief` body never rides the bus.
 export interface StepFinalizedPayload {
   testIndex: number
+  // Zero-based. Absent on a record from before attempts were stamped.
+  attempt?: number
   stepIndex: number
   cacheStatus: 'hit' | 'miss' | 'bypass' | 'disabled'
   verifierVerdict: VerifierVerdict
@@ -180,6 +195,8 @@ export interface StepFinalizedPayload {
 // Raw `stateBefore` and `screenshot` are type errors here, not stripped at runtime.
 export interface SubActionRecordedPayload {
   testIndex: number
+  // Zero-based. Absent on a record from before attempts were stamped.
+  attempt?: number
   stepIndex: number
   subActionIndex: number
   plan: string
@@ -205,6 +222,8 @@ export interface HookStartedPayload {
   hookId?: string
   scope?: 'suite' | 'test' | 'step'
   testIndex?: number
+  // Zero-based, stamped by the member's event sink. Absent on a record from before.
+  attempt?: number
   stepIndex?: number
 }
 
@@ -219,8 +238,9 @@ export interface HookFinishedPayload extends HookStartedPayload {
   kind?: 'hook' | 'appium-script' | 'runjs'
 }
 
-// Resets a subscriber's per-test counts. On a suite retry it is published for every member, and
-// a member that passed in the abandoned attempt has already published `testFinished`.
+// Closes the attempt it follows: `attempt` is the one about to start. When a suite starts again it
+// is published for every member, and a member that finished in the ended attempt has already
+// published its own `testFinished`.
 export interface TestRetryScheduledPayload {
   testId: string
   testIndex: number
@@ -230,6 +250,13 @@ export interface TestRetryScheduledPayload {
   // On a suite retry: the handle index and name of the member whose failure started it.
   failedTestIndex?: number
   failedTestName?: string
+  // The result of the attempt this event ends, for the member the event is for.
+  previous?: {
+    outcome: MemberTestOutcome
+    durationMs?: number
+    recording?: RecordingEntry
+    infrastructure?: InfrastructureOutcome
+  }
 }
 
 // --- Post-processing chip payloads -----------------------------------------

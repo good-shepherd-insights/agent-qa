@@ -302,7 +302,7 @@ describe("each suite's history", () => {
     ]
     await renderPage("/suites")
 
-    expect(historyOf("Checkout suite")).toEqual({ passRate: "100%1/1", lastRunHref: "/runs/r_span", lastStatus: expect.stringContaining("Healed") })
+    expect(historyOf("Checkout suite")).toEqual({ passRate: "100%1/1", lastRunHref: "/runs/r_span", lastStatus: expect.stringContaining("Passed") })
     expect(historyOf("Account suite")).toEqual({ passRate: "50%1/2", lastRunHref: "/runs/r_later", lastStatus: expect.stringContaining("Timed out") })
     expect(historyOf("Idle suite").lastRunHref).toBeNull()
   })
@@ -330,5 +330,40 @@ describe("the test viewer's history request", () => {
     expect(rowOf("r_multi"), "the multi-test run's row").toContain("Failed")
     expect(rowOf("r_multi")).not.toContain("Passed")
     expect(rowOf("r_solo"), "the single-test run's row").toContain("Passed")
+  })
+
+  it("raises a healed badge above the row link in the test viewer history", async () => {
+    analyticsRuns = [
+      {
+        ...run("r_healed", "passed", "2026-10-17T12:00:00.000Z", [
+          {
+            testId: VIEWED.testId,
+            filePath: VIEWED.path,
+            suiteId: null,
+            name: "Checkout flow",
+            outcome: "healed",
+          },
+        ]),
+        memberOutcome: "healed",
+      },
+    ]
+    await renderPage(`/test/${VIEWED.testId}`)
+
+    const links = [
+      ...(container?.querySelectorAll<HTMLAnchorElement>('a[href="/runs/r_healed"]') ?? []),
+    ]
+    expect(links.length, "the healed run's rows").toBeGreaterThan(0)
+    for (const link of links) {
+      expect([...link.classList], "the row link's classes").toEqual(["absolute", "inset-0"])
+      const badge = link.closest("tr")!.querySelector<HTMLElement>('[data-slot="badge"]')
+      expect(badge?.getAttribute("data-outcome-qualifier")).toBe("healed")
+      const raise = [...(badge?.classList ?? [])].filter((name) =>
+        name.startsWith("data-[outcome-qualifier]:"),
+      )
+      expect(raise, "the classes that raise the badge").toEqual([
+        "data-[outcome-qualifier]:relative",
+        "data-[outcome-qualifier]:z-10",
+      ])
+    }
   })
 })

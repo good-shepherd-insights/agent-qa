@@ -1,10 +1,12 @@
-// Masks narration at rest, never `stepText`, `plannedAction` or `interpolatedVariables`.
+// Narration is masked at rest; an earlier attempt's steps and the re-run origin are masked whole.
+// The last attempt's `stepText`, `plannedAction` and `interpolatedVariables` stay exact.
 
 import type {
   CompletedRunHandoff,
   DeclaredModelProfile,
   MemberTestOutcome,
   ModelIdentity,
+  PerTestAttempt,
   PerTestOutcome,
   RecordedActionResult,
   RunStatus,
@@ -15,7 +17,7 @@ import type {
 import { canonicalJson, CURRENT_HANDOFF_SCHEMA_VERSION, maskPayloadStrings, screenStateHash, sha256hex } from '@vostride/agent-qa-schema'
 import type { MaskFn } from '@vostride/agent-qa-schema'
 import type { RunConfig, RunMemberDescriptor } from './ports.js'
-import type { StepResult, TestResult } from '../result.js'
+import type { EarlierAttempt, StepResult, TestResult } from '../result.js'
 import { makeEmptyServedBrief } from '../loop/evidence.js'
 
 interface SynthDeps {
@@ -120,7 +122,66 @@ function maskStepNarration(evidence: StepEvidence, mask: MaskFn): StepEvidence {
   }
 }
 
-// The optional keys are stamped only when defined; `outcome` is never altered.
+// The two calls every step takes to the handoff; an earlier attempt's are then masked whole.
+function maskedSteps(steps: readonly StepResult[], deps: SynthDeps): StepEvidence[] {
+  return steps.map((step, index) =>
+    step.evidence !== undefined
+      ? maskStepNarration({ ...step.evidence, stepIndex: index }, deps.mask)
+      : synthesizeStepEvidence(step, index, deps),
+  )
+}
+
+interface AttemptDeps extends SynthDeps {
+  // Each failed earlier attempt's own root cause, by attempt number, classed by the shell.
+  attemptRootCauses?: ReadonlyMap<number, Verdict>
+}
+
+// An attempt the member was skipped in has no result, so its entry is its number and outcome.
+function earlierAttemptEntry(
+  { attempt, outcome, result }: EarlierAttempt,
+  deps: AttemptDeps,
+): PerTestAttempt {
+  if (result === undefined) return { attempt, outcome }
+  const rootCause = deps.attemptRootCauses?.get(attempt)
+  return {
+    attempt,
+    outcome,
+    durationMs: result.duration,
+    ...maskWhenString('failureSummary', result.failureSummary, deps.mask),
+    ...(result.recording !== undefined ? { recording: result.recording } : {}),
+    ...(result.infrastructure !== undefined
+      ? { infrastructure: maskPayloadStrings(result.infrastructure, deps.mask) }
+      : {}),
+    ...(rootCause !== undefined ? { rootCause: maskPayloadStrings(rootCause, deps.mask) } : {}),
+    // Nothing replays an earlier attempt, so none of its step bytes need to stay exact.
+    steps: maskPayloadStrings(maskedSteps(result.steps, deps), deps.mask),
+  }
+}
+
+// The last entry's steps and root cause are the outcome's own, so it carries neither.
+function attemptEntries(
+  earlier: readonly EarlierAttempt[] | undefined,
+  last: Omit<PerTestAttempt, 'attempt' | 'steps' | 'rootCause'>,
+  deps: AttemptDeps,
+): PerTestAttempt[] | undefined {
+  if (earlier === undefined || earlier.length === 0) return undefined
+  return [
+    ...earlier.map(entry => earlierAttemptEntry(entry, deps)),
+    { attempt: earlier[earlier.length - 1]!.attempt + 1, ...last },
+  ]
+}
+
+type FailedAttempt = EarlierAttempt & {
+  outcome: 'failed' | 'timeout'
+  result: NonNullable<EarlierAttempt['result']>
+}
+
+function isFailedAttempt(entry: EarlierAttempt): entry is FailedAttempt {
+  return (entry.outcome === 'failed' || entry.outcome === 'timeout') && entry.result !== undefined
+}
+
+// The optional keys are stamped only when defined; `outcome` is never altered. `rerunOrigin` is
+// built from the first failed earlier attempt, and only when the shell classed the attempts.
 export function assemblePerTestOutcome(
   member: RunMemberDescriptor,
   result: TestResult,
@@ -136,24 +197,34 @@ export function assemblePerTestOutcome(
     quarantined?: true
   },
   rootCause?: Verdict,
-  origin?: { runId: string; outcome: 'failed' | 'timeout'; rootCause?: Verdict },
+  classified?: { runId: string; attemptRootCauses: ReadonlyMap<number, Verdict> },
 ): PerTestOutcome {
-  const synthDeps: SynthDeps = {
+  const attemptDeps: AttemptDeps = {
     scope: deps.scope,
     buildOrdinal: deps.buildOrdinal,
     mask: deps.mask,
     modelProfile: deps.modelProfile,
     verifierIdentity: deps.verifierIdentity,
     toolSchemaDigest: deps.toolSchemaDigest,
+    ...(classified !== undefined ? { attemptRootCauses: classified.attemptRootCauses } : {}),
   }
-  const steps: StepEvidence[] = result.steps.map((step, index) =>
-    step.evidence !== undefined
-      ? maskStepNarration({ ...step.evidence, stepIndex: index }, deps.mask)
-      : synthesizeStepEvidence(step, index, synthDeps),
+  const steps = maskedSteps(result.steps, attemptDeps)
+  const attempts = attemptEntries(
+    result.earlierAttempts,
+    {
+      outcome,
+      durationMs: result.lastAttemptDuration ?? result.duration,
+      ...maskWhenString('failureSummary', result.failureSummary, deps.mask),
+      ...(result.recording !== undefined ? { recording: result.recording } : {}),
+      ...(result.infrastructure !== undefined
+        ? { infrastructure: maskPayloadStrings(result.infrastructure, deps.mask) }
+        : {}),
+    },
+    attemptDeps,
   )
   let rerunOrigin: PerTestOutcome['rerunOrigin']
-  const firstFailure = result.firstFailedAttempt
-  if (origin !== undefined && firstFailure !== undefined &&
+  const firstFailure = result.earlierAttempts?.find(isFailedAttempt)
+  if (classified !== undefined && firstFailure !== undefined &&
       Number.isSafeInteger(firstFailure.attempt) && firstFailure.attempt >= 0 &&
       Number.isSafeInteger(result.retryCount) && firstFailure.attempt < result.retryCount!) {
     const decisions: NonNullable<PerTestOutcome['rerunOrigin']>['decisions'] = []
@@ -166,7 +237,7 @@ export function assemblePerTestOutcome(
       )
       evidence.subActions.forEach((subAction, decisionOrdinal) => {
         const facts = {
-          runId: origin.runId, testId: member.testId, testIndex: deps.testIndex,
+          runId: classified.runId, testId: member.testId, testIndex: deps.testIndex,
           stepIndex, decisionOrdinal, evidence,
         }
         decisions.push({
@@ -176,11 +247,12 @@ export function assemblePerTestOutcome(
         })
       })
     })
+    const originRootCause = classified.attemptRootCauses.get(firstFailure.attempt)
     const facts = {
       attempt: firstFailure.attempt,
-      outcome: origin.outcome,
-      ...(origin.rootCause !== undefined
-        ? { rootCause: maskPayloadStrings(origin.rootCause, deps.mask) }
+      outcome: firstFailure.outcome,
+      ...(originRootCause !== undefined
+        ? { rootCause: maskPayloadStrings(originRootCause, deps.mask) }
         : {}),
       decisions,
     }
@@ -203,15 +275,22 @@ export function assemblePerTestOutcome(
     ...(result.retryCount !== undefined && result.retryCount > 0
       ? { isRerun: true as const, rerunAttempt: result.retryCount }
       : {}),
+    ...(attempts !== undefined ? { attempts } : {}),
   }
 }
 
-// `quarantined` describes the test's standing, so it is stamped on a skipped member too.
+// `quarantined` describes the test's standing, so it is stamped on a skipped member too. A member
+// skipped in its unit's last attempt keeps the attempts it ran in, written only under `deps.mask`.
 export function skippedPerTestOutcome(
   member: RunMemberDescriptor,
   testIndex: number,
   quarantined?: true,
+  earlierAttempts?: readonly EarlierAttempt[],
+  deps?: AttemptDeps,
 ): PerTestOutcome {
+  const attempts = deps === undefined
+    ? undefined
+    : attemptEntries(earlierAttempts, { outcome: 'skipped' }, deps)
   return {
     testId: member.testId,
     testName: member.name,
@@ -220,6 +299,7 @@ export function skippedPerTestOutcome(
     outcome: 'skipped',
     steps: [],
     ...(quarantined === true ? { quarantined: true as const } : {}),
+    ...(attempts !== undefined ? { attempts } : {}),
   }
 }
 

@@ -74,7 +74,7 @@ function walkTree(value: unknown, mask: MaskFn): unknown {
 // Only flags and digests travel: never the `selfHeal` body or the `ServedBrief` body.
 export function projectStepFinalized(
   evidence: StepEvidence,
-  ids: { testIndex: number; stepIndex: number },
+  ids: { testIndex: number; stepIndex: number; attempt?: number },
   mask: MaskFn,
   extra?: {
     status?: StepFinalizedPayload['status']
@@ -93,6 +93,7 @@ export function projectStepFinalized(
   } : projectObservedModelUsage(extra.modelObservations)
   const payload: StepFinalizedPayload = {
     testIndex: ids.testIndex,
+    ...(ids.attempt !== undefined ? { attempt: ids.attempt } : {}),
     stepIndex: ids.stepIndex,
     cacheStatus: evidence.cacheStatus,
     verifierVerdict: evidence.verifierVerdict,
@@ -127,7 +128,7 @@ export function projectStepFinalized(
 // The decision screenshot ref is appended to `artifactRefs`, never replacing a store-written ref.
 export function projectSubActionRecorded(
   evidence: SubActionEvidence,
-  ids: { testIndex: number; stepIndex: number; subActionIndex: number },
+  ids: { testIndex: number; stepIndex: number; subActionIndex: number; attempt?: number },
   mask: MaskFn,
   extra?: {
     ariaEvidence?: SubActionRecordedPayload['ariaEvidence']
@@ -147,6 +148,7 @@ export function projectSubActionRecorded(
 
   const payload: SubActionRecordedPayload = {
     testIndex: ids.testIndex,
+    ...(ids.attempt !== undefined ? { attempt: ids.attempt } : {}),
     stepIndex: ids.stepIndex,
     subActionIndex: ids.subActionIndex,
     plan: rest.plan,
@@ -168,13 +170,19 @@ export function projectTestFinished(
   outcome: PerTestOutcome,
   mask: MaskFn,
   extra?: {
+    attempt?: number
     durationMs?: number
+    attemptDurationMs?: number
     failureSummary?: string
     retryCount?: number
     recording?: TestFinishedPayload['recording']
     infrastructure?: TestFinishedPayload['infrastructure']
     name?: string
     filePath?: string
+    suiteId?: string
+    suiteName?: string
+    suiteIndex?: number
+    suiteTotal?: number
   },
 ): TestFinishedPayload {
   const { steps, ...rest } = outcome
@@ -183,9 +191,13 @@ export function projectTestFinished(
   const payload: TestFinishedPayload = {
     testId: rest.testId,
     testIndex: rest.testIndex,
+    ...(extra?.attempt !== undefined ? { attempt: extra.attempt } : {}),
     outcome: rest.outcome,
     // `failureSummary` is a string, so it passes through the mask like every payload string.
     ...(extra?.durationMs !== undefined ? { durationMs: extra.durationMs } : {}),
+    ...(extra?.attemptDurationMs !== undefined
+      ? { attemptDurationMs: extra.attemptDurationMs }
+      : {}),
     ...(extra?.failureSummary !== undefined
       ? { failureSummary: extra.failureSummary }
       : {}),
@@ -194,6 +206,10 @@ export function projectTestFinished(
     ...(extra?.infrastructure !== undefined ? { infrastructure: extra.infrastructure } : {}),
     ...(extra?.name !== undefined ? { name: extra.name } : {}),
     ...(extra?.filePath !== undefined ? { filePath: extra.filePath } : {}),
+    ...(extra?.suiteId !== undefined ? { suiteId: extra.suiteId } : {}),
+    ...(extra?.suiteName !== undefined ? { suiteName: extra.suiteName } : {}),
+    ...(extra?.suiteIndex !== undefined ? { suiteIndex: extra.suiteIndex } : {}),
+    ...(extra?.suiteTotal !== undefined ? { suiteTotal: extra.suiteTotal } : {}),
   }
   return maskPayloadStrings(payload, mask)
 }
@@ -209,6 +225,7 @@ export function projectHookStarted(
     ...(input.hookId !== undefined ? { hookId: input.hookId } : {}),
     ...(input.scope !== undefined ? { scope: input.scope } : {}),
     ...(input.testIndex !== undefined ? { testIndex: input.testIndex } : {}),
+    ...(input.attempt !== undefined ? { attempt: input.attempt } : {}),
     ...(input.stepIndex !== undefined ? { stepIndex: input.stepIndex } : {}),
   }
   return maskPayloadStrings(payload, mask)
@@ -231,6 +248,7 @@ export function projectHookFinished(
     ...(input.hookId !== undefined ? { hookId: input.hookId } : {}),
     ...(input.scope !== undefined ? { scope: input.scope } : {}),
     ...(input.testIndex !== undefined ? { testIndex: input.testIndex } : {}),
+    ...(input.attempt !== undefined ? { attempt: input.attempt } : {}),
     ...(input.stepIndex !== undefined ? { stepIndex: input.stepIndex } : {}),
     ...(input.error !== undefined ? { error: input.error } : {}),
     ...(input.kind !== undefined ? { kind: input.kind } : {}),
@@ -239,7 +257,8 @@ export function projectHookFinished(
 }
 
 // The reason is a failure summary, which can quote a hook's output, so it and the failed member's
-// name are masked; the identifiers and the retry counts pass as they are.
+// name are masked, as is every string of the ended attempt (its infrastructure message is free
+// text); the identifiers and the retry counts pass as they are.
 export function projectTestRetryScheduled(
   input: TestRetryScheduledPayload,
   mask: MaskFn,
@@ -252,5 +271,8 @@ export function projectTestRetryScheduled(
     ...(input.reason !== undefined ? { reason: mask(input.reason) } : {}),
     ...(input.failedTestIndex !== undefined ? { failedTestIndex: input.failedTestIndex } : {}),
     ...(input.failedTestName !== undefined ? { failedTestName: mask(input.failedTestName) } : {}),
+    ...(input.previous !== undefined
+      ? { previous: maskPayloadStrings(input.previous, mask) }
+      : {}),
   }
 }

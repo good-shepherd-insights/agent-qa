@@ -24,7 +24,6 @@ export default {
   'runDetail.usage.respondedSteps_other': 'respondió como {{model}} × {{count}} pasos',
   'runDetail.member.didNotRun': 'no se ejecutó',
   'runDetail.member.fallbackName': 'Prueba {{number}}',
-  'runDetail.member.reran': 'se volvió a ejecutar tras fallar ×{{times}}',
   'runDetail.evidence.incomplete': 'evidencias incompletas',
   'runDetail.screenState.unchanged': 'estado sin cambios',
   'runDetail.screenState.changed': 'estado cambiado',
@@ -288,4 +287,31 @@ export default {
   'runDetail.steps.allCached': 'Todas las acciones en caché',
   'runDetail.steps.cachedAction': 'Acción en caché',
   'runDetail.steps.inlinePhase': 'pre',
+  'runDetail.attempts.label': 'Intentos',
+  'runDetail.attempts.labelFor': 'Intentos de {{name}}',
+  'runDetail.attempts.item': 'Intento {{number}}',
+  'runDetail.attempts.latest': 'Último',
+  'runDetail.attempts.showing': 'Se muestra el intento {{number}}',
+  'runDetail.attempts.showingFor': 'Se muestra el intento {{number}} de {{name}}',
+  'runDetail.attempts.notKept':
+    'Esta ejecución tuvo reintentos. Sus intentos anteriores no se conservaron, así que solo se muestra el último intento.',
+  'runDetail.member.failedInAttempt_one':
+    'Inestable: fallido en el intento {{attempts}}, luego aprobado',
+  'runDetail.member.failedInAttempt_other':
+    'Inestable: fallido en los intentos {{attempts}}, luego aprobado',
+  'runDetail.member.passedAfterRetry': 'Inestable: aprobado tras un reintento',
+  'runDetail.navbar.flakyHint_one':
+    'Inestable: {{count}} prueba falló y luego se aprobó en un reintento',
+  'runDetail.navbar.flakyHint_other':
+    'Inestable: {{count}} pruebas fallaron y luego se aprobaron en un reintento',
+  'runDetail.navbar.infrastructureHint_one': 'Infraestructura: terminó {{count}} prueba',
+  'runDetail.navbar.infrastructureHint_other': 'Infraestructura: terminó {{count}} pruebas',
+  'runDetail.infrastructure.cause.remoteRefused': 'Infraestructura: el remoto rechazó la sesión.',
+  'runDetail.infrastructure.cause.sessionUnavailable':
+    'Infraestructura: no se pudo iniciar ninguna sesión de navegador ni de dispositivo.',
+  'runDetail.infrastructure.cause.sessionDisconnected':
+    'Infraestructura: la sesión del navegador o del dispositivo se cortó.',
+  'runDetail.infrastructure.cause.other': 'La infraestructura terminó esta prueba ({{cause}}).',
+  'runDetail.usage.withoutEarlierAttempts':
+    'sin intentos anteriores: {{total}} en total · {{prompt}} de entrada · {{completion}} de salida',
 } satisfies Translation<typeof en>

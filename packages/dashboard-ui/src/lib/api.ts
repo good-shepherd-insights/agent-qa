@@ -56,6 +56,8 @@ export interface RunRow {
   tests?: RunRow[]
   members?: RunMemberSummary[]
   memberOutcome?: string | null
+  // Absent when no test of the run is flaky.
+  flakyTests?: number
 }
 
 export interface RunMemberSummary {
@@ -65,6 +67,7 @@ export interface RunMemberSummary {
   suiteId: string | null
   name: string | null
   outcome: string | null
+  flaky?: boolean
 }
 
 export interface AttributePredicate {
@@ -359,6 +362,7 @@ export async function fetchRunEvidence(input: RunsEvidenceInput): Promise<RunEvi
     kind: input.kind,
   })
   if (input.subActionIndex !== undefined) query.set('subActionIndex', String(input.subActionIndex))
+  if (input.attempt !== undefined) query.set('attempt', String(input.attempt))
   try {
     const result = await request<RunsEvidenceResult>(`/api/runs/${encodeURIComponent(input.runId)}/evidence?${query}`)
     return { kind: 'read', result }
@@ -1359,6 +1363,10 @@ export interface ExecutionLogEntry {
   returnData: unknown | null
   variables: Record<string, string> | null
   createdAt: string
+  // The member the row ran for; null is a run-scoped hook.
+  testIndex?: number | null
+  // Zero-based; absent on a row written before attempts were kept.
+  attempt?: number | null
 }
 
 export interface LiveExecutionLogEntry {

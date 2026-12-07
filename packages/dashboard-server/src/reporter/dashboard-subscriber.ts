@@ -106,12 +106,16 @@ export function createDashboardRunIngest(deps: DashboardRunIngestDeps): Dashboar
 
   /** The primary DB row id lifecycle status/finalize writes target. */
   let runId: string | undefined
-  /** `stepStarted.stepText` cached per `testIndex:stepIndex` for the step-row name. */
+  /** `stepStarted.stepText` cached per `testIndex:attempt:stepIndex` for the step-row name. */
   const stepNames = new Map<string, string>()
   // A terminal replay/replacement updates one handle, never adds another attempt's work.
   const memberDurations = new Map<number, number | undefined>()
-  // The run row shows the latest one; a retry drops its member's, so an abandoned attempt's goes.
+  // The run row shows the latest one; a retry drops its member's from the run row, and the ended
+  // attempt's stays on that attempt's own row.
   const memberFailureSummaries = new Map<number, string>()
+  // Each member's current attempt. A stream from before stamps none, so a member's attempt is the
+  // one its last retry event started, or 0.
+  const memberAttempts = new Map<number, number>()
   let idlessHookRows = 0
   let startedAtMs = 0
   let finalized = false
@@ -326,6 +330,20 @@ export function createDashboardRunIngest(deps: DashboardRunIngestDeps): Dashboar
     for (const held of heldSnapshots.splice(0)) applySnapshots(id, held)
   }
 
+  function currentAttempt(testIndex: number, stamped: number | undefined): number {
+    if (typeof stamped === 'number') memberAttempts.set(testIndex, stamped)
+    return memberAttempts.get(testIndex) ?? 0
+  }
+
+  // Its own `try`, so a per-attempt row that will not write changes no other write.
+  function writeMemberAttempt(row: Parameters<DashboardDatabase['upsertRunMemberAttempt']>[0]): void {
+    try {
+      db.upsertRunMemberAttempt(row)
+    } catch {
+      // Non-darkening, as every projection write.
+    }
+  }
+
   // A member writes only its own member row; the run row's identity is the claim's.
   function handleTestStarted(payload: TestStartedPayload): void {
     // The member row, keyed by the handle; `testFinished` supplies the outcome half.
@@ -346,6 +364,12 @@ export function createDashboardRunIngest(deps: DashboardRunIngestDeps): Dashboar
     } catch {
       // Projection rows are progress detail — the non-darkening rule.
     }
+    // A running attempt exists as a row before its result does.
+    writeMemberAttempt({
+      runId: id,
+      testIndex: payload.testIndex,
+      attempt: currentAttempt(payload.testIndex, payload.attempt),
+    })
   }
 
   // Every member's step, hook and status rows land on the one run row.
@@ -362,15 +386,33 @@ export function createDashboardRunIngest(deps: DashboardRunIngestDeps): Dashboar
         runId: id,
         testIndex: payload.testIndex,
         ...(payload.testId === undefined ? {} : { testId: payload.testId }),
+        // A skipped member has no `testStarted`, so its name and suite come from here.
+        ...(payload.name === undefined ? {} : { name: payload.name }),
+        ...(payload.filePath === undefined ? {} : { filePath: payload.filePath }),
+        ...(payload.suiteId === undefined ? {} : { suiteId: payload.suiteId }),
+        ...(payload.suiteName === undefined ? {} : { suiteName: payload.suiteName }),
+        ...(payload.suiteIndex === undefined ? {} : { suiteIndex: payload.suiteIndex }),
         outcome: payload.outcome,
         ...(payload.durationMs === undefined ? {} : { durationMs: payload.durationMs }),
         ...(payload.failureSummary === undefined ? {} : { failureSummary: payload.failureSummary }),
         ...(payload.retryCount === undefined ? {} : { retryCount: payload.retryCount }),
         ...(payload.recording === undefined ? {} : { recording: payload.recording }),
+        ...(payload.infrastructure === undefined ? {} : { infrastructure: payload.infrastructure }),
       })
     } catch {
       // Non-darkening: a member row that will not write must not change the run row below.
     }
+    const attemptDurationMs = payload.attemptDurationMs ?? payload.durationMs
+    writeMemberAttempt({
+      runId: id,
+      testIndex: payload.testIndex,
+      attempt: currentAttempt(payload.testIndex, payload.attempt),
+      outcome: payload.outcome,
+      ...(attemptDurationMs === undefined ? {} : { durationMs: attemptDurationMs }),
+      ...(payload.failureSummary === undefined ? {} : { failureSummary: payload.failureSummary }),
+      ...(payload.recording === undefined ? {} : { recording: payload.recording }),
+      ...(payload.infrastructure === undefined ? {} : { infrastructure: payload.infrastructure }),
+    })
     memberDurations.set(payload.testIndex, payload.durationMs)
     const failureSummary = readString(payload.failureSummary)
     if (failureSummary) {
@@ -391,25 +433,28 @@ export function createDashboardRunIngest(deps: DashboardRunIngestDeps): Dashboar
       : Date.now() - startedAtMs // Preserve the legacy fallback when execution timing is missing.
   }
 
-  function stepNameKey(testIndex: number, stepIndex: number): string {
-    return `${String(testIndex)}:${String(stepIndex)}`
+  function stepNameKey(testIndex: number, attempt: number, stepIndex: number): string {
+    return `${String(testIndex)}:${String(attempt)}:${String(stepIndex)}`
   }
 
   function handleStepStarted(payload: StepStartedPayload): void {
     const stepText = readString(payload.stepText)
     if (stepText === undefined) return
-    stepNames.set(stepNameKey(payload.testIndex, payload.stepIndex), stepText)
+    const attempt = currentAttempt(payload.testIndex, payload.attempt)
+    stepNames.set(stepNameKey(payload.testIndex, attempt, payload.stepIndex), stepText)
   }
 
   // The payload verbatim; `status` keeps its own word, and `stepText` needs a `stepStarted`.
   function handleStepFinalized(payload: StepFinalizedPayload): void {
     const id = targetForTest(payload)
     if (!id) return
-    const stepText = stepNames.get(stepNameKey(payload.testIndex, payload.stepIndex))
+    const attempt = currentAttempt(payload.testIndex, payload.attempt)
+    const stepText = stepNames.get(stepNameKey(payload.testIndex, attempt, payload.stepIndex))
     try {
       db.insertRunStep({
         runId: id,
         testIndex: payload.testIndex,
+        attempt,
         stepIndex: payload.stepIndex,
         ...(stepText === undefined ? {} : { stepText }),
         cacheStatus: payload.cacheStatus,
@@ -438,6 +483,7 @@ export function createDashboardRunIngest(deps: DashboardRunIngestDeps): Dashboar
       db.insertRunSubAction({
         runId: id,
         testIndex: payload.testIndex,
+        attempt: currentAttempt(payload.testIndex, payload.attempt),
         stepIndex: payload.stepIndex,
         subActionIndex: payload.subActionIndex,
         plan: payload.plan,
@@ -464,10 +510,15 @@ export function createDashboardRunIngest(deps: DashboardRunIngestDeps): Dashboar
     if (!id) return
     const kind = payload.kind
     const hookExecutionId = readString(payload.hookExecutionId) ?? `hook-${now()}-${String(idlessHookRows++)}`
+    // A run-scoped hook outside any member has an attempt only when its event carries one.
+    const attempt = payload.testIndex === undefined
+      ? payload.attempt
+      : currentAttempt(payload.testIndex, payload.attempt)
     try {
-      // The run is in the key: `execution_logs.id` is unique database-wide and hook ids repeat.
+      // The run and the attempt are in the key: `execution_logs.id` is unique database-wide, hook
+      // ids repeat across runs, and a hook's execution id starts again in every attempt.
       db.insertExecutionLog({
-        id: `${id}:${hookExecutionId}`,
+        id: attempt === undefined ? `${id}:${hookExecutionId}` : `${id}:${String(attempt)}:${hookExecutionId}`,
         runId: id,
         type: kind === 'appium-script' || kind === 'runjs' ? kind : 'hook',
         name: readString(payload.hookName) ?? 'hook',
@@ -481,18 +532,45 @@ export function createDashboardRunIngest(deps: DashboardRunIngestDeps): Dashboar
         // Absent stays NULL: a run-scoped hook is a real state, not handle 0.
         ...(payload.testIndex === undefined ? {} : { testIndex: payload.testIndex }),
         ...(payload.stepIndex === undefined ? {} : { stepIndex: payload.stepIndex }),
+        ...(attempt === undefined ? {} : { attempt }),
       })
     } catch {
       // Hook rows are progress detail — same non-darkening rule as step rows.
     }
   }
 
-  // Resets only this handle, a member that had finished included; the last attempt's
-  // `testFinished` counts. `attempts` counts the member's own failed attempts, so a suite
-  // retry raises it only for the member it names as failed.
+  // Resets only this handle's member row, a member that had finished included, after its ended
+  // attempt is kept on its own row; the last attempt's `testFinished` counts. The ended attempt's
+  // step, sub-action and hook rows stay under its number. `attempts` counts the member's own
+  // failed attempts: a suite retry raises it for every member whose own ended outcome failed, a
+  // quarantined one too. An event with no ended outcome is a record from before and is read by the
+  // member it names. The event's reason is the sentence of the named member only.
   function handleTestRetryScheduled(payload: TestRetryScheduledPayload): void {
     const id = targetForTest(payload)
     if (!id) return
+    const ended = typeof payload.attempt === 'number'
+      ? payload.attempt - 1
+      : currentAttempt(payload.testIndex, undefined)
+    const next = ended + 1
+    const failedHere = payload.failedTestIndex === undefined
+      || payload.failedTestIndex === payload.testIndex
+    // A test on its own publishes no `testFinished` for an attempt it retries; this is its result.
+    const previous = payload.previous
+    const endedFailed = previous === undefined
+      ? failedHere
+      : previous.outcome === 'failed' || previous.outcome === 'timeout'
+    writeMemberAttempt({
+      runId: id,
+      testIndex: payload.testIndex,
+      attempt: ended,
+      ...(previous === undefined ? {} : { outcome: previous.outcome }),
+      ...(previous?.durationMs === undefined ? {} : { durationMs: previous.durationMs }),
+      ...(failedHere && payload.reason !== undefined ? { failureSummary: payload.reason } : {}),
+      ...(previous?.recording === undefined ? {} : { recording: previous.recording }),
+      ...(previous?.infrastructure === undefined ? {} : { infrastructure: previous.infrastructure }),
+    })
+    memberAttempts.set(payload.testIndex, next)
+    writeMemberAttempt({ runId: id, testIndex: payload.testIndex, attempt: next })
     memberDurations.delete(payload.testIndex)
     const shownSummary = [...memberFailureSummaries.keys()].at(-1)
     memberFailureSummaries.delete(payload.testIndex)
@@ -500,17 +578,12 @@ export function createDashboardRunIngest(deps: DashboardRunIngestDeps): Dashboar
       if (shownSummary === payload.testIndex) {
         db.updateRun(id, { failureSummary: [...memberFailureSummaries.values()].at(-1) ?? null })
       }
-      db.deleteMemberProjection(id, payload.testIndex)
       db.clearRunMemberOutcome(id, payload.testIndex)
-      if (payload.failedTestIndex === undefined || payload.failedTestIndex === payload.testIndex) {
+      if (endedFailed) {
         db.incrementRunMemberAttempts(id, payload.testIndex)
       }
     } catch {
       // Same non-darkening rule.
-    }
-    const prefix = `${String(payload.testIndex)}:`
-    for (const key of stepNames.keys()) {
-      if (key.startsWith(prefix)) stepNames.delete(key)
     }
   }
 

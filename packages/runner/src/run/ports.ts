@@ -19,7 +19,7 @@ import type {
   RunArtifactFinalizeInput,
   RemoteProgressPayload,
 } from '@vostride/agent-qa-schema'
-import type { TestResult } from '../result.js'
+import type { EarlierAttempt, TestResult } from '../result.js'
 import type { EvidenceArtifactStorePort, LoopEventEmitPort, SecretRedactorPort } from '../loop/ports.js'
 import type { HookDefinition, HookResult } from '../hooks/types.js'
 import type { LiveStreamCapability, RuntimeAuthStateConfig } from '@vostride/agent-qa-ctrl/adapter'
@@ -157,12 +157,12 @@ export interface MemberTestRunContext {
     capability: LiveStreamCapability | undefined,
     fallback?: LiveStreamCapability,
   ): void
-  // The shell's attempt of this member's unit, from 0; absent on a host that runs no shell.
-  attempt?: number
   // Set only for a member whose own latest run in this unit failed; every other member gets none.
   rerun?: MemberRerun
   // Records a masked `runWarning` on the run and changes no result; absent on a host with no shell.
   warn?(code: string, message: string): void
+  // An attempt this member's own loop ended; the shell holds it whatever settles the member.
+  keepEarlierAttempt?(entry: EarlierAttempt): void
 }
 
 // The attempt a member runs again in, and where its own latest run failed.
@@ -185,7 +185,7 @@ export interface RemoteProgressRelay {
 // A fail-fast group's retry count, and the host's restart of the group before its next attempt.
 export interface GroupAttemptsPort {
   retriesFor(group: string): number
-  restart(group: string, next: { attempt: number }): Promise<void>
+  restart(group: string): Promise<void>
 }
 
 // All optional: an absent leg means no persistence, memory-only telemetry or the default clock.

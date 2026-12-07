@@ -1633,12 +1633,13 @@ export const RESPONSE_SAFE_RUN_READ_METHODS = [
 const RUN_READS_WITHOUT_ROWS: ReadonlySet<string> = new Set([
   // `readRunDetailRows` returns masked bus payloads and no run row, so it has no metadata to strip.
   'clearRunMemberOutcome',
-  'deleteMemberProjection',
   'incrementRunMemberAttempts',
   'insertRunStep',
   'insertRunSubAction',
   'readRunDetailRows',
   'upsertRunMember',
+  // A write that returns nothing.
+  'upsertRunMemberAttempt',
   'deleteRun',
   'finalizeRunArtifact',
   'getRunsBySuiteIdCount',
@@ -1677,6 +1678,7 @@ const RUN_MEMBERS_NOT_ON_THE_TYPE: ReadonlySet<string> = new Set([
   'mapRunRow',
   'parseRunAttributes',
   'queryRunsWithAttributePredicates',
+  'readRunDetailRowsInSnapshot',
   'runMigrations',
   'summarizeAnalyticsRuns',
 ])

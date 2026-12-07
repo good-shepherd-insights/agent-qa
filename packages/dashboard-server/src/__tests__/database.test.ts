@@ -7,8 +7,10 @@ import { DatabaseSync } from 'node:sqlite'
 import { DashboardDatabase, runSqliteMigrations } from '../db/database.js'
 import type { RunOwnership } from '../db/run-owner.js'
 import { createDashboardSqliteDatabase } from '../db/sqlite.js'
-import { SCHEMA_VERSION, MIGRATIONS } from '../db/schema.js'
-import { RUN_ARTIFACT_SCHEMA_VERSION } from '@vostride/agent-qa-schema'
+import { SCHEMA_VERSION } from '../db/schema.js'
+import { createFunctionRegistry, invokeFunction, type FunctionDeps } from '@vostride/agent-qa-agent'
+import { asRunId, RUN_ARTIFACT_SCHEMA_VERSION, RunDetailProjectionSchema } from '@vostride/agent-qa-schema'
+import { createDashboardRunDetailReader } from '../run-service/run-detail-reader.js'
 
 let db: DashboardDatabase
 const HOOK_ID = 'h_amber-birch-coral-delta-ember-falcon-garden-harbor-island-jungle'
@@ -77,16 +79,10 @@ describe('DashboardDatabase', () => {
   })
 
   describe('schema creation', () => {
-    // `MIGRATIONS` is the ONE terminal entry stamped at `SCHEMA_VERSION`: no database is migrated
-    // from another shape (any other stamp is refused by name), so a chain of intermediate versions
-    // would be sql nothing can ever walk.
-    it('SCHEMA_VERSION is 2', () => {
-      expect(SCHEMA_VERSION).toBe(2)
-    })
-
-    it('MIGRATIONS is exactly one entry, stamped at the current schema version', () => {
-      expect(MIGRATIONS).toHaveLength(1)
-      expect(MIGRATIONS[0].version).toBe(SCHEMA_VERSION)
+    // `MIGRATIONS` creates a fresh file at `SCHEMA_VERSION`; a version 2 file is upgraded by its
+    // own fixed statement list, and any other stamp is refused by name.
+    it('SCHEMA_VERSION is 3', () => {
+      expect(SCHEMA_VERSION).toBe(3)
     })
 
     it('creates all expected tables', () => {
@@ -99,6 +95,7 @@ describe('DashboardDatabase', () => {
       expect(names).toContain('token_events')
       expect(names).toContain('run_artifacts')
       expect(names).toContain('run_members')
+      expect(names).toContain('run_member_attempts')
       expect(names).toContain('run_steps')
       expect(names).toContain('run_sub_actions')
       // Each needle is built from two halves, so the assertion is not itself a text-search hit.
@@ -112,7 +109,7 @@ describe('DashboardDatabase', () => {
       expect(version).toBe(SCHEMA_VERSION)
     })
 
-    it('creates the current final runs columns directly at v2', () => {
+    it('creates the current final runs columns directly at version 3', () => {
       expect(columnNames('runs')).toEqual([
         'id',
         'name',
@@ -150,7 +147,7 @@ describe('DashboardDatabase', () => {
       expect(names).not.toContain('max_' + 'retries')
     })
 
-    it('creates the current final auxiliary table shapes directly at v2', () => {
+    it('creates the current final auxiliary table shapes directly at version 3', () => {
       expect(columnNames('execution_logs')).toEqual([
         'id',
         'run_id',
@@ -169,6 +166,7 @@ describe('DashboardDatabase', () => {
         // Where in the run tree the hook ran; NULL means run-scoped.
         'test_index',
         'step_index',
+        'attempt',
       ])
       expect(columnNames('token_events')).toEqual(['id', 'model_name', 'prompt_tokens', 'completion_tokens', 'source', 'created_at'])
       expect(columnNames('run_artifacts')).toEqual([
@@ -259,7 +257,7 @@ describe('DashboardDatabase', () => {
       }
     })
 
-    it('REFUSES a database stamped at an older version rather than migrating it', () => {
+    it('REFUSES a database stamped below the version it upgrades rather than migrating it', () => {
       const raw = createDashboardSqliteDatabase(':memory:')
       try {
         raw.exec(`
@@ -268,8 +266,9 @@ describe('DashboardDatabase', () => {
         `)
 
         expect(() => runSqliteMigrations(raw, [
-          { version: 2, sql: ['CREATE TABLE should_not_run (id TEXT PRIMARY KEY)'] },
-        ], 2)).toThrow('Remove the dashboard database')
+          { version: 3, sql: ['CREATE TABLE should_not_run (id TEXT PRIMARY KEY)'] },
+        ], 3, { fromVersion: 2, sql: ['CREATE TABLE should_not_run (id TEXT PRIMARY KEY)'] }))
+          .toThrow('Remove the dashboard database')
 
         // Nothing ran, and the old file is left byte for byte.
         expect(raw.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name = 'should_not_run'").get())
@@ -1022,7 +1021,7 @@ const inertProbe = { isAlive: () => true, incarnationOf: () => undefined }
 
 describe('the runs table owner columns', () => {
   it('a fresh runs database opens at the current version with the owner columns', () => {
-    expect(db['db'].pragma('user_version', { simple: true })).toBe(2)
+    expect(db['db'].pragma('user_version', { simple: true })).toBe(3)
     const columns = columnNames('runs')
     for (const name of ['owner_pid', 'owner_incarnation', 'owner_host']) expect(columns).toContain(name)
   })
@@ -1260,5 +1259,314 @@ describe("a run row's platform and target are stored as given, never defaulted",
   it('a row whose stored platform is not one agent-qa runs on reads back as it was stored', () => {
     const id = insertSampleRun({ platform: 'desktop' })
     expect(db.getRun(id)?.platform).toBe('desktop')
+  })
+})
+
+describe("a member's result per attempt", () => {
+  const sha = 'a'.repeat(64)
+  const recording = {
+    state: 'present', ref: { id: `recording:${sha}`, sha }, contentType: 'video/webm', byteLength: 2048,
+  } as const
+  const infrastructure = { cause: 'session-disconnected', message: 'The browser session ended.' } as const
+
+  function attemptRows(runId: string): Array<Record<string, unknown>> {
+    return db['db'].prepare(
+      'SELECT * FROM run_member_attempts WHERE run_id = ? ORDER BY test_index, attempt',
+    ).all(runId) as Array<Record<string, unknown>>
+  }
+
+  it('upsertRunMemberAttempt keeps per attempt every value a later write did not supply', () => {
+    const runId = insertSampleRun()
+    db.upsertRunMemberAttempt({ runId, testIndex: 0, attempt: 0 })
+    db.upsertRunMemberAttempt({
+      runId, testIndex: 0, attempt: 0, outcome: 'failed', durationMs: 1200,
+      failureSummary: 'The cart is empty.', recording, infrastructure,
+    })
+    db.upsertRunMemberAttempt({ runId, testIndex: 0, attempt: 0, durationMs: 1300 })
+    expect(attemptRows(runId)).toEqual([{
+      run_id: runId,
+      test_index: 0,
+      attempt: 0,
+      outcome: 'failed',
+      duration_ms: 1300,
+      failure_summary: 'The cart is empty.',
+      recording_json: JSON.stringify(recording),
+      infrastructure_json: JSON.stringify(infrastructure),
+    }])
+  })
+
+  it('keeps two attempts of one member as two rows per attempt, and deleting the run removes both', () => {
+    const runId = insertSampleRun()
+    db.upsertRunMemberAttempt({ runId, testIndex: 1, attempt: 0, outcome: 'failed' })
+    db.upsertRunMemberAttempt({ runId, testIndex: 1, attempt: 1, outcome: 'passed' })
+    expect(attemptRows(runId).map(row => [row.attempt, row.outcome])).toEqual([[0, 'failed'], [1, 'passed']])
+    expect(db.deleteRun(runId).deleted).toBe(true)
+    expect(attemptRows(runId)).toEqual([])
+  })
+
+  it('upsertRunMember stores the infrastructure outcome and the member reads it back', () => {
+    const runId = insertSampleRun()
+    db.upsertRunMember({ runId, testIndex: 0, outcome: 'failed', infrastructure })
+    db.upsertRunMember({ runId, testIndex: 1, outcome: 'passed' })
+    const [failed, passed] = db.readRunDetailRows(runId)!.members
+    expect(failed.infrastructure).toEqual(infrastructure)
+    expect(Object.hasOwn(passed, 'infrastructure')).toBe(false)
+  })
+
+  it("a run's detail with a member that carries its infrastructure outcome passes the strict schema", async () => {
+    const runId = insertSampleRun()
+    db.upsertRunMember({ runId, testIndex: 0, name: 'Checkout', outcome: 'failed', infrastructure })
+    const forbidden = vi.fn(() => { throw new Error('read from the rows alone') })
+    const registry = createFunctionRegistry({
+      deps: {
+        runDetail: createDashboardRunDetailReader(db),
+        runs: { get: forbidden }, config: { getMasked: forbidden }, evidenceBlobs: { read: forbidden },
+      } as unknown as FunctionDeps,
+    })
+    const output = RunDetailProjectionSchema.parse(await invokeFunction(registry, 'runs.detail',
+      { runId: asRunId(runId) }, { surface: 'dashboard', origin: 'human' }))
+    expect(output.members[0]?.infrastructure).toEqual(infrastructure)
+  })
+})
+
+describe('step, sub-action and hook rows per attempt', () => {
+  function step(runId: string, testIndex: number, stepIndex: number, status: string, attempt?: number) {
+    db.insertRunStep({
+      runId, testIndex, stepIndex, status, cacheStatus: 'miss', verifierVerdict: { pass: true, reasoning: 'ok' },
+      selfHealOccurred: false, briefDigest: `brief-${status}`, ...(attempt === undefined ? {} : { attempt }),
+    })
+  }
+
+  function subAction(runId: string, testIndex: number, plan: string, attempt?: number) {
+    db.insertRunSubAction({
+      runId, testIndex, stepIndex: 0, subActionIndex: 0, plan, plannedAction: { type: 'click', ref: 'e2' },
+      result: { success: true }, screenStateHash: 'b'.repeat(64), ...(attempt === undefined ? {} : { attempt }),
+    })
+  }
+
+  function stored(table: 'run_steps' | 'run_sub_actions', runId: string) {
+    const column = table === 'run_steps' ? 'status' : 'plan'
+    return db['db'].prepare(
+      `SELECT test_index, attempt, ${column} AS value FROM ${table} WHERE run_id = ? ORDER BY test_index, attempt`,
+    ).all(runId) as Array<{ test_index: number; attempt: number; value: string }>
+  }
+
+  it('a step row is kept under its attempt beside the same step of another attempt', () => {
+    const runId = insertSampleRun()
+    step(runId, 0, 0, 'failed', 0)
+    step(runId, 0, 0, 'passed', 1)
+    step(runId, 0, 0, 'healed', 1)
+    expect(stored('run_steps', runId).map(row => [row.attempt, row.value])).toEqual([[0, 'failed'], [1, 'healed']])
+  })
+
+  it('a sub-action row is kept under its attempt beside the same sub-action of another attempt', () => {
+    const runId = insertSampleRun()
+    subAction(runId, 0, 'Click Save', 0)
+    subAction(runId, 0, 'Click Save again', 1)
+    expect(stored('run_sub_actions', runId).map(row => [row.attempt, row.value]))
+      .toEqual([[0, 'Click Save'], [1, 'Click Save again']])
+  })
+
+  it('a step or sub-action row written with no attempt is kept under its attempt 0', () => {
+    const runId = insertSampleRun()
+    step(runId, 0, 0, 'passed')
+    subAction(runId, 0, 'Click Save')
+    expect(stored('run_steps', runId).map(row => row.attempt)).toEqual([0])
+    expect(stored('run_sub_actions', runId).map(row => row.attempt)).toEqual([0])
+  })
+
+  it('a hook log row is kept under its attempt, and one written with none reads no attempt', () => {
+    const runId = insertSampleRun()
+    for (const [id, attempt] of [['first', 0], ['second', 1], ['run-scoped', undefined]] as const) {
+      db.insertExecutionLog({
+        id: `${runId}:${id}`, runId, type: 'hook', name: id, phase: 'setup', status: 'passed', duration: 5,
+        ...(attempt === undefined ? {} : { testIndex: 0, attempt }),
+      })
+    }
+    const logs = db.getExecutionLogs({ runId })
+    expect(logs.map(log => [log.name, log.attempt])).toEqual([['first', 0], ['second', 1], ['run-scoped', undefined]])
+    expect(Object.hasOwn(logs[2]!, 'attempt')).toBe(false)
+  })
+
+  it('reads the steps and sub-actions of the last attempt of each member', () => {
+    const runId = insertSampleRun()
+    for (const testIndex of [0, 1]) {
+      db.upsertRunMemberAttempt({ runId, testIndex, attempt: 0, outcome: testIndex === 1 ? 'failed' : 'passed' })
+      db.upsertRunMemberAttempt({ runId, testIndex, attempt: 1, outcome: 'passed' })
+      step(runId, testIndex, 0, 'failed', 0)
+      step(runId, testIndex, 1, 'failed', 0)
+      step(runId, testIndex, 0, 'passed', 1)
+      subAction(runId, testIndex, 'first attempt', 0)
+      subAction(runId, testIndex, 'second attempt', 1)
+    }
+    const rows = db.readRunDetailRows(runId)!
+    expect(Object.keys(rows).sort()).toEqual(['earlierAttempts', 'members', 'runId', 'steps', 'subActions'])
+    expect(rows.steps.map(one => [one.testIndex, one.stepIndex, one.status])).toEqual([[0, 0, 'passed'], [1, 0, 'passed']])
+    expect(rows.subActions.map(one => [one.testIndex, one.plan])).toEqual([[0, 'second attempt'], [1, 'second attempt']])
+    expect(rows.steps.some(one => Object.hasOwn(one, 'attempt'))).toBe(false)
+  })
+
+  it('a member skipped in its last attempt reads no steps as the last attempt of each member', () => {
+    const runId = insertSampleRun()
+    db.upsertRunMemberAttempt({ runId, testIndex: 1, attempt: 0, outcome: 'failed' })
+    db.upsertRunMemberAttempt({ runId, testIndex: 1, attempt: 1, outcome: 'skipped' })
+    step(runId, 1, 0, 'failed', 0)
+    subAction(runId, 1, 'first attempt', 0)
+    const rows = db.readRunDetailRows(runId)!
+    expect(rows.steps.filter(one => one.testIndex === 1)).toEqual([])
+    expect(rows.subActions.filter(one => one.testIndex === 1)).toEqual([])
+  })
+
+  it('a member with no row per attempt reads its only kept attempt as the last attempt of each member', () => {
+    const runId = insertSampleRun()
+    db.upsertRunMember({ runId, testIndex: 0, name: 'Checkout', outcome: 'passed' })
+    step(runId, 0, 0, 'passed', 0)
+    step(runId, 0, 1, 'passed', 0)
+    subAction(runId, 0, 'Click Save', 0)
+    const rows = db.readRunDetailRows(runId)!
+    expect(rows.members.map(one => one.name)).toEqual(['Checkout'])
+    expect(rows.steps.map(one => one.stepIndex)).toEqual([0, 1])
+    expect(rows.subActions.map(one => one.plan)).toEqual(['Click Save'])
+  })
+})
+
+describe('numbers summed over step rows of a retried run', () => {
+  const day = '2026-03-01T10:00:00Z'
+
+  function step(runId: string, testIndex: number, attempt: number, opts: { healed?: boolean; tokens?: [number, number] } = {}) {
+    db.insertRunStep({
+      runId, testIndex, attempt, stepIndex: 0, status: 'passed', cacheStatus: 'miss',
+      verifierVerdict: { pass: true, reasoning: 'ok' }, selfHealOccurred: opts.healed ?? false, briefDigest: 'digest',
+      ...(opts.tokens === undefined ? {} : { tokenUsage: {
+        promptTokens: opts.tokens[0], completionTokens: opts.tokens[1], totalTokens: opts.tokens[0] + opts.tokens[1],
+      } }),
+    })
+  }
+
+  function retriedRun(healedIn: 'first' | 'last'): string {
+    const runId = insertSampleRun({ status: 'passed', startedAt: day })
+    db.upsertRunMember({ runId, testIndex: 0, name: 'Checkout', filePath: 'tests/checkout.yaml', outcome: 'passed' })
+    db.upsertRunMemberAttempt({ runId, testIndex: 0, attempt: 0, outcome: 'failed' })
+    db.upsertRunMemberAttempt({ runId, testIndex: 0, attempt: 1, outcome: 'passed' })
+    step(runId, 0, 0, { healed: healedIn === 'first', tokens: [100, 10] })
+    step(runId, 0, 1, { healed: healedIn === 'last', tokens: [40, 4] })
+    return runId
+  }
+
+  it('does not count a run healed by a step that healed in an attempt a retry ended', () => {
+    retriedRun('first')
+    expect(db.getStats().flaky).toBe(0)
+    expect(db.getInsightsBreakdown('test')[0]?.flakeRate).toBe(0)
+  })
+
+  it('counts a run healed by a step that healed in its last attempt', () => {
+    retriedRun('last')
+    expect(db.getStats().flaky).toBe(1)
+    expect(db.getInsightsBreakdown('test')[0]?.flakeRate).toBe(1)
+  })
+
+  it('reads a healed step of a run with no retry as before, with or without a row per attempt', () => {
+    const recorded = insertSampleRun({ status: 'passed', startedAt: day })
+    db.upsertRunMemberAttempt({ runId: recorded, testIndex: 0, attempt: 0, outcome: 'passed' })
+    step(recorded, 0, 0, { healed: true })
+    const upgraded = insertSampleRun({ status: 'passed', startedAt: day })
+    step(upgraded, 0, 0, { healed: true })
+    insertSampleRun({ status: 'passed', startedAt: day })
+    expect(db.getStats()).toMatchObject({ totalRuns: 3, flaky: 2 })
+  })
+
+  it('totals the tokens of every attempt of a retried run in the stats, the cost table and the usage by model', () => {
+    const runId = retriedRun('last')
+    expect(db.getStats().totalTokens).toBe(154)
+    expect(db.getCostStats().runs.find(run => run.runId === runId)).toMatchObject({
+      promptTokens: 140, completionTokens: 14, totalTokens: 154,
+    })
+    expect(db.getTokenEventStats().totals).toEqual({ promptTokens: 140, completionTokens: 14 })
+  })
+
+  it('totals the tokens of a run with no retry as before', () => {
+    const runId = insertSampleRun({ status: 'passed', startedAt: day })
+    step(runId, 0, 0, { tokens: [70, 7] })
+    expect(db.getStats().totalTokens).toBe(77)
+    expect(db.getCostStats().totals).toEqual({ promptTokens: 70, completionTokens: 7, totalTokens: 77 })
+    expect(db.getTokenEventStats().totals).toEqual({ promptTokens: 70, completionTokens: 7 })
+  })
+
+  it('gives the same flaky tests when its runs keep the rows of an attempt a retry ended', () => {
+    const runIds = ['passed', 'failed', 'passed'].map((outcome) => {
+      const runId = insertSampleRun({ status: outcome, startedAt: day })
+      db.upsertRunMember({ runId, testIndex: 0, name: 'Checkout', filePath: 'tests/checkout.yaml', outcome })
+      return runId
+    })
+    const before = db.getFlakyTests()
+    for (const runId of runIds) {
+      db.upsertRunMemberAttempt({ runId, testIndex: 0, attempt: 0, outcome: 'failed' })
+      db.upsertRunMemberAttempt({ runId, testIndex: 0, attempt: 1, outcome: 'passed' })
+      step(runId, 0, 0, { healed: true })
+      step(runId, 0, 1)
+    }
+    expect(before.map(test => test.filePath)).toEqual(['tests/checkout.yaml'])
+    expect(db.getFlakyTests()).toEqual(before)
+  })
+})
+
+describe('the flaky tests of a run', () => {
+  function member(runId: string, testIndex: number, outcome: string, attempts: number) {
+    db.upsertRunMember({ runId, testIndex, name: `Member ${testIndex}`, outcome })
+    for (let attempt = 1; attempt < attempts; attempt++) db.incrementRunMemberAttempts(runId, testIndex)
+  }
+
+  function listed(runId: string) {
+    return db.getRuns().find(run => run.id === runId)!
+  }
+
+  it('counts the flaky tests of a run: a member that failed an earlier attempt and then passed', () => {
+    const one = insertSampleRun()
+    member(one, 0, 'passed', 2)
+    const two = insertSampleRun()
+    member(two, 0, 'passed', 2)
+    member(two, 1, 'passed', 2)
+    expect(listed(one).flakyTests).toBe(1)
+    expect(listed(two).flakyTests).toBe(2)
+  })
+
+  it('counts a member that healed after a failed attempt among the flaky tests of a run', () => {
+    const runId = insertSampleRun({ status: 'healed' })
+    member(runId, 0, 'healed', 2)
+    expect(listed(runId).flakyTests).toBe(1)
+  })
+
+  it('leaves out of the flaky tests of a run a member that failed every attempt and one that passed at once', () => {
+    const runId = insertSampleRun({ status: 'failed' })
+    member(runId, 0, 'failed', 3)
+    member(runId, 1, 'passed', 1)
+    expect(Object.hasOwn(listed(runId), 'flakyTests')).toBe(false)
+  })
+
+  it('marks the member summary of each of the flaky tests of a run, and no other', () => {
+    const runId = insertSampleRun()
+    member(runId, 0, 'passed', 2)
+    member(runId, 1, 'passed', 1)
+    member(runId, 2, 'failed', 3)
+    const [flaky, atOnce, failedEvery] = listed(runId).members!
+    expect(flaky.flaky).toBe(true)
+    expect(Object.hasOwn(atOnce, 'flaky')).toBe(false)
+    expect(Object.hasOwn(failedEvery, 'flaky')).toBe(false)
+  })
+
+  it('reports the flaky tests of a run beside a failed status, which stays failed', () => {
+    const runId = insertSampleRun({ status: 'failed' })
+    member(runId, 0, 'passed', 2)
+    member(runId, 1, 'failed', 2)
+    expect(listed(runId)).toMatchObject({ status: 'failed', flakyTests: 1 })
+    expect(db.getRuns({ statuses: ['failed'] }).map(run => run.id)).toEqual([runId])
+    expect(db.getRuns({ statuses: ['passed'] })).toEqual([])
+  })
+
+  it('counts the flaky tests of a run the same under a filter value with a quote character', () => {
+    const runId = insertSampleRun({ name: "O'Brien's checkout" })
+    member(runId, 0, 'passed', 2)
+    expect(db.getRuns({ name: "O'Brien" }).map(run => [run.id, run.flakyTests])).toEqual([[runId, 1]])
+    expect(db.getRuns({ name: "' OR '1'='1" })).toEqual([])
   })
 })

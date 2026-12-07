@@ -1,20 +1,21 @@
 // Presentational: the note, `failureSummary` and the verdict block sit side by side, unmerged.
 
 import { useState, type ReactNode } from "react"
-import { ChevronRight } from "lucide-react"
+import { ChevronRight, Unplug } from "lucide-react"
 
-import { Badge } from "@/components/ui/badge"
+import { OutcomeBadge } from "@/components/outcome-badge"
 import { VerdictBlock } from "@/components/run-detail/verdict-block"
 import { MarkGlyph } from "@/components/run-detail/feedback-entry"
 import { feedbackAddress } from "@/lib/feedback-view"
 import type { MemberVerdictView } from "@/lib/analysis-view"
-import { statusBadgeLook } from "@/lib/status"
 import { cn } from "@/lib/utils"
 import {
+  infrastructureCauseSentence,
   memberDisplayName,
   memberHandleLabel,
   memberNote,
-  reranLabel,
+  memberOutcomeHint,
+  type MemberFlakiness,
   type RunDetailGroup,
 } from "@/lib/run-detail-view"
 
@@ -24,6 +25,9 @@ interface MemberGroupProps {
   showChrome: boolean
   // Absent is the common case and renders no block.
   verdict?: MemberVerdictView
+  // An earlier attempt draws no verdict, no mark and no flaky icon: all belong to the last.
+  earlierAttempt?: boolean
+  flaky?: MemberFlakiness
   // Optional with a no-op default, so a group mounted without them clicks nowhere.
   onCitedStep?: (testIndex: number, stepIndex: number) => void
   onSelectMember?: (testIndex: number) => void
@@ -36,6 +40,22 @@ interface MemberGroupProps {
 
 /** The default for every handle above, spelled once so the call sites cannot drift. */
 const NO_OP = () => {}
+
+// The outcome's message is the member's failure sentence, drawn elsewhere, so it is not repeated.
+function InfrastructureLine({ cause }: { cause: string }) {
+  return (
+    <div
+      data-member-infrastructure={cause}
+      className={cn(
+        "mx-2 mb-1.5 flex items-start gap-2 rounded-[2px] border border-border/60 bg-muted/10",
+        "px-3 py-2 text-xs text-muted-foreground",
+      )}
+    >
+      <Unplug className="size-3.5 shrink-0" aria-hidden="true" />
+      <span className="min-w-0 break-words">{infrastructureCauseSentence(cause)}</span>
+    </div>
+  )
+}
 
 /** The did-not-run body: this product's note, the persisted outcome, and the runner's own line. */
 function ThinMemberBody({ group }: { group: RunDetailGroup }) {
@@ -57,7 +77,9 @@ function ThinMemberBody({ group }: { group: RunDetailGroup }) {
 export function MemberGroup({
   group,
   showChrome,
-  verdict,
+  verdict: lastVerdict,
+  earlierAttempt = false,
+  flaky,
   onCitedStep = NO_OP,
   onSelectMember = NO_OP,
   onCitedArtifact = NO_OP,
@@ -74,14 +96,18 @@ export function MemberGroup({
     if (holdsSelection && !open) setOpen(true)
   }
   const { member } = group
+  const verdict = earlierAttempt ? undefined : lastVerdict
   const isThin = group.steps.length === 0
-  const rerun = reranLabel(member.attempts)
-  // `undefined` when no outcome is recorded, so no badge grades a member nobody graded.
-  const outcomeLook = member.outcome === undefined ? undefined : statusBadgeLook(member.outcome)
   // The whole-test trace; on a single-test run the header door carries it.
-  const testMark = member.marks?.find((entry) => entry.stepIndex === undefined)
+  const testMark = earlierAttempt
+    ? undefined
+    : member.marks?.find((entry) => entry.stepIndex === undefined)
+
+  const flakiness = earlierAttempt ? undefined : flaky
 
   const body = isThin ? <ThinMemberBody group={group} /> : <ul role="group">{children}</ul>
+  const cause = member.infrastructure?.cause
+  const infrastructureLine = cause === undefined ? null : <InfrastructureLine cause={cause} />
 
   // The verdict sits above the steps it cites, so the member filter narrows both at once.
   const verdictBlock = verdict === undefined ? null : (
@@ -97,15 +123,31 @@ export function MemberGroup({
   // single-member failed run still gets its sentence — the block is what the reader came for, and
   // withholding it because there is one member would make the view conditional on suite shape.
   if (!showChrome) {
-    if (isThin) return <li role="none">{verdictBlock}{body}</li>
+    const infrastructureRow = infrastructureLine === null ? null : (
+      <li role="none">{infrastructureLine}</li>
+    )
+    if (isThin) {
+      return <>{infrastructureRow}<li role="none">{verdictBlock}{body}</li></>
+    }
     // Wrapped in its own `role="none"` row: the parent is a `role="tree"` list, and a bare `div`
     // between its items would be a child the tree role does not admit.
-    return <>{verdictBlock === null ? null : <li role="none">{verdictBlock}</li>}{children}</>
+    return (
+      <>
+        {infrastructureRow}
+        {verdictBlock === null ? null : <li role="none">{verdictBlock}</li>}
+        {children}
+      </>
+    )
   }
 
   return (
     <li role="none" data-member={String(member.testIndex)}>
-      <div className="mt-3 mb-1 flex items-center gap-2 bg-muted/30 px-3 py-1.5 text-xs font-medium text-muted-foreground first:mt-0">
+      <div
+        className={cn(
+          "mt-3 mb-1 flex items-center gap-2 bg-muted/30 px-3 py-1.5",
+          "text-xs font-medium text-muted-foreground first:mt-0",
+        )}
+      >
         <button
           type="button"
           data-member-toggle
@@ -117,31 +159,30 @@ export function MemberGroup({
         >
           <ChevronRight className={cn("h-3 w-3 transition-transform", open && "rotate-90")} />
         </button>
-        <span className="min-w-0 truncate">{memberDisplayName(member)}</span>
+        <span className="min-w-0 flex-1 truncate" title={memberDisplayName(member)}>
+          {memberDisplayName(member)}
+        </span>
         <span data-member-handle className="shrink-0 font-mono text-[10px] text-muted-foreground/70">
           {memberHandleLabel(member.testIndex)}
         </span>
         {testMark === undefined ? null : (
           <MarkGlyph scope="test" target={feedbackAddress({ testIndex: member.testIndex })} kind={testMark.kind} />
         )}
-        {rerun ? (
-          <span data-member-rerun className="shrink-0 text-[10px] text-amber-500">
-            {rerun}
-          </span>
-        ) : null}
-        {outcomeLook === undefined ? null : (
-          <Badge
+        {/* `undefined` when no outcome is recorded, so no badge grades a member nobody graded. */}
+        {member.outcome === undefined ? null : (
+          <OutcomeBadge
+            status={member.outcome}
+            flaky={flakiness !== undefined}
+            infrastructure={cause !== undefined}
+            hint={memberOutcomeHint(member.outcome, { flakiness, cause })}
+            side="top"
+            align="end"
             data-member-outcome={member.outcome}
-            variant={outcomeLook.variant}
-            className={cn(
-              "ml-auto shrink-0 text-[10px] uppercase tracking-wide",
-              outcomeLook.className,
-            )}
-          >
-            {outcomeLook.label}
-          </Badge>
+            className="ml-auto shrink-0 text-[10px] uppercase tracking-wide"
+          />
         )}
       </div>
+      {open ? infrastructureLine : null}
       {open ? verdictBlock : null}
       {open ? body : null}
     </li>

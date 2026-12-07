@@ -2,8 +2,9 @@
 
 // Cells assert on `outerHTML`, as an attribute or hidden node would still expose provisional text.
 
-import { act, useEffect, type ReactNode } from 'react'
+import { act, createElement, useEffect, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router'
 import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -11,7 +12,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import i18n from '@/i18n'
 import { ApiError } from '@/lib/api'
 import LiveRunPage from '@/pages/live-run'
+import { TooltipProvider } from '@/components/ui/tooltip'
 import { STEPS_EMPTY_TEXT } from '@/components/live-run/step-list'
+import { LIVE_STEP_GLYPHS } from '@/components/live-step-row'
 import {
   NO_STREAM_RETRY_MS,
   NO_STREAM_TEXT,
@@ -27,6 +30,17 @@ import { CURRENT_BUS_SCHEMA_VERSION } from '@vostride/agent-qa-schema'
 import type { RunEventEnvelope, RunEventPayload, RunEventType } from '@vostride/agent-qa-schema'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+// The attempt picker's list is the Select primitive, which calls these; jsdom has none of them.
+if (!Element.prototype.hasPointerCapture) {
+  Element.prototype.hasPointerCapture = () => false
+}
+if (!Element.prototype.releasePointerCapture) {
+  Element.prototype.releasePointerCapture = () => {}
+}
+if (!Element.prototype.scrollIntoView) {
+  Element.prototype.scrollIntoView = () => {}
+}
 
 // One constant per sentinel for feed and assertion, so no cell hunts for a string nothing makes.
 const SENTINEL_REASONING = 'SENTINEL-REASONING-7f3a'
@@ -206,6 +220,27 @@ const subActionRecorded = (testIndex = 0, stepIndex = 0, subActionIndex = 0) =>
 const testFinished = (testIndex = 0, outcome = 'failed') =>
   envelope('testFinished', { testId: `t${String(testIndex)}`, testIndex, outcome, durationMs: 10 })
 
+const suiteMemberStarted = (testIndex: number, name: string, totalSteps?: number) =>
+  envelope('testStarted', {
+    testId: `t${String(testIndex)}`,
+    testIndex,
+    name,
+    totalSteps,
+    suiteId: 's1',
+  })
+
+const retryScheduled = (
+  testIndex: number,
+  attempt: number,
+  extra: Record<string, unknown> = {},
+  seq?: number,
+) =>
+  envelope(
+    'testRetryScheduled',
+    { testId: `t${String(testIndex)}`, testIndex, attempt, maxAttempts: 3, ...extra },
+    seq,
+  )
+
 const heartbeat = () => envelope('heartbeat', {})
 const verdict = (word = 'passed') => envelope('verdict', { verdict: word })
 const runFinished = () => envelope('runFinished', { status: 'passed', durationMs: 100 })
@@ -243,21 +278,24 @@ async function mount(runId = RUN_ID): Promise<void> {
   const root = createRoot(container)
   host = { container, root }
   act(() => {
+    // The app's sidebar holds the tooltip provider the preview's dot needs.
     root.render(
-      <MemoryRouter initialEntries={[`/runs/${runId}/live`]}>
-        <Routes>
-          <Route
-            path="/runs/:id/live"
-            element={
-              <>
-                <LiveRunPage />
-                <LocationProbe />
-              </>
-            }
-          />
-          <Route path="/runs/:id" element={<div data-run-detail-page />} />
-        </Routes>
-      </MemoryRouter>,
+      <TooltipProvider>
+        <MemoryRouter initialEntries={[`/runs/${runId}/live`]}>
+          <Routes>
+            <Route
+              path="/runs/:id/live"
+              element={
+                <>
+                  <LiveRunPage />
+                  <LocationProbe />
+                </>
+              }
+            />
+            <Route path="/runs/:id" element={<div data-run-detail-page />} />
+          </Routes>
+        </MemoryRouter>
+      </TooltipProvider>,
     )
   })
   await flush()
@@ -509,7 +547,7 @@ describe('a pending row reads its real step text or is not drawn', () => {
   })
 })
 
-describe('a member header only where there is more than one member', () => {
+describe('a member header for more than one member, and under the picker of a retried unit', () => {
   it('NO-REPEATED-SINGLE-MEMBER-TITLE: a single-member run says its title once', async () => {
     fetchRunMock.mockResolvedValue({
       run: { id: RUN_ID, name: 'Checkout flow', status: 'running', filePath: 'tests/a.yaml' },
@@ -1419,6 +1457,94 @@ describe('the preview follows the running member, and nobody picks a handle', ()
   })
 })
 
+describe('the preview follows the running attempt', () => {
+  // What the embed tells the page, posted from the window of the iframe on the page now.
+  const report = async (data: Record<string, unknown>) => {
+    const source = (q('[data-live-embed]') as HTMLIFrameElement | null)?.contentWindow ?? null
+    await act(async () => {
+      window.dispatchEvent(new MessageEvent('message', { data, source }))
+      await Promise.resolve()
+    })
+  }
+  const frame = () =>
+    report({ event: 'frame', ts: Date.now(), kind: 'cdp-screencast', width: 800, height: 600 })
+  const embedded = () => q('[data-live-embed]')?.getAttribute('src')?.match(/\?h=(\d+)&/u)?.[1]
+
+  it('a retried test: the preview follows the running attempt from its first step', async () => {
+    await mount()
+    await open()
+    await emit(runStarted([0]), testStarted(0, 'pay', 1, ['pay']), stepStarted(0, 0, 'pay'))
+    await frame()
+    const firstAttempt = previewState()
+    await emit(
+      stepFinalized(0, 0, { status: 'failed' }),
+      retryScheduled(0, 1, { previous: { outcome: 'failed', durationMs: 10 } }),
+    )
+    // The fresh attempt registers a new capture, which ends the stream the embed was watching.
+    await report({ event: 'ended', reason: 'handleFinished' })
+    const mints = fetchLiveUrlMock.mock.calls.length
+
+    await emit(stepStarted(0, 0, 'pay'))
+    await flush()
+    await report({ event: 'ready', kind: 'cdp-screencast' })
+    await frame()
+
+    expect({
+      firstAttempt,
+      mintsAtNewAttempt: fetchLiveUrlMock.mock.calls.slice(mints),
+      embedded: embedded(),
+      state: previewState(),
+    }).toEqual({
+      firstAttempt: 'live',
+      mintsAtNewAttempt: [[RUN_ID, 0]],
+      embedded: '0',
+      state: 'live',
+    })
+  })
+
+  it('a rerun suite: the preview follows the running attempt from its first member', async () => {
+    const failedPay = { failedTestIndex: 1, failedTestName: 'pay' }
+    await mount()
+    await open()
+    await emit(
+      runStarted([0, 1]),
+      suiteMemberStarted(0, 'sign in', 1),
+      stepStarted(0, 0, 'sign in'),
+    )
+    await frame()
+    await emit(stepFinalized(0, 0, { status: 'passed' }), testFinished(0, 'passed'))
+    await report({ event: 'ended', reason: 'handleFinished' })
+    await emit(suiteMemberStarted(1, 'pay', 1), stepStarted(1, 0, 'pay'))
+    await flush()
+    await frame()
+    await emit(stepFinalized(1, 0, { status: 'failed' }), testFinished(1, 'failed'))
+    await report({ event: 'ended', reason: 'handleFinished' })
+    const memberFinished = { state: previewState(), lastMint: fetchLiveUrlMock.mock.calls.at(-1) }
+
+    await emit(
+      retryScheduled(0, 1, { ...failedPay, previous: { outcome: 'passed' } }),
+      retryScheduled(1, 1, { ...failedPay, previous: { outcome: 'failed' } }),
+      suiteMemberStarted(0, 'sign in', 1),
+      stepStarted(0, 0, 'sign in'),
+    )
+    await flush()
+    await report({ event: 'ready', kind: 'cdp-screencast' })
+    await frame()
+
+    expect({
+      memberFinished,
+      lastMint: fetchLiveUrlMock.mock.calls.at(-1),
+      embedded: embedded(),
+      state: previewState(),
+    }).toEqual({
+      memberFinished: { state: 'member-ended', lastMint: [RUN_ID, 1] },
+      lastMint: [RUN_ID, 0],
+      embedded: '0',
+      state: 'live',
+    })
+  })
+})
+
 describe('the wordless close is classified, never guessed', () => {
   it('a replay floor re-attaches at the floor and says what it cost', async () => {
     classifyRunStreamCloseMock.mockResolvedValue({ kind: 'replay_floor', earliestAvailableSeq: 40 })
@@ -1693,6 +1819,23 @@ describe('below 768 px the page stacks with the preview on top', () => {
     }).toEqual({ flippedTo: 'vertical', backTo: 'horizontal', sameGroup: true, sameSteps: true, mints: 0 })
   })
 
+  it('keeps the attempts block first in the steps pane when the page stacks', async () => {
+    await mount()
+    await open()
+    await emit(
+      runStarted([0]),
+      testStarted(0, 'pay', 1),
+      testFinished(0, 'failed'),
+      retryScheduled(0, 1, { previous: { outcome: 'failed' } }),
+    )
+
+    await resizePage(400)
+    expect(group().getAttribute('data-orientation')).toBe('vertical')
+    expect(stepsPane().firstElementChild).toBe(q('[data-attempts-block]'))
+    await resizePage(1280)
+    expect(stepsPane().firstElementChild).toBe(q('[data-attempts-block]'))
+  })
+
   it('TWO-PANES-BOTH-LAYOUTS: exactly two [data-live-pane] docked, stacked and unmeasured', async () => {
     await mount()
     const unmeasured = { orientation: group().getAttribute('data-orientation'), panes: qa('[data-live-pane]').length }
@@ -1706,5 +1849,591 @@ describe('below 768 px the page stacks with the preview on top', () => {
       stacked: { orientation: 'vertical', panes: 2 },
       docked: { orientation: 'horizontal', panes: 2 },
     })
+  })
+})
+
+describe('the live page keeps every attempt it has seen', () => {
+  const REASON = 'Step 2/2: the total did not read 12.00'
+
+  const classesOf = (element: Element) => element.className.split(/\s+/)
+  const glyphName = (svg: Element): string => {
+    const names = Object.keys(LIVE_STEP_GLYPHS) as (keyof typeof LIVE_STEP_GLYPHS)[]
+    const name = names.find((key) => {
+      const holder = document.createElement('div')
+      holder.innerHTML = renderToStaticMarkup(createElement(LIVE_STEP_GLYPHS[key]))
+      return holder.querySelector('svg')?.innerHTML === svg.innerHTML
+    })
+    return `glyph: ${name ?? 'unknown'}`
+  }
+  // The trigger's value in order: the glyph, the label, the hidden word, "Latest".
+  const valueParts = (element: Element) =>
+    [...(element.querySelector('[data-slot="select-value"]')?.children ?? [])].map((child) =>
+      child.tagName.toLowerCase() === 'svg' ? glyphName(child) : (child.textContent ?? ''),
+    )
+  // A row starts with the check of the selected row, so its own parts are in its last span.
+  const rowParts = (row: Element): (string | string[])[] =>
+    [...(row.querySelector(':scope > span:last-child')?.children ?? [])].map((child) =>
+      child.tagName.toLowerCase() === 'svg'
+        ? glyphName(child)
+        : child.classList.contains('ml-auto')
+          ? [...child.children].map((part) => part.textContent ?? '')
+          : (child.textContent ?? ''),
+    )
+  // What an attempts block holds, in order.
+  const blockParts = (block: Element) =>
+    [...block.children].map((child) =>
+      child.hasAttribute('title')
+        ? `name: ${child.textContent ?? ''}`
+        : child.hasAttribute('data-attempt-switcher')
+          ? 'picker'
+          : child.getAttribute('role') === 'status'
+            ? `announcement: ${child.textContent ?? ''}`
+            : child.outerHTML,
+    )
+
+  const trigger = (handle = 0): HTMLElement => {
+    const found = q(`[data-attempt-switcher="${String(handle)}"]`)
+    if (!(found instanceof HTMLElement)) throw new Error(`no picker for unit ${String(handle)}`)
+    return found
+  }
+  const triggerFacts = (handle = 0) => {
+    const element = trigger(handle)
+    return {
+      selected: element.getAttribute('data-attempt-selected'),
+      outcome: element.getAttribute('data-attempt-outcome'),
+      earlier: element.hasAttribute('data-attempt-earlier'),
+      value: valueParts(element),
+    }
+  }
+  const press = async (target: HTMLElement, key: string) => {
+    await act(async () => {
+      target.focus()
+      target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+      await Promise.resolve()
+    })
+    await flush()
+  }
+  // Rows exist only while the list is open, in a portal under the body.
+  const openRows = async (handle = 0): Promise<HTMLElement[]> => {
+    await press(trigger(handle), 'Enter')
+    return [...document.body.querySelectorAll<HTMLElement>('[role="option"]')]
+  }
+  // Each row of the open list, top first, then the list closed again.
+  const listRows = async (handle = 0) => {
+    const rows = await openRows(handle)
+    const facts = rows.map((row) => ({
+      attempt: row.getAttribute('data-attempt'),
+      checked: row.getAttribute('data-state') === 'checked',
+      parts: rowParts(row),
+    }))
+    const first = rows[0]
+    if (first !== undefined) await press(first, 'Escape')
+    return facts
+  }
+  const pickFrom = async (number: number, handle = 0) => {
+    const row = (await openRows(handle)).find(
+      (option) => option.getAttribute('data-attempt') === String(number),
+    )
+    if (row === undefined) throw new Error(`no row for attempt ${String(number)}`)
+    await press(row, 'Enter')
+  }
+  const rowStatuses = () =>
+    [...stepsPane().querySelectorAll('li')].map((row) => row.getAttribute('data-step-status'))
+  // What the steps pane holds, in order.
+  const paneParts = () =>
+    [...stepsPane().children].map((child) =>
+      child.hasAttribute('data-attempts-block')
+        ? 'attempts block'
+        : child.hasAttribute('data-failure-banner')
+          ? `banner (${child.getAttribute('data-failure-banner-tone') ?? ''}): ${
+              child.querySelector('[data-failure-banner-text]')?.textContent ?? ''
+            }`
+          : 'step list',
+    )
+
+  const firstAttemptOfOneTest = () => [
+    runStarted([0]),
+    testStarted(0, 'pay', 2, ['open the cart', 'read the total']),
+    stepStarted(0, 0, 'open the cart'),
+    stepFinalized(0, 0, { status: 'passed' }),
+    stepStarted(0, 1, 'read the total'),
+    stepFinalized(0, 1, { status: 'failed' }),
+    testFinished(0, 'failed'),
+  ]
+  const firstRetry = () =>
+    retryScheduled(0, 1, { reason: REASON, previous: { outcome: 'failed', durationMs: 10 } })
+
+  it('holds the step list alone in the steps pane before a retry event', async () => {
+    await mount()
+    await open()
+    await emit(...firstAttemptOfOneTest())
+
+    expect(paneParts()).toEqual(['step list'])
+    expect(rowStatuses()).toEqual(['passed', 'failed'])
+  })
+
+  it('puts the picker first in the steps pane at the first retry, on attempt 2', async () => {
+    await mount()
+    await open()
+    await emit(...firstAttemptOfOneTest(), firstRetry())
+
+    expect(paneParts()).toEqual(['attempts block', 'step list'])
+    const block = stepsPane().firstElementChild!
+    expect(classesOf(block)).toContain('border-b')
+    expect(blockParts(block)).toEqual(['picker', 'announcement: '])
+    expect(triggerFacts()).toEqual({
+      selected: '2',
+      outcome: 'running',
+      earlier: false,
+      value: ['glyph: running', 'Attempt 2', 'running', 'Latest'],
+    })
+    expect(await listRows()).toEqual([
+      {
+        attempt: '2',
+        checked: true,
+        parts: ['glyph: running', 'Attempt 2', 'Latest', ['running']],
+      },
+      { attempt: '1', checked: false, parts: ['glyph: failed', 'Attempt 1', ['failed']] },
+    ])
+    expect(rowStatuses()).toEqual(['pending', 'pending'])
+  })
+
+  it('adds a row at the top at each further retry; the trigger follows the newest', async () => {
+    await mount()
+    await open()
+    await emit(...firstAttemptOfOneTest(), firstRetry())
+    await emit(
+      stepStarted(0, 0, 'open the cart'),
+      stepFinalized(0, 0, { status: 'failed' }),
+      testFinished(0, 'failed'),
+      retryScheduled(0, 2, { previous: { outcome: 'failed' } }),
+    )
+
+    expect(triggerFacts()).toMatchObject({ selected: '3', outcome: 'running', earlier: false })
+    expect((await listRows()).map(({ attempt, parts }) => [attempt, parts.at(-1)])).toEqual([
+      ['3', ['running']],
+      ['2', ['failed']],
+      ['1', ['failed']],
+    ])
+  })
+
+  it("shows a picked earlier attempt's rows and failure, the preview unchanged", async () => {
+    await mount()
+    await open()
+    await emit(...firstAttemptOfOneTest(), firstRetry(), stepStarted(0, 0, 'open the cart'))
+    const preview = q('[data-live-pane="preview"]')?.outerHTML
+    const mints = fetchLiveUrlMock.mock.calls.length
+    const path = observedPath
+
+    await pickFrom(1)
+
+    expect(triggerFacts()).toEqual({
+      selected: '1',
+      outcome: 'failed',
+      earlier: true,
+      value: ['glyph: failed', 'Attempt 1', 'failed'],
+    })
+    expect(rowStatuses()).toEqual(['passed', 'failed'])
+    expect(paneParts()).toEqual(['attempts block', `banner (fail): ${REASON}`, 'step list'])
+    expect(blockParts(stepsPane().firstElementChild!)).toEqual([
+      'picker',
+      'announcement: Showing attempt 1',
+    ])
+    expect(q('[data-live-pane="preview"]')?.outerHTML).toBe(preview)
+    expect(fetchLiveUrlMock.mock.calls.length).toBe(mints)
+    expect(observedPath).toBe(path)
+    expect(navigateMock).not.toHaveBeenCalled()
+
+    await pickFrom(2)
+    expect(triggerFacts()).toMatchObject({ selected: '2', outcome: 'running', earlier: false })
+    expect(rowStatuses()).toEqual(['running', 'pending'])
+    expect(paneParts()).toEqual(['attempts block', 'step list'])
+  })
+
+  it('keeps a picked earlier attempt as attempts start; the first row follows again', async () => {
+    await mount()
+    await open()
+    await emit(...firstAttemptOfOneTest(), firstRetry())
+    await pickFrom(1)
+    await emit(testFinished(0, 'failed'), retryScheduled(0, 2, { previous: { outcome: 'failed' } }))
+
+    expect(triggerFacts()).toMatchObject({ selected: '1', earlier: true })
+    expect((await listRows()).map(({ attempt, checked }) => [attempt, checked])).toEqual([
+      ['3', false],
+      ['2', false],
+      ['1', true],
+    ])
+    expect(rowStatuses()).toEqual(['passed', 'failed'])
+
+    await pickFrom(3)
+    await emit(testFinished(0, 'failed'), retryScheduled(0, 3, { previous: { outcome: 'failed' } }))
+    expect(triggerFacts()).toMatchObject({ selected: '4', outcome: 'running', earlier: false })
+  })
+
+  it('leaves a retry to the retry line and announces picks around it', async () => {
+    const heard = () => ({
+      line: q('[data-retry-line]')?.textContent,
+      block: blockParts(stepsPane().firstElementChild!),
+    })
+    await mount()
+    await open()
+    await emit(...firstAttemptOfOneTest(), firstRetry())
+    expect(heard()).toEqual({
+      line: '"pay" failed at step 2. Running it again, attempt 2 of 3.',
+      block: ['picker', 'announcement: '],
+    })
+
+    await pickFrom(1)
+    expect(heard().block).toEqual(['picker', 'announcement: Showing attempt 1'])
+    await pickFrom(2)
+    expect(heard().block).toEqual(['picker', 'announcement: Showing attempt 2'])
+
+    await emit(
+      stepStarted(0, 0, 'open the cart'),
+      stepFinalized(0, 0, { status: 'failed' }),
+      testFinished(0, 'failed'),
+      retryScheduled(0, 2, { previous: { outcome: 'failed' } }),
+    )
+    expect(triggerFacts()).toMatchObject({ selected: '3', earlier: false })
+    expect(heard()).toEqual({
+      line: '"pay" failed at step 1. Running it again, attempt 3 of 3.',
+      block: ['picker', 'announcement: '],
+    })
+
+    await pickFrom(2)
+    expect(heard().block).toEqual(['picker', 'announcement: Showing attempt 2'])
+  })
+
+  it("shows a suite's earlier attempt with each member's outcome", async () => {
+    const failedPay = { failedTestIndex: 1, failedTestName: 'pay' }
+    const headers = () => qa('[data-member] h3').map((header) => header.textContent)
+    await mount()
+    await open()
+    await emit(
+      runStarted([0, 1]),
+      suiteMemberStarted(0, 'sign in', 1),
+      stepStarted(0, 0, 'sign in'),
+      stepFinalized(0, 0, { status: 'passed' }),
+      testFinished(0, 'passed'),
+      suiteMemberStarted(1, 'pay', 1),
+      stepStarted(1, 0, 'pay'),
+      stepFinalized(1, 0, { status: 'failed' }),
+      testFinished(1, 'failed'),
+      retryScheduled(0, 1, { ...failedPay, previous: { outcome: 'passed' } }),
+      retryScheduled(1, 1, { ...failedPay, previous: { outcome: 'failed' } }),
+    )
+
+    expect(paneParts()).toEqual(['attempts block', 'step list'])
+    expect(blockParts(stepsPane().firstElementChild!)).toEqual(['picker', 'announcement: '])
+    expect(headers()).toEqual(['sign in', 'pay'])
+
+    await pickFrom(1)
+    expect(headers()).toEqual(['sign inpassed', 'payfailed'])
+    expect(rowStatuses()).toEqual(['passed', 'failed'])
+  })
+
+  it('heads a retried unit inside the step list when the roster has several tests', async () => {
+    await mount()
+    await open()
+    await emit(
+      runStarted([0, 1]),
+      testStarted(0, 'pay', 1),
+      stepStarted(0, 0, 'pay'),
+      stepFinalized(0, 0, { status: 'failed' }),
+      testFinished(0, 'failed'),
+      retryScheduled(0, 1, { previous: { outcome: 'failed' } }),
+      stepStarted(0, 0, 'pay'),
+      stepFinalized(0, 0, { status: 'passed' }),
+      testFinished(0, 'passed'),
+      testStarted(1, 'refund', 1),
+    )
+
+    expect(paneParts()).toEqual(['step list'])
+    const unit = q('[data-attempt-unit="0"]')!
+    const block = unit.firstElementChild!
+    expect(block.hasAttribute('data-attempts-block')).toBe(true)
+    expect(classesOf(block)).toEqual(expect.arrayContaining(['mt-3', 'flex-nowrap', 'border-y']))
+    expect(blockParts(block)).toEqual(['picker', 'announcement: '])
+    expect(qa('[data-attempt-unit="0"] [data-member]').map((m) => m.getAttribute('data-member')))
+      .toEqual(['0'])
+    expect(trigger().getAttribute('aria-label')).toBe('Attempts of pay')
+    expect(triggerFacts()).toMatchObject({ selected: '2', outcome: 'passed', earlier: false })
+    expect((await listRows()).map(({ attempt, parts }) => [attempt, parts.at(-1)])).toEqual([
+      ['2', ['passed']],
+      ['1', ['failed']],
+    ])
+  })
+
+  it('names a retried test under its picker before the next test starts', async () => {
+    // The unit's block, then each member under it by its header's name.
+    const unitParts = () =>
+      [...(q('[data-attempt-unit="0"]')?.children ?? [])].map((child) =>
+        child.hasAttribute('data-attempts-block')
+          ? 'attempts block'
+          : [...child.querySelectorAll(':scope > [data-member]')].map(
+              (member) => member.querySelector(':scope > h3')?.firstElementChild?.textContent ?? '',
+            ),
+      )
+    const header = () => q('[data-attempt-unit="0"] [data-member="0"] > h3')
+    await mount()
+    await open()
+    await emit(runStarted([0, 1]), ...firstAttemptOfOneTest().slice(1), firstRetry())
+    const before = { parts: unitParts(), header: header() }
+    const focused = trigger()
+    act(() => { focused.focus() })
+
+    await emit(testFinished(0, 'passed'), testStarted(1, 'refund', 1))
+
+    expect({
+      before: before.parts,
+      sameHeader: before.header !== null && header() === before.header,
+      focusKept: document.activeElement === focused,
+    }).toEqual({ before: ['attempts block', ['pay']], sameHeader: true, focusKept: true })
+  })
+
+  it('keeps the trigger and its focus as the test retries and the next test starts', async () => {
+    await mount()
+    await open()
+    await emit(runStarted([0, 1, 2]), ...firstAttemptOfOneTest().slice(1), firstRetry())
+    const focused = trigger()
+    act(() => { focused.focus() })
+
+    await emit(testFinished(0, 'failed'), retryScheduled(0, 2, { previous: { outcome: 'failed' } }))
+    const afterRetry = {
+      sameTrigger: trigger() === focused,
+      focusKept: document.activeElement === focused,
+      selected: focused.getAttribute('data-attempt-selected'),
+    }
+    await emit(testFinished(0, 'passed'), testStarted(1, 'refund', 1))
+
+    expect({
+      afterRetry,
+      sameTrigger: trigger() === focused,
+      focusKept: document.activeElement === focused,
+      headOfTest: q('[data-attempt-unit="0"] [data-attempts-block]')?.contains(focused),
+    }).toEqual({
+      afterRetry: { sameTrigger: true, focusKept: true, selected: '3' },
+      sameTrigger: true,
+      focusKept: true,
+      headOfTest: true,
+    })
+  })
+
+  it('places the block from the tests seen when the stream announced no roster', async () => {
+    await mount()
+    await open()
+    await emit(runStarted(), ...firstAttemptOfOneTest().slice(1), firstRetry())
+
+    expect(stepsPane().firstElementChild).toBe(q('[data-attempts-block]'))
+  })
+
+  it('shows the did-not-run note for an ended attempt with no steps', async () => {
+    await mount()
+    await open()
+    await emit(
+      runStarted([0]),
+      testStarted(0, 'pay'),
+      retryScheduled(0, 1, { previous: { outcome: 'failed' } }),
+    )
+
+    await pickFrom(1)
+    expect(qa('[data-member-note]').map((one) => one.textContent)).toEqual([DID_NOT_RUN_NOTE])
+  })
+
+  it('keeps the gap marker and lists only attempts whose retry event was read', async () => {
+    classifyRunStreamCloseMock.mockResolvedValue({ kind: 'replay_floor', earliestAvailableSeq: 40 })
+    await mount()
+    await open()
+    await emit(runStarted([0]), testStarted(0, 'pay', 1), envelope('heartbeat', {}, 12))
+    await fail(CLOSED)
+    await emit(retryScheduled(0, 2, { previous: { outcome: 'failed' } }, 41))
+
+    expect(q('[data-gap-marker]')).not.toBeNull()
+    expect((await listRows()).map(({ attempt }) => attempt)).toEqual(['3', '2'])
+  })
+})
+
+describe('the line that says a retry began', () => {
+  const LONG_REASON = `Step 3/3: ${'the total read 11.99 where 12.00 was expected; '.repeat(12)}`
+  const lines = () => qa('[data-retry-line]')
+  const lineTexts = () => lines().map((line) => line.textContent)
+  const strip = () => q('[data-run-meta-strip]')
+  const failedPay = { failedTestIndex: 2, failedTestName: 'pay', maxAttempts: 2 }
+
+  const suiteWithPayFailing = (failedStep: boolean) => [
+    runStarted([0, 1, 2]),
+    suiteMemberStarted(0, 'sign in', 1),
+    stepStarted(0, 0, 'sign in'),
+    stepFinalized(0, 0, { status: 'passed' }),
+    testFinished(0, 'passed'),
+    suiteMemberStarted(1, 'add to cart', 1),
+    stepStarted(1, 0, 'add to cart'),
+    stepFinalized(1, 0, { status: 'passed' }),
+    testFinished(1, 'passed'),
+    suiteMemberStarted(2, 'pay', 3),
+    stepStarted(2, 0, 'open the cart'),
+    stepFinalized(2, 0, { status: 'passed' }),
+    stepStarted(2, 1, 'enter the card'),
+    stepFinalized(2, 1, { status: 'passed' }),
+    stepStarted(2, 2, 'read the total'),
+    stepFinalized(2, 2, { status: failedStep ? 'failed' : 'passed' }),
+    testFinished(2, 'failed'),
+  ]
+  const suiteRetries = (attempt: number, extra: Record<string, unknown> = {}) =>
+    [0, 1, 2].map((testIndex) =>
+      retryScheduled(testIndex, attempt, {
+        ...failedPay,
+        reason: LONG_REASON,
+        previous: { outcome: testIndex === 2 ? 'failed' : 'passed' },
+        ...extra,
+      }),
+    )
+
+  it("says which suite member failed, at which step, and which attempt of how many runs, once for the suite's three events", async () => {
+    await mount()
+    await open()
+    await emit(...suiteWithPayFailing(true), ...suiteRetries(1))
+
+    expect(lineTexts()).toEqual([
+      '"pay" failed at step 3. Running the suite again, attempt 2 of 2.',
+    ])
+  })
+
+  it('leaves the step out when the ended attempt had no failed step', async () => {
+    await mount()
+    await open()
+    await emit(...suiteWithPayFailing(false), ...suiteRetries(1))
+
+    expect(lineTexts()).toEqual(['"pay" failed. Running the suite again, attempt 2 of 2.'])
+  })
+
+  it("replaces the unit's line at its next retry", async () => {
+    await mount()
+    await open()
+    await emit(...suiteWithPayFailing(true), ...suiteRetries(1))
+    await emit(testFinished(2, 'failed'), ...suiteRetries(2, { maxAttempts: 3 }))
+
+    expect(lineTexts()).toEqual(['"pay" failed. Running the suite again, attempt 3 of 3.'])
+  })
+
+  it('says "it" for a test run on its own, with the step when it had a failed one', async () => {
+    await mount()
+    await open()
+    await emit(
+      runStarted([0]),
+      testStarted(0, 'pay', 3),
+      stepStarted(0, 0, 'open the cart'),
+      stepFinalized(0, 0, { status: 'passed' }),
+      stepStarted(0, 1, 'enter the card'),
+      stepFinalized(0, 1, { status: 'passed' }),
+      stepStarted(0, 2, 'read the total'),
+      stepFinalized(0, 2, { status: 'failed' }),
+      testFinished(0, 'failed'),
+      retryScheduled(0, 1, { maxAttempts: 2, reason: LONG_REASON }),
+    )
+
+    expect(lineTexts()).toEqual(['"pay" failed at step 3. Running it again, attempt 2 of 2.'])
+  })
+
+  it('says "it" without a step for a test run on its own that failed outside a step', async () => {
+    await mount()
+    await open()
+    await emit(
+      runStarted([0]),
+      testStarted(0, 'pay', 1),
+      testFinished(0, 'failed'),
+      retryScheduled(0, 1, { maxAttempts: 2 }),
+    )
+
+    expect(lineTexts()).toEqual(['"pay" failed. Running it again, attempt 2 of 2.'])
+  })
+
+  it("is a polite status line in the strip's notice tone, after the rung line and before the remote progress", async () => {
+    await mount()
+    await open()
+    await emit(
+      runStarted([0]),
+      testStarted(0, 'pay', 1),
+      stepStarted(0, 0, 'read the total'),
+      stepFinalized(0, 0, {
+        status: 'failed',
+        retrievalRung: {
+          schemaVersion: 2,
+          rung: 'static-floor',
+          reason: 'native-runtime-unavailable',
+        },
+      }),
+      testFinished(0, 'failed'),
+      retryScheduled(0, 1, { maxAttempts: 2 }),
+      stepStarted(0, 0, 'read the total'),
+      envelope('remoteProgress', { remote: 'bs-chrome', message: 'queued, 3 ahead', testIndex: 0 }),
+    )
+
+    const line = lines()[0]
+    expect(lines()).toHaveLength(1)
+    expect(line?.tagName).toBe('P')
+    expect(line?.getAttribute('data-retry-line')).toBe('0')
+    expect(line?.getAttribute('role')).toBe('status')
+    expect(line?.getAttribute('aria-live')).toBe('polite')
+    expect(line?.className).toContain('text-amber-500')
+    expect(line?.querySelector('svg')).toBeNull()
+    const kinds = ['data-rung-banner', 'data-retry-line', 'data-remote-progress']
+    const nodes = strip()?.querySelectorAll(kinds.map((kind) => `[${kind}]`).join(', ')) ?? []
+    const order = [...nodes].map((node) => {
+      if (node.hasAttribute('data-rung-banner')) return 'rung'
+      return node.hasAttribute('data-retry-line') ? 'retry' : 'progress'
+    })
+    expect(order).toEqual(['rung', 'retry', 'progress'])
+  })
+
+  it('opens the strip for a retry line alone', async () => {
+    await mount()
+    await open()
+    await emit(runStarted([0]), testStarted(0, 'pay', 1), stepStarted(0, 0, 'read the total'))
+    expect(strip()).toBeNull()
+
+    await emit(testFinished(0, 'failed'), retryScheduled(0, 1, { maxAttempts: 2 }))
+    expect(strip()?.querySelectorAll('[data-retry-line]')).toHaveLength(1)
+  })
+
+  it("names the event's failed member, else the member, else the fallback, and never says the reason", async () => {
+    await mount()
+    await open()
+    await emit(
+      runStarted([0, 1]),
+      testStarted(0, '', 1),
+      testFinished(0, 'failed'),
+      retryScheduled(0, 1, { maxAttempts: 2, reason: LONG_REASON }),
+      testStarted(1, 'refund', 1),
+      testFinished(1, 'failed'),
+      retryScheduled(1, 1, { maxAttempts: 2, reason: LONG_REASON }),
+    )
+
+    expect(lineTexts()).toEqual([
+      '"test 1" failed. Running it again, attempt 2 of 2.',
+      '"refund" failed. Running it again, attempt 2 of 2.',
+    ])
+    for (const line of lines()) {
+      expect(line.textContent).not.toContain('Step 3/3')
+      expect(line.textContent).not.toContain('11.99')
+    }
+  })
+
+  it('lets a long test name wrap inside the strip', async () => {
+    const longName = `pay ${'with a card that has a very long description '.repeat(6)}`
+    await mount()
+    await open()
+    await emit(
+      runStarted([0]),
+      testStarted(0, longName, 1),
+      testFinished(0, 'failed'),
+      retryScheduled(0, 1, { maxAttempts: 2 }),
+    )
+
+    const line = lines()[0]
+    expect(line?.textContent).toContain(longName)
+    expect(line?.className).toContain('min-w-0')
+    expect(line?.className).toContain('break-words')
+    expect(strip()?.className).toContain('flex-wrap')
   })
 })

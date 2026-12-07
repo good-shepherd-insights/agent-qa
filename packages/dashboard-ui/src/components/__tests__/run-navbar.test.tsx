@@ -6,6 +6,7 @@ import { MemoryRouter } from "react-router"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { RunNavbar } from "@/components/run-detail/run-navbar"
+import { t } from "@/i18n"
 import { triggerRun } from "@/lib/api"
 import {
   TOKENS_NOT_MEASURED_LABEL,
@@ -14,6 +15,7 @@ import {
   usageCoverageLine,
   usageTotalsLine,
 } from "@/lib/run-detail-view"
+import { statusBadgeLook } from "@/lib/status"
 import { formatDuration } from "@/lib/utils"
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -619,5 +621,144 @@ describe("RunNavbar", () => {
       file: "suites/sample-basic.suite.yaml",
     })
     expect(readKeys).not.toContain("agent-qa.runner")
+  })
+})
+
+describe("the run's header counts every attempt", () => {
+  it("shows the pair of every attempt and the card's line without earlier attempts", () => {
+    const tokens = {
+      measuredSteps: 6,
+      unmeasuredSteps: 0,
+      promptTokens: 11200,
+      completionTokens: 1000,
+      totalTokens: 12200,
+    }
+    const lastAttemptTokens = {
+      measuredSteps: 3,
+      unmeasuredSteps: 0,
+      promptTokens: 5600,
+      completionTokens: 500,
+      totalTokens: 6100,
+    }
+    mount(
+      <RunNavbar
+        run={baseRun}
+        tokens={tokens}
+        lastAttemptTokens={lastAttemptTokens}
+        shortcutsOpen={false}
+        onToggleShortcuts={() => {}}
+      />,
+    )
+
+    const line = container.querySelector("[data-run-token-summary]") as HTMLElement | null
+    expect(visibleTextOf(line!)).toBe(tokenPairLine(tokens))
+    expect(container.querySelector('[data-usage-line="totals"]')?.textContent).toBe(
+      usageTotalsLine(tokens),
+    )
+    expect(container.querySelector('[data-usage-line="without-earlier"]')?.textContent).toBe(
+      "without earlier attempts: 6,100 total · 5,600 in · 500 out",
+    )
+  })
+})
+
+describe("the run's header says its result in one outcome badge", () => {
+  type Outcome = { flaky: boolean; infrastructure: boolean; hint: readonly string[] }
+
+  function header(status: string, outcome?: Outcome) {
+    mount(
+      <RunNavbar
+        run={{ ...baseRun, status }}
+        outcome={outcome}
+        shortcutsOpen={false}
+        onToggleShortcuts={() => {}}
+      />,
+    )
+    return container.querySelector<HTMLElement>("[data-verdict-badge]")!
+  }
+
+  function hintOf(badge: HTMLElement): string[] {
+    const hidden = badge.parentElement?.querySelector(":scope > [data-verdict-badge] ~ .sr-only")
+    return [...(hidden?.children ?? [])].map(sentence => sentence.textContent ?? "")
+  }
+
+  const flakyOne = {
+    flaky: true,
+    infrastructure: false,
+    hint: [t("runDetail.navbar.flakyHint", { count: 1 })],
+  }
+
+  it("reads Passed with the flaky icon at 14px for a run with a flaky test, and its hint", () => {
+    const badge = header("passed", flakyOne)
+
+    expect(badge.getAttribute("data-verdict-badge")).toBe("passed")
+    expect(visibleTextOf(badge)).toBe("Passed")
+    expect(badge.getAttribute("data-outcome-qualifier")).toBe("flaky")
+    expect(badge.firstElementChild?.tagName.toLowerCase()).toBe("svg")
+    expect(badge.getAttribute("tabindex")).toBe("0")
+    const classes = badge.className.split(/\s+/)
+    const sizes = ["text-sm", "font-medium", "px-2", "py-1", "rounded-sm", "[&>svg]:size-3.5"]
+    for (const cls of sizes) {
+      expect(classes).toContain(cls)
+    }
+    expect(hintOf(badge)).toEqual(["Flaky: 1 test failed, then passed on a retry"])
+    expect(headerRow().querySelectorAll('[data-slot="badge"]')).toHaveLength(1)
+  })
+
+  it("says how many tests were flaky in the plural", () => {
+    const badge = header("passed", {
+      ...flakyOne,
+      hint: [t("runDetail.navbar.flakyHint", { count: 2 })],
+    })
+
+    expect(hintOf(badge)).toEqual(["Flaky: 2 tests failed, then passed on a retry"])
+  })
+
+  it("reads a healed run Passed with the healed icon, or the flaky icon and both sentences", () => {
+    const healed = header("healed", { flaky: false, infrastructure: false, hint: [] })
+
+    expect(visibleTextOf(healed)).toBe("Passed")
+    expect(healed.getAttribute("data-outcome-qualifier")).toBe("healed")
+    expect(hintOf(healed)).toEqual([
+      "Healed: a cached or recorded path failed, and agent-qa repaired it",
+    ])
+
+    act(() => root.unmount())
+    container.remove()
+    const flaky = header("healed", flakyOne)
+
+    expect(flaky.getAttribute("data-outcome-qualifier")).toBe("flaky")
+    expect(hintOf(flaky)).toEqual([
+      "Flaky: 1 test failed, then passed on a retry",
+      "Healed: a cached or recorded path failed, and agent-qa repaired it",
+    ])
+  })
+
+  it("reads Failed with the infrastructure icon for a run the infrastructure ended", () => {
+    const badge = header("failed", {
+      flaky: false,
+      infrastructure: true,
+      hint: [t("runDetail.navbar.infrastructureHint", { count: 2 })],
+    })
+
+    expect(badge.getAttribute("data-verdict-badge")).toBe("failed")
+    expect(visibleTextOf(badge)).toBe("Failed")
+    expect(badge.getAttribute("data-outcome-qualifier")).toBe("infrastructure")
+    expect(hintOf(badge)).toEqual(["Infrastructure ended 2 tests"])
+  })
+
+  it("reads a plain run as its status, unfocusable, as before the read lands", () => {
+    const plain = header("failed", { flaky: false, infrastructure: false, hint: [] })
+    const look = statusBadgeLook("failed")
+
+    expect(plain.textContent).toBe(look.label)
+    expect(plain.hasAttribute("tabindex")).toBe(false)
+    expect(plain.hasAttribute("data-outcome-qualifier")).toBe(false)
+
+    act(() => root.unmount())
+    container.remove()
+    const unread = header("failed")
+
+    expect(unread.className).toBe(plain.className)
+    expect(unread.textContent).toBe(look.label)
   })
 })

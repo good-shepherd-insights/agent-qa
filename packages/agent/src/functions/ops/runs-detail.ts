@@ -6,9 +6,14 @@ import {
 } from '@vostride/agent-qa-schema'
 import type {
   MarkReceipt,
+  RunDetailMember,
   RunDetailMemberMark,
+  RunDetailEarlierAttempts,
   RunDetailProjection,
+  RunDetailRows,
   RunDetailStep,
+  RunDetailSubAction,
+  RunDetailUnit,
   RecordingEntry,
   RunId,
   RunTokenTotals,
@@ -89,6 +94,61 @@ export function projectRunModelSummary(steps: readonly RunDetailStep[]): RunMode
   }
 }
 
+// A unit is what is retried as one: consecutive members sharing a suite, or one member with none.
+// Only a unit that kept an earlier attempt is listed, with every attempt it kept, the last included.
+function projectRunDetailUnits(rows: RunDetailRows): RunDetailUnit[] {
+  const earlier = rows.earlierAttempts
+  if (earlier === undefined) return []
+  const groups: RunDetailMember[][] = []
+  for (const member of rows.members) {
+    const current = groups.at(-1)
+    const suiteId = current?.[0]?.suiteId
+    if (current !== undefined && suiteId !== undefined && member.suiteId === suiteId) {
+      current.push(member)
+    } else {
+      groups.push([member])
+    }
+  }
+  const retried = new Set([...earlier.members, ...earlier.steps].map(row => row.testIndex))
+
+  return groups.filter(group => group.some(member => retried.has(member.testIndex))).map((group) => {
+    const testIndexes = new Set(group.map(member => member.testIndex))
+    const lastOf = new Map(group.map(member => [member.testIndex, member.attempt ?? 0]))
+    const attempts = new Set([
+      ...lastOf.values(),
+      ...[...earlier.members, ...earlier.steps]
+        .filter(row => testIndexes.has(row.testIndex)).map(row => row.attempt),
+    ])
+    const first = group[0]!
+    const name = first.suiteId === undefined ? first.name : first.suiteName
+    return {
+      handle: first.testIndex,
+      ...(name === undefined ? {} : { name }),
+      testIndexes: [...testIndexes],
+      attempts: [...attempts].sort((a, b) => a - b).map((attempt) => {
+        const steps = [
+          ...rows.steps.filter(step => lastOf.get(step.testIndex) === attempt),
+          ...earlier.steps.filter(step => testIndexes.has(step.testIndex) && step.attempt === attempt),
+        ]
+        const durations = [
+          ...group.filter(member => member.attempt === attempt).map(member => member.attemptDurationMs),
+          ...earlier.members
+            .filter(member => testIndexes.has(member.testIndex) && member.attempt === attempt)
+            .map(member => member.durationMs),
+        ].filter((duration): duration is number => duration !== undefined)
+        const durationMs = durations.length === 0
+          ? undefined
+          : durations.reduce((sum, one) => sum + one, 0)
+        return {
+          attempt,
+          ...(durationMs === undefined ? {} : { durationMs }),
+          tokens: projectRunTokenTotals(steps),
+        }
+      }),
+    }
+  })
+}
+
 async function projectMemberRecording(
   recording: RecordingEntry | undefined,
   port: EvidenceBlobReaderPort | undefined,
@@ -100,6 +160,33 @@ async function projectMemberRecording(
   return ref?.present === false
     ? { state: 'absent', reason: 'unavailable', evidenceIncomplete: true }
     : recording
+}
+
+// Presence is optional enrichment; without a runtime root the key is omitted, meaning unknown.
+async function annotateSubAction<T extends RunDetailSubAction>(
+  subAction: T,
+  port: EvidenceBlobReaderPort | undefined,
+  runId: RunId,
+): Promise<T> {
+  const ariaEvidence: RunDetailSubAction['ariaEvidence'] = subAction.ariaEvidence === undefined
+    ? { kind: 'aria', state: 'absent', reason: 'unavailable' }
+    : subAction.ariaEvidence
+  const refs = subAction.artifactRefs
+  if (refs === undefined) return { ...subAction, ariaEvidence }
+  const artifactRefs = await annotatePresence(port, runId, refs)
+  return { ...subAction, artifactRefs, ariaEvidence }
+}
+
+// Only absent persisted fields gain a read-time state. Configuration and handoffs cannot
+// establish what was captured. ARIA stays on real children; a childless step gains none.
+function normalizeStepEvidence<T extends RunDetailStep>(step: T): T {
+  const evidence: RunDetailStep['evidence'] = step.evidence === undefined ? {
+    console: { kind: 'console', state: 'absent', reason: 'unavailable' },
+    network: { kind: 'network', state: 'absent', reason: 'unavailable' },
+    a11y: { kind: 'a11y', state: 'absent', reason: 'unavailable' },
+    variables: { kind: 'variables', state: 'absent', reason: 'unavailable' },
+  } : step.evidence
+  return { ...step, evidence }
 }
 
 export const runsDetailSpec: FunctionSpec<RunsDetailInput, RunDetailProjection> = {
@@ -170,37 +257,36 @@ export const runsDetailSpec: FunctionSpec<RunsDetailInput, RunDetailProjection> 
       recording: await projectMemberRecording(member.recording, deps.evidenceBlobs, input.runId),
     })))
 
-    // Presence is optional enrichment; without a runtime root the key is omitted, meaning unknown.
-    const subActions = await Promise.all(rows.subActions.map(async (subAction) => {
-      const ariaEvidence = subAction.ariaEvidence === undefined ? {
-        kind: 'aria' as const, state: 'absent' as const, reason: 'unavailable' as const,
-      } : subAction.ariaEvidence
-      const refs = subAction.artifactRefs
-      if (refs === undefined) return { ...subAction, ariaEvidence }
-      const artifactRefs = await annotatePresence(deps.evidenceBlobs, input.runId, refs)
-      return { ...subAction, artifactRefs, ariaEvidence }
-    }))
+    const annotate = <T extends RunDetailSubAction>(subAction: T) =>
+      annotateSubAction(subAction, deps.evidenceBlobs, input.runId)
+    const subActions = await Promise.all(rows.subActions.map(annotate))
+    const steps = rows.steps.map(normalizeStepEvidence)
 
-    // Only absent persisted fields gain a read-time state. Configuration and handoffs cannot
-    // establish what was captured. ARIA stays on real children; a childless step gains none.
-    const steps: RunDetailStep[] = rows.steps.map(step => ({
-      ...step,
-      evidence: step.evidence === undefined ? {
-        console: { kind: 'console', state: 'absent', reason: 'unavailable' },
-        network: { kind: 'network', state: 'absent', reason: 'unavailable' },
-        a11y: { kind: 'a11y', state: 'absent', reason: 'unavailable' },
-        variables: { kind: 'variables', state: 'absent', reason: 'unavailable' },
-      } : step.evidence,
-    }))
+    const earlier = rows.earlierAttempts
+    const earlierAttempts: RunDetailEarlierAttempts | undefined = earlier === undefined ? undefined : {
+      // An earlier member with no recording key keeps none.
+      members: await Promise.all(earlier.members.map(async member => member.recording === undefined
+        ? member
+        : {
+          ...member,
+          recording: await projectMemberRecording(member.recording, deps.evidenceBlobs, input.runId),
+        })),
+      steps: earlier.steps.map(normalizeStepEvidence),
+      subActions: await Promise.all(earlier.subActions.map(annotate)),
+    }
 
+    // Token totals count every attempt; every other fold reads the top level, the last attempts.
     const models = projectRunModelSummary(rows.steps)
+    const units = projectRunDetailUnits(rows)
     return {
       runId: rows.runId,
       members,
       steps,
       subActions,
-      tokens: projectRunTokenTotals(rows.steps),
+      ...(earlierAttempts === undefined ? {} : { earlierAttempts }),
+      tokens: projectRunTokenTotals([...rows.steps, ...rows.earlierAttempts?.steps ?? []]),
       ...(models === undefined ? {} : { models }),
+      ...(units.length === 0 ? {} : { units, lastAttemptTokens: projectRunTokenTotals(rows.steps) }),
     }
   },
 }

@@ -5,10 +5,11 @@ import type {
   MemberTestOutcome,
   PerTestOutcome,
   PostProcessingDisposition,
-  RecordingRef,
   RunCompletion,
   RunSession,
   RunStatus,
+  TestRetryScheduledPayload,
+  Verdict,
 } from '@vostride/agent-qa-schema'
 import {
   CURRENT_BUS_SCHEMA_VERSION,
@@ -22,10 +23,16 @@ import { mayStartAnotherAttempt } from './retry-rule.js'
 import { classifyRootCause } from './root-cause.js'
 import { createMemberEventSink, guardEmit } from './event-sink.js'
 import { assembleHandoff, assemblePerTestOutcome, skippedPerTestOutcome } from './handoff-assembly.js'
-import type { MemberEvidenceContext, PostVerdictOutcome, RunConfig, RunTimerPort } from './ports.js'
+import type {
+  MemberEventSink,
+  MemberEvidenceContext,
+  PostVerdictOutcome,
+  RunConfig,
+  RunTimerPort,
+} from './ports.js'
 import { POST_VERDICT_STEP_BUDGET_MS } from './ports.js'
 import type { RunMemberDescriptor } from './ports.js'
-import type { TestResult } from '../result.js'
+import type { EarlierAttempt, TestResult } from '../result.js'
 import { redactSecretValue } from '@vostride/agent-qa-ctrl'
 
 // Re-export the port contracts that `run-shell.test.ts` imports through `../shell.js`.
@@ -98,30 +105,37 @@ interface SettledMember {
   quarantined: boolean
 }
 
+// A member that did not run in the ended attempt has no result, so its retry event says skipped.
+function endedAttempt({ result, outcome }: SettledMember): TestRetryScheduledPayload['previous'] {
+  if (result === undefined) return { outcome }
+  return {
+    outcome,
+    durationMs: result.duration,
+    ...(result.recording !== undefined ? { recording: result.recording } : {}),
+    ...(result.infrastructure !== undefined ? { infrastructure: result.infrastructure } : {}),
+  }
+}
+
+// Detached, so a later attempt cannot change what an ended one kept; a skipped member has no result.
+function keptAttempt(attempt: number, { result, outcome }: SettledMember): EarlierAttempt {
+  if (result === undefined) return { attempt, outcome }
+  const { earlierAttempts: _earlier, ...ended } = result
+  return { attempt, outcome, result: structuredClone(ended) }
+}
+
 // A member's failed runs in its unit; it outlives a skip, so a skipped member keeps its hint.
 interface MemberFailureRecord {
-  first?: NonNullable<TestResult['firstFailedAttempt']>
   latestSummary?: string
 }
 
 function recordFailure(
   failures: Map<number, MemberFailureRecord>,
   i: number,
-  attempt: number,
   { result, outcome }: SettledMember,
 ): void {
   if (result === undefined || (outcome !== 'failed' && outcome !== 'timeout')) return
-  let first = failures.get(i)?.first
-  if (first === undefined && result.status === 'failed') {
-    // Detached as the member runner keeps a single test's, before another attempt can mutate it.
-    const { firstFailedAttempt: _nested, ...original } = result
-    first = { attempt, result: structuredClone(original) }
-  }
   const latestSummary = result.failureSummary || undefined
-  failures.set(i, {
-    ...(first !== undefined ? { first } : {}),
-    ...(latestSummary !== undefined ? { latestSummary } : {}),
-  })
+  failures.set(i, latestSummary !== undefined ? { latestSummary } : {})
 }
 
 // Consecutive members sharing a fail-fast group and a lane run, and run again, as one unit.
@@ -249,9 +263,11 @@ export function startRun(config: RunConfig): RunSession {
     const memberQuarantinedSlots: (boolean | undefined)[] = new Array<boolean | undefined>(
       memberCount,
     )
+    // Every ended attempt of a member whose unit ran again, held also for a member never run again.
+    const earlierAttemptSlots: (EarlierAttempt[] | undefined)[] = new Array<
+      EarlierAttempt[] | undefined
+    >(memberCount)
     const poisonedGroups = new Set<string>()
-    // The hash of each member's kept recording; equal bytes share one stored file.
-    const keptRecordings = new Map<number, string>()
 
     // Fail-fast poisoning stops new members from starting; members already in flight finish.
     const runMember = async (
@@ -265,38 +281,63 @@ export function startRun(config: RunConfig): RunSession {
       const quarantined = isMemberQuarantined(member, config.quarantined)
       const quarantineMarker = quarantined ? (true as const) : undefined
 
-      // Run cancelled: skip the rest without the executor, published like the fail-fast skip.
-      if (runController.signal.aborted) {
-        const skip = skippedPerTestOutcome(member, testIndex, quarantineMarker)
+      // Each failed earlier attempt is classed with this member's baseline; the last keeps its own.
+      const classifyEarlierAttempts = (
+        earlier: readonly EarlierAttempt[] | undefined,
+      ): Map<number, Verdict> => {
+        const causes = new Map<number, Verdict>()
+        for (const { attempt: ended, outcome, result } of earlier ?? []) {
+          if (result === undefined || (outcome !== 'failed' && outcome !== 'timeout')) continue
+          const cause = classifyRootCause({
+            result,
+            outcome,
+            testIndex,
+            ...(member.baselineProbe === undefined ? {} : { baselineProbe: member.baselineProbe }),
+            mask,
+          })
+          if (cause !== undefined) causes.set(ended, cause)
+        }
+        return causes
+      }
+
+      // A skipped member has no testStarted, so its testFinished names it and places it in its suite.
+      const publishSkipped = (): SettledMember => {
+        const earlier = earlierAttemptSlots[i]
+        const skip = skippedPerTestOutcome(member, testIndex, quarantineMarker, earlier, {
+          scope: config.scope,
+          buildOrdinal: config.buildOrdinal,
+          mask,
+          attemptRootCauses: classifyEarlierAttempts(earlier),
+        })
         outcomeSlots[i] = skip
         memberOutcomeSlots[i] = 'skipped'
         memberQuarantinedSlots[i] = quarantined
         bus.publish('testFinished', projectTestFinished(skip, mask, {
+          attempt,
           recording: { state: 'absent', reason: 'not-captured' },
           name: member.name,
           filePath: member.filePath,
+          suiteId: member.suiteId,
+          suiteName: member.suiteName,
+          suiteIndex: member.suiteIndex,
+          suiteTotal: member.suiteTotal,
         }))
         return { outcome: 'skipped', quarantined }
       }
 
+      // Run cancelled: skip the rest without the executor, published like the fail-fast skip.
+      if (runController.signal.aborted) return publishSkipped()
+
       // A poisoned same-group predecessor skips this member; the executor is never invoked.
       if (member.failFastGroup !== undefined && poisonedGroups.has(member.failFastGroup)) {
-        const skip = skippedPerTestOutcome(member, testIndex, quarantineMarker)
-        outcomeSlots[i] = skip
-        memberOutcomeSlots[i] = 'skipped'
-        memberQuarantinedSlots[i] = quarantined
-        bus.publish('testFinished', projectTestFinished(skip, mask, {
-          recording: { state: 'absent', reason: 'not-captured' },
-          name: member.name,
-          filePath: member.filePath,
-        }))
-        return { outcome: 'skipped', quarantined }
+        return publishSkipped()
       }
 
       // Descriptor fields are structural identity and unmasked; `stepTexts` is authored, so masked.
       bus.publish('testStarted', {
         testId: member.testId,
         testIndex,
+        attempt,
         name,
         ...(member.filePath !== undefined ? { filePath: member.filePath } : {}),
         ...(member.suiteId !== undefined ? { suiteId: member.suiteId } : {}),
@@ -313,7 +354,18 @@ export function startRun(config: RunConfig): RunSession {
       if (runController.signal.aborted) memberController.abort()
       else runController.signal.addEventListener('abort', onRunAbort, { once: true })
 
-      const events = createMemberEventSink({ bus, mask, testIndex })
+      // A test's own retry events move the attempt its later events and its testFinished carry.
+      const sink = createMemberEventSink({ bus, mask, testIndex, attempt })
+      let memberAttempt = attempt
+      let memberAttemptStartedAt = 0
+      const events: MemberEventSink = {
+        ...sink,
+        testRetryScheduled(input) {
+          memberAttempt = input.attempt
+          memberAttemptStartedAt = performance.now()
+          sink.testRetryScheduled(input)
+        },
+      }
       let evidenceContext: MemberEvidenceContext | undefined
 
       // Race the executor against member abort, or an executor ignoring its signal hangs `done`.
@@ -337,11 +389,13 @@ export function startRun(config: RunConfig): RunSession {
           registerLiveStream(capability, fallback) {
             liveStreams.register(testIndex, capability, fallback)
           },
-          attempt,
           warn(code, message) {
             guardEmit(bus, () => {
               bus.publish('runWarning', { code, message: mask(message) })
             })
+          },
+          keepEarlierAttempt(entry) {
+            (earlierAttemptSlots[i] ??= []).push(entry)
           },
           ...(failure !== undefined
             ? {
@@ -408,15 +462,23 @@ export function startRun(config: RunConfig): RunSession {
         }
       }
 
-      // Only a member that failed earlier in its unit is a re-run, so only it can be classed flaky.
-      if (failure !== undefined) {
+      // A result its own loop did not return gets its attempt, its total and that attempt's time.
+      if (memberAttempt > attempt && result.retryCount === undefined) {
+        const endedAt = performance.now()
         result = {
           ...result,
-          retryCount: attempt,
-          ...(result.firstFailedAttempt === undefined && failure.first !== undefined
-            ? { firstFailedAttempt: failure.first }
-            : {}),
+          retryCount: memberAttempt,
+          duration: endedAt - memberStartedAt,
+          lastAttemptDuration: endedAt - memberAttemptStartedAt,
         }
+      }
+      // Only a member that failed earlier in its unit is a re-run, so only it can be classed flaky.
+      if (failure !== undefined) {
+        result = { ...result, retryCount: attempt }
+      }
+      const earlier = earlierAttemptSlots[i]
+      if (earlier !== undefined && earlier.length > 0) {
+        result = { ...result, earlierAttempts: [...earlier] }
       }
 
       // Every arm converges here, so the handle withdraws its declaration once the race settles.
@@ -442,26 +504,6 @@ export function startRun(config: RunConfig): RunSession {
         mask,
       })
 
-      // Classify the original evidence with this member's baseline; the final retry keeps its own.
-      const firstFailure = result.firstFailedAttempt
-      const originalOutcome = firstFailure === undefined
-        ? undefined
-        : deriveMemberOutcome(firstFailure.result)
-      const origin = firstFailure !== undefined &&
-        (originalOutcome === 'failed' || originalOutcome === 'timeout')
-        ? {
-            runId: config.runId,
-            outcome: originalOutcome,
-            rootCause: classifyRootCause({
-              result: firstFailure.result,
-              outcome: originalOutcome,
-              testIndex,
-              ...(member.baselineProbe === undefined ? {} : { baselineProbe: member.baselineProbe }),
-              mask,
-            }),
-          }
-        : undefined
-
       const perTest = assemblePerTestOutcome(
         member,
         result,
@@ -475,18 +517,18 @@ export function startRun(config: RunConfig): RunSession {
           ...(quarantineMarker !== undefined ? { quarantined: quarantineMarker } : {}),
         },
         rootCause,
-        origin,
+        { runId: config.runId, attemptRootCauses: classifyEarlierAttempts(result.earlierAttempts) },
       )
       outcomeSlots[i] = perTest
       memberOutcomeSlots[i] = outcome
       memberQuarantinedSlots[i] = quarantined
-      if (result.recording?.state === 'present') keptRecordings.set(i, result.recording.ref.sha)
-      else keptRecordings.delete(i)
       // Enrich testFinished from the TestResult; the projection masks failureSummary.
       bus.publish(
         'testFinished',
         projectTestFinished(perTest, mask, {
+          attempt: memberAttempt,
           durationMs: result.duration,
+          attemptDurationMs: result.lastAttemptDuration,
           failureSummary: result.failureSummary,
           retryCount: result.retryCount,
           ...(result.recording !== undefined ? { recording: result.recording } : {}),
@@ -496,34 +538,9 @@ export function startRun(config: RunConfig): RunSession {
       return { result, outcome, quarantined }
     }
 
-    // An abandoned attempt's saved videos go, except a file another kept member still names.
-    const removeAbandonedRecordings = (
-      indices: readonly number[],
-      settled: readonly SettledMember[],
-    ): void => {
-      const abandoned = new Map<string, RecordingRef>()
-      for (const { result } of settled) {
-        if (result?.recording?.state === 'present') {
-          abandoned.set(result.recording.ref.sha, result.recording.ref)
-        }
-      }
-      for (const i of indices) keptRecordings.delete(i)
-      const named = new Set(keptRecordings.values())
-      for (const [sha, ref] of abandoned) {
-        if (named.has(sha)) continue
-        try {
-          ports.evidenceArtifacts?.removeRecording?.(ref)
-        } catch (error) {
-          bus.publish('runWarning', {
-            code: 'recording-remove-failed',
-            message: mask(error instanceof Error ? error.message : String(error)),
-          })
-        }
-      }
-    }
-
     // Runs the unit's members in index order, and runs them all again while the rule allows it.
-    // Each run of a member overwrites its own slots, so the slots keep the last attempt's values.
+    // Each run of a member overwrites its own slots, so the slots keep the last attempt's values;
+    // the attempts before it are kept in its earlier-attempt slot.
     const runUnit = async (unit: MemberUnit): Promise<void> => {
       const group = unit.group
       const groupAttempts = config.groupAttempts
@@ -537,7 +554,7 @@ export function startRun(config: RunConfig): RunSession {
         for (const i of unit.indices) {
           const member = await runMember(i, attempt, failures.get(i))
           settled.push(member)
-          if (maxRetries > 0) recordFailure(failures, i, attempt, member)
+          if (maxRetries > 0) recordFailure(failures, i, member)
         }
         if (group === undefined || groupAttempts === undefined) return
         if (
@@ -552,7 +569,7 @@ export function startRun(config: RunConfig): RunSession {
         }
         const next = attempt + 1
         try {
-          await groupAttempts.restart(group, { attempt: next })
+          await groupAttempts.restart(group)
         } catch (error) {
           bus.publish('runWarning', {
             code: 'group-restart-failed',
@@ -563,7 +580,10 @@ export function startRun(config: RunConfig): RunSession {
         // A cancel that landed while the restart ran ends the unit before any retry is announced.
         if (runController.signal.aborted) return
         poisonedGroups.delete(group)
-        removeAbandonedRecordings(unit.indices, settled)
+        for (const [n, i] of unit.indices.entries()) {
+          const ended = settled[n]
+          if (ended !== undefined) (earlierAttemptSlots[i] ??= []).push(keptAttempt(attempt, ended))
+        }
         const failedAt = settled.findIndex(
           ({ outcome, quarantined }) =>
             (outcome === 'failed' || outcome === 'timeout') && !quarantined,
@@ -571,10 +591,11 @@ export function startRun(config: RunConfig): RunSession {
         const failedIndex = unit.indices[failedAt]
         const failedMember = failedIndex === undefined ? undefined : config.members[failedIndex]
         const failure = settled[failedAt]?.result?.failureSummary
-        for (const i of unit.indices) {
+        for (const [n, i] of unit.indices.entries()) {
           const member = config.members[i]
           const testIndex = memberHandleIndex(member, i)
-          // The member's sink masks the reason and the failed member's name.
+          const ended = settled[n]
+          // The member's sink masks the reason, the failed member's name and the ended attempt.
           createMemberEventSink({ bus, mask, testIndex }).testRetryScheduled({
             testId: member.testId,
             testIndex,
@@ -587,6 +608,7 @@ export function startRun(config: RunConfig): RunSession {
                   failedTestName: failedMember.name,
                 }
               : {}),
+            ...(ended !== undefined ? { previous: endedAttempt(ended) } : {}),
           })
         }
       }

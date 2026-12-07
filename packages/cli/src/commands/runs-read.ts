@@ -27,6 +27,7 @@ import type {
   RunOverviewLearned,
   RunOverviewProjection,
   RunOverviewStep,
+  RunOverviewTest,
   RunSummary,
   RunsArtifactResult,
   RunsEvidenceResult,
@@ -231,6 +232,16 @@ function curationWord(curation: Pick<RunOverviewLearned['curation'], 'status' | 
     : `skipped (${POST_PROCESSING_SKIP_REASON_WORDS[curation.skipped.reason]})`
 }
 
+function foldLines(text: string): string {
+  return text.replace(/\s*[\r\n]+\s*/g, ' ')
+}
+
+function recordingLineOf(recording: RunOverviewTest['recording']): string | undefined {
+  if (recording.state !== 'present') return undefined
+  return `recording ${recording.address.sha} · ${recording.contentType}`
+    + ` · ${String(recording.byteLength)} bytes`
+}
+
 export function renderRunOverview(overview: RunOverviewProjection): string {
   const runId = overview.runId
   const target = overview.recordedTargets.status === 'recorded' && overview.recordedTargets.names.length > 0
@@ -246,11 +257,21 @@ export function renderRunOverview(overview: RunOverviewProjection): string {
     lines.push('', `Test ${String(test.testIndex)} · ${test.testId} · ${test.name.text} · ${test.outcome}`
       + (infrastructure === undefined ? '' : ` · infrastructure: ${infrastructure.cause}`))
     if (infrastructure !== undefined) {
-      lines.push(`  ${infrastructure.message.replace(/\s*[\r\n]+\s*/g, ' ')}`)
+      lines.push(`  ${foldLines(infrastructure.message)}`)
     }
-    if (test.recording.state === 'present') {
-      lines.push(`  recording ${test.recording.address.sha} · ${test.recording.contentType}`
-        + ` · ${String(test.recording.byteLength)} bytes`)
+    const recordingLine = recordingLineOf(test.recording)
+    if (recordingLine !== undefined) lines.push(`  ${recordingLine}`)
+    // JSON numbers attempts from 0; a person reads the first as attempt 1.
+    for (const entry of test.attempts ?? []) {
+      lines.push(`  attempt ${String(entry.attempt + 1)} · ${entry.outcome}`
+        + (entry.infrastructure === undefined ? '' : ` · infrastructure: ${entry.infrastructure.cause}`))
+      if (entry.infrastructure !== undefined) lines.push(`    ${foldLines(entry.infrastructure.message)}`)
+      if (entry.failedStep !== undefined) {
+        lines.push(`    step ${String(entry.failedStep.stepIndex)}: ${foldLines(entry.failedStep.text.text)}`)
+      }
+      if (entry.failureSummary !== undefined) lines.push(`    ${foldLines(entry.failureSummary.text)}`)
+      const entryRecording = recordingLineOf(entry.recording)
+      if (entryRecording !== undefined) lines.push(`    ${entryRecording}`)
     }
     for (const step of test.steps) {
       lines.push(`  step ${String(step.stepIndex)} · ${step.label?.text ?? '(no label)'} · ${step.status ?? 'no status'}`)
@@ -346,6 +367,7 @@ export function renderEvidenceDocument(result: RunsEvidenceResult): string {
   const where = `${address.kind} evidence · run ${String(address.runId)} · test ${String(address.testIndex)}`
     + ` · step ${String(address.stepIndex)}`
     + `${address.subActionIndex === undefined ? '' : ` · sub-action ${String(address.subActionIndex)}`}`
+    + `${address.attempt === undefined ? '' : ` · attempt ${String(address.attempt + 1)}`}`
   if (result.outcome === 'read-error') return `${where} · read error (${result.code})`
   if (result.outcome === 'absent') {
     return `${where} · absent (${result.evidence.reason})${result.evidence.evidenceIncomplete === true ? ' · evidence incomplete' : ''}`
@@ -368,6 +390,7 @@ interface EvidenceOptions {
   test?: number
   step?: number
   subAction?: number
+  attempt?: string
   kind?: EvidenceKind
   screenshot?: string
   out?: string
@@ -377,12 +400,23 @@ interface EvidenceOptions {
 }
 
 type EvidenceRequest =
-  | { mode: 'document'; input: { testIndex: number; stepIndex: number; subActionIndex?: number; kind: EvidenceKind } }
+  | { mode: 'document'; input: {
+    testIndex: number; stepIndex: number; subActionIndex?: number; attempt?: number; kind: EvidenceKind
+  } }
   | { mode: 'artifact'; sha: string; out: string; range?: { start: number; end: number } }
+
+// A person reads attempts from 1; the read takes them from 0.
+function zeroBasedAttempt(value: string): number {
+  const attempt = /^[1-9][0-9]*$/.test(value) ? Number(value) : Number.NaN
+  if (!Number.isSafeInteger(attempt)) {
+    throw new RunReadUsageError(`--attempt takes a whole number from 1, not ${JSON.stringify(value)}: the first attempt is 1`)
+  }
+  return attempt - 1
+}
 
 function evidenceRequest(options: EvidenceOptions): EvidenceRequest {
   const document = options.test !== undefined || options.step !== undefined || options.subAction !== undefined
-    || options.kind !== undefined
+    || options.attempt !== undefined || options.kind !== undefined
   const artifact = options.screenshot !== undefined || options.out !== undefined
     || options.rangeStart !== undefined || options.rangeEnd !== undefined
   if (document && artifact) {
@@ -400,9 +434,11 @@ function evidenceRequest(options: EvidenceOptions): EvidenceRequest {
     if (options.subAction !== undefined && options.kind !== 'aria') {
       throw new RunReadUsageError('--sub-action addresses ARIA evidence only; use it with --kind aria')
     }
+    const attempt = options.attempt === undefined ? undefined : zeroBasedAttempt(options.attempt)
     return { mode: 'document', input: {
       testIndex: options.test!, stepIndex: options.step!, kind: options.kind!,
       ...(options.subAction === undefined ? {} : { subActionIndex: options.subAction }),
+      ...(attempt === undefined ? {} : { attempt }),
     } }
   }
   if (options.screenshot === undefined) throw new RunReadUsageError('--out needs --screenshot <sha> from agent-qa runs overview')
@@ -478,6 +514,7 @@ export function registerRunReadCommands(command: Command): void {
     .option('--test <n>', 'zero-based test index, from runs overview', parseIndex)
     .option('--step <n>', 'zero-based step index, from runs overview', parseIndex)
     .option('--sub-action <n>', 'zero-based sub-action index, for --kind aria', parseIndex)
+    .option('--attempt <n>', 'the attempt to read, the first being 1; without it, the last attempt')
     .addOption(new Option('--kind <kind>', 'the evidence document to read').choices([...EVIDENCE_KINDS]))
     .option('--screenshot <sha>', 'export the artifact with this sha from runs overview (a screenshot or a recording)')
     .option('--out <file>', 'the new file to write the artifact to; an existing path is never overwritten')

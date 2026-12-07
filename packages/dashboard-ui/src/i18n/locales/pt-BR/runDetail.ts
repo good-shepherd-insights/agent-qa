@@ -24,7 +24,6 @@ export default {
   'runDetail.usage.respondedSteps_other': 'respondeu como {{model}} × {{count}} etapas',
   'runDetail.member.didNotRun': 'não executado',
   'runDetail.member.fallbackName': 'Teste {{number}}',
-  'runDetail.member.reran': 'executado novamente após falha ×{{times}}',
   'runDetail.evidence.incomplete': 'evidências incompletas',
   'runDetail.screenState.unchanged': 'estado inalterado',
   'runDetail.screenState.changed': 'estado alterado',
@@ -288,4 +287,31 @@ export default {
   'runDetail.steps.allCached': 'Todas as ações em cache',
   'runDetail.steps.cachedAction': 'Ação em cache',
   'runDetail.steps.inlinePhase': 'pré',
+  'runDetail.attempts.label': 'Tentativas',
+  'runDetail.attempts.labelFor': 'Tentativas de {{name}}',
+  'runDetail.attempts.item': 'Tentativa {{number}}',
+  'runDetail.attempts.latest': 'Mais recente',
+  'runDetail.attempts.showing': 'Mostrando a tentativa {{number}}',
+  'runDetail.attempts.showingFor': 'Mostrando a tentativa {{number}} de {{name}}',
+  'runDetail.attempts.notKept':
+    'Esta execução teve novas tentativas. As tentativas anteriores não foram mantidas, então só a última tentativa é mostrada.',
+  'runDetail.member.failedInAttempt_one':
+    'Instável: com falha na tentativa {{attempts}}, depois aprovado',
+  'runDetail.member.failedInAttempt_other':
+    'Instável: com falha nas tentativas {{attempts}}, depois aprovado',
+  'runDetail.member.passedAfterRetry': 'Instável: aprovado após uma nova tentativa',
+  'runDetail.navbar.flakyHint_one':
+    'Instável: {{count}} teste falhou e depois foi aprovado em uma nova tentativa',
+  'runDetail.navbar.flakyHint_other':
+    'Instável: {{count}} testes falharam e depois foram aprovados em uma nova tentativa',
+  'runDetail.navbar.infrastructureHint_one': 'Infraestrutura: encerrou {{count}} teste',
+  'runDetail.navbar.infrastructureHint_other': 'Infraestrutura: encerrou {{count}} testes',
+  'runDetail.infrastructure.cause.remoteRefused': 'Infraestrutura: o remoto recusou a sessão.',
+  'runDetail.infrastructure.cause.sessionUnavailable':
+    'Infraestrutura: não foi possível iniciar nenhuma sessão de navegador ou de dispositivo.',
+  'runDetail.infrastructure.cause.sessionDisconnected':
+    'Infraestrutura: a sessão do navegador ou do dispositivo caiu.',
+  'runDetail.infrastructure.cause.other': 'A infraestrutura encerrou este teste ({{cause}}).',
+  'runDetail.usage.withoutEarlierAttempts':
+    'sem as tentativas anteriores: {{total}} no total · {{prompt}} de entrada · {{completion}} de saída',
 } satisfies Translation<typeof en>

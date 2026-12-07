@@ -24,7 +24,6 @@ export default {
   'runDetail.usage.respondedSteps_other': 'a répondu en tant que {{model}} × {{count}} étapes',
   'runDetail.member.didNotRun': 'non exécuté',
   'runDetail.member.fallbackName': 'Test {{number}}',
-  'runDetail.member.reran': 'relancé après échec ×{{times}}',
   'runDetail.evidence.incomplete': 'preuves incomplètes',
   'runDetail.screenState.unchanged': 'état inchangé',
   'runDetail.screenState.changed': 'état modifié',
@@ -290,4 +289,32 @@ export default {
   'runDetail.steps.allCached': 'Toutes les actions en cache',
   'runDetail.steps.cachedAction': 'Action en cache',
   'runDetail.steps.inlinePhase': 'pré',
+  'runDetail.attempts.label': 'Tentatives',
+  'runDetail.attempts.labelFor': 'Tentatives de {{name}}',
+  'runDetail.attempts.item': 'Tentative {{number}}',
+  'runDetail.attempts.latest': 'Dernière',
+  'runDetail.attempts.showing': 'Tentative {{number}} affichée',
+  'runDetail.attempts.showingFor': 'Tentative {{number}} de {{name}} affichée',
+  'runDetail.attempts.notKept':
+    'Cette exécution a été relancée. Ses tentatives précédentes n’ont pas été conservées, seule la dernière tentative est donc affichée.',
+  'runDetail.member.failedInAttempt_one':
+    'Instable : échoué à la tentative {{attempts}}, puis réussi',
+  'runDetail.member.failedInAttempt_other':
+    'Instable : échoué aux tentatives {{attempts}}, puis réussi',
+  'runDetail.member.passedAfterRetry': 'Instable : réussi après une nouvelle tentative',
+  'runDetail.navbar.flakyHint_one':
+    'Instable : {{count}} test a échoué, puis réussi lors d’une nouvelle tentative',
+  'runDetail.navbar.flakyHint_other':
+    'Instable : {{count}} tests ont échoué, puis réussi lors d’une nouvelle tentative',
+  'runDetail.navbar.infrastructureHint_one': 'Infrastructure : a mis fin à {{count}} test',
+  'runDetail.navbar.infrastructureHint_other': 'Infrastructure : a mis fin à {{count}} tests',
+  'runDetail.infrastructure.cause.remoteRefused':
+    'Infrastructure : le service distant a refusé la session.',
+  'runDetail.infrastructure.cause.sessionUnavailable':
+    'Infrastructure : aucune session de navigateur ou d’appareil n’a pu être démarrée.',
+  'runDetail.infrastructure.cause.sessionDisconnected':
+    'Infrastructure : la session du navigateur ou de l’appareil a été interrompue.',
+  'runDetail.infrastructure.cause.other': 'L’infrastructure a mis fin à ce test ({{cause}}).',
+  'runDetail.usage.withoutEarlierAttempts':
+    'sans les tentatives précédentes : {{total}} au total · {{prompt}} en entrée · {{completion}} en sortie',
 } satisfies Translation<typeof en>

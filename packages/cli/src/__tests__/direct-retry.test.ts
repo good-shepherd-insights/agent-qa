@@ -128,6 +128,7 @@ interface RunOptions {
   // Registry entries that replace the default ones, such as an Android target.
   readonly registry?: Record<string, unknown>
   readonly hooks?: readonly HookDefinition[]
+  readonly allowFrameworkError?: boolean
 }
 
 function writeTest(fileName: string, { name, use, setup, teardown }: TestShape) {
@@ -197,9 +198,11 @@ async function runFiles(tests: readonly TestShape[], options: RunOptions = {}) {
     },
     onSession: session => produced.bindSession(session),
   })
+  let frameworkError: unknown
   try {
     await core.execute({})
-    expect(produced.takeFrameworkError()).toBeUndefined()
+    frameworkError = produced.takeFrameworkError()
+    if (options.allowFrameworkError !== true) expect(frameworkError).toBeUndefined()
   } finally {
     await produced.finalize?.()
   }
@@ -207,7 +210,7 @@ async function runFiles(tests: readonly TestShape[], options: RunOptions = {}) {
   produced.onMemberSnapshot?.((snapshot) => {
     places.push((snapshot.config?.runtime as { place?: unknown } | undefined)?.place)
   })
-  return { places }
+  return { places, frameworkError }
 }
 
 function remember(memory: WorkingMemoryPort | undefined, key: string) {
@@ -245,6 +248,27 @@ it('keeps the working memory of a test that passes on its first attempt and writ
   await runFiles([{ name: 'Passes', use: { retries: 1 } }])
   expect(boundary.results[0]).toMatchObject({ status: 'passed', retryCount: 0 })
   expect(flushedKeys()).toEqual([['coupon']])
+})
+
+it("writes each attempt's working memory to its own file, the first holding what the first attempt remembered", async () => {
+  let steps = 0
+  boundary.onStep = (_name, memory) => {
+    steps += 1
+    remember(memory, steps === 1 ? 'coupon' : 'basket')
+    return steps === 1 ? { success: false, error: 'first attempt fails' } : { success: true }
+  }
+  await runFiles([{ name: 'Retried', use: { retries: 1 } }])
+  const dir = join(root, '.agent-qa', 'artifacts')
+  const files = readdirSync(dir).filter(file => file.startsWith('working-memory-flush-')).sort()
+  expect(files.map(file => /^working-memory-flush-attempt-(\d+)-/u.exec(file)?.[1])).toEqual(['1', '2'])
+  const written = files.map(file => JSON.parse(readFileSync(join(dir, file), 'utf8')) as {
+    attempt: number
+    entries: Array<{ key: string }>
+  })
+  expect(written.map(({ attempt, entries }) => [attempt, entries.map(entry => entry.key)])).toEqual([
+    [0, ['coupon']],
+    [1, ['basket']],
+  ])
 })
 
 it('gives each of two test files run in one command its own working memory', async () => {
@@ -340,6 +364,51 @@ it("reopens a single Android test's app for its retry, and tells it the app's da
   expect(boundary.fresh).toHaveBeenCalledOnce()
   expect(boundary.handed.map(({ freshStart }) => freshStart)).toEqual(['app-reset'])
   expect(boundary.results[0]).toMatchObject({ status: 'passed', retryCount: 1 })
+})
+
+it('keeps the first attempt in the handoff of a test run on its own whose second attempt throws', async () => {
+  boundary.onStep = () => ({ success: false, error: 'first attempt fails' })
+  boundary.fresh.mockImplementation(async () => {
+    throw new Error('the fresh start broke')
+  })
+  const { frameworkError } = await runFiles([{ name: 'Retried', use: { retries: 1 } }], {
+    allowFrameworkError: true,
+  })
+  expect(frameworkError).toEqual(new Error('the fresh start broke'))
+  const runsDir = join(root, '.agent-qa', 'runs')
+  const handoffs = readdirSync(runsDir, { recursive: true, encoding: 'utf8' })
+    .filter(file => file.endsWith('handoff.json'))
+  expect(handoffs).toHaveLength(1)
+  const handoff = JSON.parse(readFileSync(join(runsDir, handoffs[0]!), 'utf8')) as {
+    tests: Array<{
+      outcome: string
+      isRerun?: boolean
+      rerunAttempt?: number
+      attempts?: Array<{ attempt: number; outcome: string; durationMs: number; steps?: unknown[] }>
+    }>
+  }
+  const [test] = handoff.tests
+  expect(test).toMatchObject({ outcome: 'failed', isRerun: true, rerunAttempt: 1 })
+  expect(test?.attempts?.map(({ attempt, outcome }) => ({ attempt, outcome }))).toEqual([
+    { attempt: 0, outcome: 'failed' },
+    { attempt: 1, outcome: 'failed' },
+  ])
+  expect(test?.attempts?.[0]?.steps).toHaveLength(1)
+  const eventsPath = join(runsDir, handoffs[0]!.replace(/handoff\.json$/u, 'events.jsonl'))
+  const events = readFileSync(eventsPath, 'utf8')
+    .split('\n')
+    .filter(line => line.trim() !== '')
+    .map(line => JSON.parse(line) as {
+      type?: string
+      payload?: { durationMs: number; attemptDurationMs?: number }
+    })
+  const finished = events.find(event => event.type === 'testFinished')?.payload
+  const total = finished!.durationMs
+  const [first, last] = test!.attempts!
+  expect(total).toBeGreaterThan(0)
+  expect(last!.durationMs).toBeLessThan(total)
+  expect(first!.durationMs + last!.durationMs).toBeLessThanOrEqual(total)
+  expect(finished?.attemptDurationMs).toBe(last!.durationMs)
 })
 
 it('starts no fresh attempt for a test with no retries', async () => {

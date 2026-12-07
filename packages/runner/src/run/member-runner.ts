@@ -3,7 +3,12 @@
 import type { LanguageModel } from 'ai'
 import type { StepModelScopeFactory, StepModelScopeKey } from './ports.js'
 import { computeToolSchemaDigest, RecordingEntrySchema } from '@vostride/agent-qa-schema'
-import type { DeclaredModelProfile, RecordingEntry, VideoMode } from '@vostride/agent-qa-schema'
+import type {
+  DeclaredModelProfile,
+  RecordingEntry,
+  TestRetryScheduledPayload,
+  VideoMode,
+} from '@vostride/agent-qa-schema'
 import type {
   Action,
   ActionResult,
@@ -13,7 +18,7 @@ import type {
   RuntimeAuthStateConfig,
 } from '@vostride/agent-qa-ctrl/adapter'
 import type { AccessibilityViolation } from '@vostride/agent-qa-ctrl/adapter'
-import type { StepResult, TestResult } from '../result.js'
+import type { EarlierAttempt, StepResult, TestResult } from '../result.js'
 import type {
   CarriedArtifacts,
   EvidenceArtifactStorePort,
@@ -231,6 +236,7 @@ export interface MemberRunConfig {
   beginAttempt?: (attempt: number) => Promise<AttemptStart>
   // Runs after every attempt that began, once its video is settled; a throw is ignored.
   endAttempt?: (attempt: number, result: TestResult) => Promise<void>
+  keepEarlierAttempt?: (entry: EarlierAttempt) => void
   plannerConfig?: PlannerConfig
   logger?: LoopLogger
   logCapture?: { console?: boolean; network?: boolean }
@@ -1107,7 +1113,8 @@ async function runMemberAttempt(
   } }
 }
 
-// Attempts run inside the member; only the final attempt's TestResult leaves, with `retryCount`.
+// Attempts run inside the member; the final attempt's TestResult leaves, with `retryCount` and the
+// attempts before it.
 export async function runMemberTest(
   member: MemberTest,
   config: MemberRunConfig,
@@ -1129,8 +1136,9 @@ export async function runMemberTest(
   // The rule alone ends the loop, so a count it cannot compare reads as no retry.
   const retries = config.retries ?? 0
   const maxRetries = Number.isFinite(retries) && retries > 0 ? Math.floor(retries) : 0
-  let firstFailedAttempt: TestResult['firstFailedAttempt']
+  const earlierAttempts: EarlierAttempt[] = []
   let previousFailureSummary: string | undefined
+  let previous: TestRetryScheduledPayload['previous']
 
   for (let attempt = 0; ; attempt++) {
     if (attempt > 0) {
@@ -1140,6 +1148,7 @@ export async function runMemberTest(
         attempt,
         maxAttempts: maxRetries + 1,
         ...(previousFailureSummary !== undefined ? { reason: previousFailureSummary } : {}),
+        ...(previous !== undefined ? { previous } : {}),
       })
     }
     const rerunContext: RerunContext | undefined =
@@ -1170,10 +1179,10 @@ export async function runMemberTest(
       members: [{ result, outcome, quarantined: false }],
     })
     const willRetry = mayRetry()
-    // A healed test's status is passed, so on-failure reads the derived outcome.
-    const plainPass = outcome === 'passed'
+    // Each attempt's video is judged on that attempt alone. A healed test's status is passed, so
+    // on-failure reads the derived outcome.
     const entry = settleMemberRecording(recording, config,
-      willRetry || (config.video === 'on-failure' && plainPass))
+      config.video === 'on-failure' && outcome === 'passed')
     if (config.endAttempt) {
       try {
         await config.endAttempt(attempt, result)
@@ -1184,15 +1193,26 @@ export async function runMemberTest(
     if (!willRetry || !mayRetry()) {
       return {
         ...result, recording: entry, duration: performance.now() - startTime, retryCount: attempt,
-        ...(firstFailedAttempt !== undefined ? { firstFailedAttempt } : {}),
+        ...(earlierAttempts.length > 0
+          ? { earlierAttempts, lastAttemptDuration: result.duration }
+          : {}),
       }
     }
 
-    if (firstFailedAttempt === undefined && result.status === 'failed') {
-      // Detach before another attempt can mutate evidence; only one attempt is retained.
-      const { firstFailedAttempt: _nested, ...original } = result
-      firstFailedAttempt = { attempt, result: structuredClone(original) }
+    // Detached, so a later attempt cannot change what this one kept.
+    const { earlierAttempts: _earlier, ...ended } = result
+    const kept: EarlierAttempt = {
+      attempt, outcome, result: structuredClone({ ...ended, recording: entry }),
     }
+    earlierAttempts.push(kept)
+    config.keepEarlierAttempt?.(kept)
+
     previousFailureSummary = result.failureSummary || undefined
+    previous = {
+      outcome,
+      durationMs: result.duration,
+      recording: entry,
+      ...(result.infrastructure !== undefined ? { infrastructure: result.infrastructure } : {}),
+    }
   }
 }

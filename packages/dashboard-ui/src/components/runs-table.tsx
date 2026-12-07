@@ -25,6 +25,7 @@ import {
 import { ArrowUpDown, ChevronDown, ChevronRight, Plus, SlidersHorizontal, Trash } from "lucide-react"
 
 import { ElapsedTimer } from "@/components/elapsed-timer"
+import { OutcomeBadge } from "@/components/outcome-badge"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -61,7 +62,7 @@ import {
   type AttributeValueSuggestion,
   type RunRow,
 } from "@/lib/api"
-import { getRunStatusDescriptor, getStatusBadgeClassName, runStatusClass } from "@/lib/status"
+import { normalizeRunStatus, outcomeBadgeLook, runStatusClass } from "@/lib/status"
 import { cn, formatDate, formatDateShort, formatDuration } from "@/lib/utils"
 
 export type SuiteRunRow = RunRow & { tests?: RunRow[] }
@@ -428,13 +429,43 @@ function AttributeFilterControl({
   )
 }
 
-function StatusBadge({ status }: { status: string }) {
-  const descriptor = getRunStatusDescriptor(status)
+// The tabs and filters read the run's own status; the badge only draws it.
+function RunOutcomeBadge({
+  status,
+  flakyTests,
+  focusable,
+}: {
+  status: string
+  flakyTests: number
+  focusable: boolean
+}) {
+  const { t } = useTranslation()
+  const normalized = normalizeRunStatus(status)
+  const word = normalized === "unknown" ? status : normalized
+  const flaky = flakyTests > 0
+  // Only a badge with an icon is a tooltip trigger, so only it takes the row's tab stop.
+  const { qualifier } = outcomeBadgeLook(word, { flaky })
   return (
-    <Badge className={getStatusBadgeClassName(descriptor.tone)}>
-      {descriptor.label}
-    </Badge>
+    <OutcomeBadge
+      status={word}
+      flaky={flaky}
+      hint={flaky ? [t("runs.table.flakyHint", { count: flakyTests })] : []}
+      side="top"
+      {...(qualifier ? { tabIndex: focusable ? 0 : -1, onKeyDown: stopRowKeys } : {})}
+    />
   )
+}
+
+// A child row names no member handle, so it finds its member by test id, else by file, and only
+// when exactly one member matches.
+function childIsFlaky(parent: RunRow, child: RunRow): boolean {
+  const members = parent.members ?? []
+  const matches = child.testId
+    ? members.filter((member) => member.testId === child.testId)
+    : child.filePath
+      ? members.filter((member) => member.filePath === child.filePath)
+      : []
+  return matches.length === 1 && matches[0]?.flaky === true
 }
 
 const runsTableFeatures = tableFeatures({
@@ -945,8 +976,12 @@ export function RunsTable({
                         )}
 
                         <TableCell className={getCellClassName("status", false)}>
-                          <div className="flex items-center gap-2">
-                            <StatusBadge status={run.status} />
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                            <RunOutcomeBadge
+                              status={run.status}
+                              flakyTests={run.flakyTests ?? 0}
+                              focusable={rowIsActive}
+                            />
                             {isSuite && childTests.length > 0 && (
                               <span className="text-[11px] text-muted-foreground/80 tabular-nums">
                                 {passedCount}/{childTests.length}
@@ -1048,7 +1083,13 @@ export function RunsTable({
                             )}
 
                             <TableCell className={getCellClassName("status", true)}>
-                              <StatusBadge status={child.status} />
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                <RunOutcomeBadge
+                                  status={child.status}
+                                  flakyTests={childIsFlaky(run, child) ? 1 : 0}
+                                  focusable={childIsActive}
+                                />
+                              </div>
                             </TableCell>
 
                             <TableCell className={getCellClassName("name", true)}>

@@ -4,7 +4,7 @@ import type { LanguageModel } from 'ai'
 import { makeScreenState } from '@vostride/agent-qa-ctrl/testing'
 import type { PlatformAdapter } from '@vostride/agent-qa-ctrl/adapter'
 import type { TestRetryScheduledPayload } from '@vostride/agent-qa-schema'
-import type { StepResult, TestResult } from '../../result.js'
+import type { EarlierAttempt, StepResult, TestResult } from '../../result.js'
 import type { EvidenceArtifactStorePort, LoopPorts } from '../../loop/ports.js'
 import type { StepContext, VariableExtractor } from '../../loop/types.js'
 import type { HookExecutorPort } from '../ports.js'
@@ -215,7 +215,7 @@ describe('runMemberTest — retry loop', () => {
   it('fails twice then passes: two testRetryScheduled, ONE final result, retryCount=2', async () => {
     const sink = makeSink()
     const rec = recordingExecuteStep((call) =>
-      call < 2 ? stepResult({ status: 'failed', error: 'boom' }) : stepResult({ status: 'passed' }),
+      call < 2 ? stepResult({ status: 'failed', error: `boom ${call}` }) : stepResult({ status: 'passed' }),
     )
     const result = await runMemberTest(
       member({ steps: ['Click OK'] }),
@@ -228,18 +228,198 @@ describe('runMemberTest — retry loop', () => {
     expect(sink.testRetryScheduled[1].reason).toContain('boom')
     // Three attempts ran the single step once each.
     expect(rec.instructions).toHaveLength(3)
+    expect(result.earlierAttempts?.map(a => [a.attempt, a.outcome, a.result?.steps[0].error]))
+      .toEqual([[0, 'failed', 'boom 0'], [1, 'failed', 'boom 1']])
+    expect(result.steps.map(s => s.status)).toEqual(['passed'])
   })
 
   it('exhausts retries and returns the final failed result with retryCount=maxRetries', async () => {
     const sink = makeSink()
-    const rec = recordingExecuteStep([stepResult({ status: 'failed', error: 'nope' })])
+    const rec = recordingExecuteStep((call) => stepResult({ status: 'failed', error: `nope ${call}` }))
     const result = await runMemberTest(
       member({ steps: ['Click OK'] }),
-      baseConfig({ retries: 1, sink: sink.sink, executeStep: rec.fn }),
+      baseConfig({ retries: 2, sink: sink.sink, executeStep: rec.fn }),
     )
     expect(result.status).toBe('failed')
-    expect(result.retryCount).toBe(1)
-    expect(sink.testRetryScheduled.map(r => r.attempt)).toEqual([1])
+    expect(result.retryCount).toBe(2)
+    expect(sink.testRetryScheduled.map(r => r.attempt)).toEqual([1, 2])
+    expect(result.steps[0].error).toBe('nope 2')
+    expect(result.earlierAttempts?.map(a => [a.attempt, a.outcome, a.result?.steps[0].error]))
+      .toEqual([[0, 'failed', 'nope 0'], [1, 'failed', 'nope 1']])
+  })
+})
+
+describe('runMemberTest — keeps every earlier attempt', () => {
+  it("keeps every earlier attempt with its own steps, sentence, duration and recording", async () => {
+    const rec = recordingExecuteStep((call) =>
+      call < 2 ? stepResult({ status: 'failed', error: `boom ${call}` }) : stepResult(),
+    )
+    const ends: TestResult[] = []
+    const result = await runMemberTest(member(), baseConfig({
+      retries: 2,
+      executeStep: rec.fn,
+      // The adapter has no recording capability, so each attempt settles its own absent entry.
+      video: 'always',
+      endAttempt: async (_attempt, attemptResult) => { ends.push(attemptResult) },
+    }))
+
+    expect(result.earlierAttempts).toHaveLength(2)
+    for (const [n, earlier] of (result.earlierAttempts ?? []).entries()) {
+      expect(earlier.attempt).toBe(n)
+      expect(earlier.outcome).toBe('failed')
+      expect(earlier.result?.status).toBe('failed')
+      expect(earlier.result?.steps.map(s => s.error)).toEqual([`boom ${n}`])
+      expect(earlier.result?.failureSummary).toBe(ends[n].failureSummary)
+      expect(earlier.result?.failureSummary).toContain(`boom ${n}`)
+      expect(earlier.result?.duration).toBe(ends[n].duration)
+      expect(earlier.result?.recording).toEqual({ state: 'absent', reason: 'unsupported' })
+      expect(earlier.result).not.toHaveProperty('earlierAttempts')
+    }
+    expect(result.status).toBe('passed')
+    expect(result.retryCount).toBe(2)
+  })
+
+  it('keeps every earlier attempt that ended before any step ran, with its sentence and no steps', async () => {
+    const rec = recordingExecuteStep([stepResult()])
+    const result = await runMemberTest(member(), baseConfig({
+      retries: 1,
+      executeStep: rec.fn,
+      beginAttempt: async (attempt): Promise<AttemptStart> =>
+        attempt === 0 ? { failed: failedStart() } : {},
+    }))
+    expect(result.status).toBe('passed')
+    expect(result.earlierAttempts).toHaveLength(1)
+    expect(result.earlierAttempts?.[0]).toMatchObject({
+      attempt: 0,
+      outcome: 'failed',
+      result: { status: 'failed', steps: [], failureSummary: 'setup hook failed' },
+    })
+  })
+
+  it('keeps every earlier attempt detached from the attempts after it', async () => {
+    // Every attempt's step shares this trace object, as a shallow copy would.
+    const rec = recordingExecuteStep([stepResult({ status: 'failed', error: 'boom' })])
+    const result = await runMemberTest(member(), baseConfig({
+      retries: 2,
+      executeStep: rec.fn,
+      endAttempt: async (attempt, attemptResult) => {
+        if (attempt > 0) attemptResult.steps[0].trace!.reasoning = `changed by attempt ${attempt}`
+      },
+    }))
+    result.steps[0].error = 'changed after the run'
+    expect(result.earlierAttempts?.[0].result?.steps[0].trace?.reasoning).toBe('did the thing')
+    expect(result.earlierAttempts?.[1].result?.steps[0].trace?.reasoning).toBe('changed by attempt 1')
+    expect(result.earlierAttempts?.map(a => a.result?.steps[0].error)).toEqual(['boom', 'boom'])
+  })
+
+  it('hands each attempt it ends to its caller before announcing the next attempt', async () => {
+    const order: string[] = []
+    const sink = makeSink()
+    const announce = sink.sink.testRetryScheduled
+    sink.sink.testRetryScheduled = (input) => {
+      order.push(`retry ${input.attempt}`)
+      announce(input)
+    }
+    const keepEarlierAttempt = vi.fn((entry: EarlierAttempt) => {
+      order.push(`kept ${entry.attempt}`)
+    })
+    const rec = recordingExecuteStep((call) =>
+      call < 2 ? stepResult({ status: 'failed', error: `boom ${call}` }) : stepResult(),
+    )
+    const result = await runMemberTest(member(), baseConfig({
+      retries: 2,
+      sink: sink.sink,
+      executeStep: rec.fn,
+      keepEarlierAttempt,
+    }))
+    expect(order).toEqual(['kept 0', 'retry 1', 'kept 1', 'retry 2'])
+    expect(keepEarlierAttempt.mock.calls.map(([entry]) => entry)).toEqual(result.earlierAttempts)
+    expect(result.status).toBe('passed')
+  })
+
+  it("keeps every earlier attempt beside the last attempt's own duration, under a total that spans them all", async () => {
+    const rec = recordingExecuteStep((call) =>
+      call === 0 ? stepResult({ status: 'failed', error: 'boom' }) : stepResult(),
+    )
+    const ends: TestResult[] = []
+    const result = await runMemberTest(member(), baseConfig({
+      retries: 1,
+      executeStep: rec.fn,
+      endAttempt: async (_attempt, attemptResult) => { ends.push(attemptResult) },
+    }))
+    expect(result.lastAttemptDuration).toBe(ends[1].duration)
+    expect(result.duration).toBeGreaterThanOrEqual(ends[0].duration + ends[1].duration)
+  })
+
+  it('keeps every earlier attempt only when another attempt ran', async () => {
+    const passedAtOnce = await runMemberTest(member(), baseConfig({
+      retries: 2,
+      executeStep: recordingExecuteStep([stepResult()]).fn,
+    }))
+    const noRetriesLeft = await runMemberTest(member(), baseConfig({
+      executeStep: recordingExecuteStep([stepResult({ status: 'failed', error: 'boom' })]).fn,
+    }))
+    for (const result of [passedAtOnce, noRetriesLeft]) {
+      expect(Object.keys(result)).not.toContain('earlierAttempts')
+      expect(Object.keys(result)).not.toContain('lastAttemptDuration')
+    }
+  })
+})
+
+describe('runMemberTest — the retry event and the attempt it ends', () => {
+  function retryCapture(): { sink: MemberRunConfig['sink']; retries: TestRetryScheduledPayload[] } {
+    const base = makeSink().sink
+    const retries: TestRetryScheduledPayload[] = []
+    return { sink: { ...base, testRetryScheduled: (input) => { retries.push(input) } }, retries }
+  }
+
+  it('tells each retry event the outcome, duration and recording of the attempt it ends', async () => {
+    const { sink, retries } = retryCapture()
+    const rec = recordingExecuteStep((call) =>
+      call < 2 ? stepResult({ status: 'failed', error: `boom ${call}` }) : stepResult(),
+    )
+    const ends: TestResult[] = []
+    const result = await runMemberTest(member(), baseConfig({
+      retries: 2,
+      sink,
+      executeStep: rec.fn,
+      // The adapter has no recording capability, so each attempt settles its own absent entry.
+      video: 'always',
+      endAttempt: async (_attempt, attemptResult) => { ends.push(attemptResult) },
+    }))
+
+    expect(result.status).toBe('passed')
+    expect(retries.map(r => r.attempt)).toEqual([1, 2])
+    expect(retries.map(r => r.previous)).toEqual([
+      { outcome: 'failed', durationMs: ends[0].duration, recording: { state: 'absent', reason: 'unsupported' } },
+      { outcome: 'failed', durationMs: ends[1].duration, recording: { state: 'absent', reason: 'unsupported' } },
+    ])
+  })
+
+  it('carries the infrastructure outcome of the attempt it ends', async () => {
+    const { sink, retries } = retryCapture()
+    const infrastructure = {
+      cause: 'session-disconnected' as const,
+      message: 'The browser closed before this test finished.',
+    }
+    await runMemberTest(member(), baseConfig({
+      retries: 1,
+      sink,
+      executeStep: recordingExecuteStep([stepResult()]).fn,
+      beginAttempt: async (attempt): Promise<AttemptStart> =>
+        attempt === 0
+          ? { failed: failedStart({ failureSummary: infrastructure.message, infrastructure }) }
+          : {},
+    }))
+
+    expect(retries).toHaveLength(1)
+    expect(retries[0].reason).toBe(infrastructure.message)
+    expect(retries[0].previous).toEqual({
+      outcome: 'failed',
+      durationMs: 0,
+      recording: { state: 'absent', reason: 'not-captured' },
+      infrastructure,
+    })
   })
 })
 
@@ -323,7 +503,7 @@ describe('runMemberTest — attempt begin and end', () => {
     expect(ends[1].attempt).toBe(1)
     expect(result.status).toBe('passed')
     expect(result.retryCount).toBe(1)
-    expect(result.firstFailedAttempt?.result.failureSummary).toBe('setup hook failed')
+    expect(result.earlierAttempts?.[0].result?.failureSummary).toBe('setup hook failed')
   })
 
   it('publishes a masked retry reason when a begin answers a failed result holding a declared secret', async () => {
@@ -354,6 +534,11 @@ describe('runMemberTest — attempt begin and end', () => {
       attempt: 1,
       maxAttempts: 2,
       reason: 'Setup hook "seed" failed: [secret:TOKEN]',
+      previous: {
+        outcome: 'failed',
+        durationMs: 0,
+        recording: { state: 'absent', reason: 'not-captured' },
+      },
     }])
   })
 
@@ -449,7 +634,7 @@ describe("runMemberTest — what ends a test's attempts", () => {
       expect(end).toHaveBeenCalledExactlyOnceWith(0, started)
       expect(sink.testRetryScheduled).toEqual([])
       expect(result).toMatchObject({ ...fields, status: 'failed', retryCount: 0 })
-      expect(result.firstFailedAttempt).toBeUndefined()
+      expect(result).not.toHaveProperty('earlierAttempts')
     })
   }
 
@@ -468,7 +653,7 @@ describe("runMemberTest — what ends a test's attempts", () => {
     expect(rec.instructions).toHaveLength(2)
     expect(result.status).toBe('passed')
     expect(result.retryCount).toBe(1)
-    expect(result.firstFailedAttempt?.result.infrastructure?.cause).toBe('session-disconnected')
+    expect(result.earlierAttempts?.[0].result?.infrastructure?.cause).toBe('session-disconnected')
   })
 
   it('does not run a passed test again when its after-pass step fails it', async () => {
@@ -510,7 +695,7 @@ describe("runMemberTest — what ends a test's attempts", () => {
     expect(result.status).toBe('failed')
     expect(result.noRetry).toBe(true)
     expect(result.retryCount).toBe(1)
-    expect(result.firstFailedAttempt?.attempt).toBe(0)
+    expect(result.earlierAttempts?.map(a => a.attempt)).toEqual([0])
   })
 })
 

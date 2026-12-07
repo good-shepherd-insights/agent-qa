@@ -1209,12 +1209,23 @@ export interface RunRecord {
   close(): void
 }
 
+// The database's own messages name the file and say what to do, so the door only adds its outcome.
+const RUNS_DATABASE_REFUSALS: ReadonlySet<string> = new Set([
+  'RunsDatabaseVersionRefusedError',
+  'RunsDatabaseUpgradeFailedError',
+  'RunsDatabaseUpgradeBusyError',
+])
+
+export function runsDatabaseUpgradedLine(dbPath: string): string {
+  return `agent-qa upgraded the dashboard database at ${dbPath}. An older agent-qa can no longer open it.`
+}
+
 export class RunRecordUnavailableError extends Error {
   readonly dbPath: string
 
   constructor(dbPath: string, cause: unknown) {
     super(
-      cause instanceof Error && cause.name === 'RunsDatabaseVersionRefusedError'
+      cause instanceof Error && RUNS_DATABASE_REFUSALS.has(cause.name)
         ? `${cause.message} The run was not started.`
         : `agent-qa could not open the runs database at ${dbPath}, so the run was not started: `
           + `${cause instanceof Error ? cause.message : String(cause)}`,
@@ -1281,6 +1292,8 @@ export function createRunRecord(input: {
     } catch (error) {
       throw new RunRecordUnavailableError(dbPath, error)
     }
+    // A lent handle's opener says so itself.
+    if (!useHost && handle.upgraded) input.warn(runsDatabaseUpgradedLine(handle.dbPath))
     // A close that landed during the open releases the handle it built.
     if (closed) {
       if (!useHost) handle.close()
@@ -3396,6 +3409,8 @@ export async function produceSuiteRunMembers(
     adapterSetUp: boolean
     // The current attempt's teardown hooks ran, so the final teardown does not run them again.
     attemptHooksEnded: boolean
+    // The store's content is already in an ended attempt's file, so the final teardown writes none.
+    memoryWritten: boolean
     // The latest member's signal, which a cancel of the run aborts.
     memberSignal: AbortSignal | undefined
     // Teardown-time composition side effects.
@@ -3740,8 +3755,9 @@ export async function produceSuiteRunMembers(
       actionCache = ctx.cache
     }
 
-    // One working-memory store spans the suite's members inside an attempt; the next attempt's setup
-    // empties it, and the last attempt's is flushed redacted at suite end.
+    // One working-memory store spans the suite's members inside an attempt. Each attempt's is
+    // written masked when it ends, before the next attempt's setup empties it; the last one's is
+    // written at suite end.
     const suiteWorkingMemory = new WorkingMemoryStore(variableContext?.secretRedactor)
 
     // One run-scoped storage-state store; the runner loop records only `{ name, fingerprint }`.
@@ -3871,6 +3887,7 @@ export async function produceSuiteRunMembers(
       attempt: 0,
       adapterSetUp: false,
       attemptHooksEnded: false,
+      memoryWritten: false,
       memberSignal: undefined,
       suiteWorkingMemory,
       suitePlace,
@@ -3912,6 +3929,7 @@ export async function produceSuiteRunMembers(
   const suiteSetup = async (prepared: PreparedSuite): Promise<void> => {
     const { suite, suiteConfig, testEntries } = prepared
     if (prepared.attempt > 0) prepared.suiteWorkingMemory.dispose()
+    prepared.memoryWritten = false
     // The final teardown destructures `results`, so it is emptied in place.
     prepared.results.length = 0
     prepared.bootstrapFailure = undefined
@@ -4066,20 +4084,29 @@ export async function produceSuiteRunMembers(
     }
   }
 
-  // Ends an attempt another attempt follows: its teardown hooks only. The adapter stays for the
-  // next attempt, which starts it fresh; the final teardown cleans it up and flushes working memory
-  // once.
+  // Ends an attempt another attempt follows: its teardown hooks and its working-memory file. The
+  // adapter stays for the next attempt, which starts it fresh; the final teardown cleans it up and
+  // writes the working memory of an attempt that started after this one, if one did.
   const suiteAttemptEnd = async (prepared: PreparedSuite): Promise<void> => {
     prepared.endedAttemptResults = [...prepared.results]
     // Set first, so a cancel while the hooks run does not lead the final teardown to run them again.
     prepared.attemptHooksEnded = true
     await runSuiteTeardownHooks(prepared)
+    // The next attempt's setup empties the store, so the ended attempt's memory is written first.
+    await flushWorkingMemory(prepared.suiteWorkingMemory, {
+      artifactsDir: resolvePath(configDir, config.services?.dashboard?.artifactsDir ?? RUNTIME_ARTIFACTS_DIR),
+      mask: suiteRunMask,
+      attempt: prepared.attempt,
+      dispose: false,
+    })
+    prepared.memoryWritten = true
     prepared.attempt += 1
   }
 
   // Runs once, at a suite boundary or at finalize, on the last attempt's results: the capture (when
   // every member passed), the teardown hooks unless that attempt's end already ran them, the
-  // session's one mark, the adapter's cleanup and the working-memory flush.
+  // session's one mark, the adapter's cleanup and the last attempt's working-memory flush, which an
+  // attempt end already wrote when no attempt started after it.
   const suiteTeardown = async (prepared: PreparedSuite): Promise<void> => {
     const { suiteConfig, suiteRunId, results } = prepared
     const totalMembers = prepared.testEntries.length
@@ -4117,10 +4144,18 @@ export async function produceSuiteRunMembers(
     )
     try { await suiteConfig.adapter.cleanup() } catch {}
 
-    await flushWorkingMemory(prepared.suiteWorkingMemory, {
-      artifactsDir: resolvePath(configDir, config.services?.dashboard?.artifactsDir ?? RUNTIME_ARTIFACTS_DIR),
-      mask: suiteRunMask,
-    })
+    if (prepared.memoryWritten) {
+      prepared.suiteWorkingMemory.dispose()
+    } else {
+      await flushWorkingMemory(prepared.suiteWorkingMemory, {
+        artifactsDir: resolvePath(
+          configDir,
+          config.services?.dashboard?.artifactsDir ?? RUNTIME_ARTIFACTS_DIR,
+        ),
+        mask: suiteRunMask,
+        ...(prepared.attempt > 0 ? { attempt: prepared.attempt } : {}),
+      })
+    }
     input.terminal?.printRunAttributes(prepared.suiteAttributes)
   }
 
@@ -4757,6 +4792,8 @@ export async function produceDirectRunMembers(
     // Each test has its own working memory, redacting at capture and flushed redacted at its end,
     // so tests run at the same time stay apart.
     const singleWorkingMemory = new WorkingMemoryStore(runtimeSecrets.secretRedactor)
+    // The attempt whose memory the store holds; a later attempt flushes the one before it.
+    let workingMemoryAttempt = 0
     let currentPlatform: 'web' | 'android' | 'ios' | null = null
     let currentAdapterKey: string | null = null
     let adapter: import('@vostride/agent-qa-runner').PlatformAdapter | null = null
@@ -5146,8 +5183,17 @@ export async function produceDirectRunMembers(
       // Every attempt starts with the test's setup hooks, and a later one then starts fresh; a
       // failed start is that attempt's result.
       const beginAttempt = async (attempt: number): Promise<AttemptStart> => {
-        // A later attempt remembers nothing the earlier one captured.
-        if (attempt > 0) singleWorkingMemory.dispose()
+        // A later attempt remembers nothing the earlier one captured, which is written first.
+        if (attempt > 0) {
+          await flushWorkingMemory(singleWorkingMemory, {
+            artifactsDir: resolvePath(configDir, config.services?.dashboard?.artifactsDir ?? RUNTIME_ARTIFACTS_DIR),
+            mask: singleRunMask,
+            attempt: attempt - 1,
+            dispose: false,
+          })
+          singleWorkingMemory.dispose()
+        }
+        workingMemoryAttempt = attempt
         attemptSetupVars = {}
         const hooksStart = await runAttemptSetupHooks()
         if (attempt === 0 || 'failed' in hooksStart) return hooksStart
@@ -5278,6 +5324,7 @@ export async function produceDirectRunMembers(
         video: memberSettings.video,
         modelProfiles: { planner: plannerDeclared, verifier: verifierDeclared },
         onEvidenceContext: ctx.setEvidenceContext,
+        keepEarlierAttempt: ctx.keepEarlierAttempt,
         beginAttempt,
         endAttempt,
         // A capture that fails makes the test failed, and its video is settled on that result.
@@ -5337,6 +5384,7 @@ export async function produceDirectRunMembers(
       await flushWorkingMemory(singleWorkingMemory, {
         artifactsDir: resolvePath(configDir, config.services?.dashboard?.artifactsDir ?? RUNTIME_ARTIFACTS_DIR),
         mask: singleRunMask,
+        ...(workingMemoryAttempt > 0 ? { attempt: workingMemoryAttempt } : {}),
       })
     }
     } catch (err) {

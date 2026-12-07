@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from 'vitest'
 import type {
+  RunDetailEarlierMember,
   RunDetailMember,
   RunDetailProjection,
   RunDetailStep,
@@ -11,7 +12,7 @@ import type {
 } from '@vostride/agent-qa-schema'
 import { asRef } from '@vostride/agent-qa-schema'
 
-import { formatTokens } from '@/lib/format'
+import { formatConjunctionList, formatTokens } from '@/lib/format'
 import { DID_NOT_RUN_NOTE } from '@/lib/run-stream-reducer'
 import * as view from '@/lib/run-detail-view'
 import {
@@ -23,10 +24,13 @@ import {
   TOKENS_NOT_MEASURED_LABEL,
   cachedInputLine,
   filterGroups,
+  flakyMembers,
   groupRunDetail,
+  memberFlakiness,
   memberNote,
+  memberOutcomeHint,
   parseMemberFilter,
-  reranLabel,
+  runHeaderOutcome,
   screenStateChangeLabel,
   screenStateChip,
   showMemberChrome,
@@ -154,16 +158,235 @@ describe('member copy', () => {
     // The live surface and the durable surface must agree word for word.
     expect(DID_NOT_RUN_LABEL()).toBe(DID_NOT_RUN_NOTE)
   })
-
-  it('counts RE-RUNS, not attempts, and stays silent on the first attempt', () => {
-    expect(reranLabel(3)).toBe('re-ran after failure ×2')
-    expect(reranLabel(2)).toBe('re-ran after failure ×1')
-    expect(reranLabel(1)).toBeUndefined()
-    expect(reranLabel(0)).toBeUndefined()
-  })
 })
 
 // Every caveat lives in the card, each line gated on its fact; absent is never printed as zero.
+function earlier(
+  testIndex: number,
+  attempt: number,
+  outcome: RunDetailEarlierMember['outcome'],
+): RunDetailEarlierMember {
+  return { testIndex, attempt, ...(outcome === undefined ? {} : { outcome }) }
+}
+
+describe('a test that passed after a retry reads as flaky', () => {
+  it('reads as flaky a test that failed in attempt 1 and passed in attempt 2, naming 1', () => {
+    const flakiness = memberFlakiness(member(0, { attempts: 2, attempt: 1, outcome: 'passed' }), [
+      earlier(0, 0, 'failed'),
+    ])
+
+    expect(flakiness).toEqual({ failedAttempts: [0] })
+    expect(memberOutcomeHint('passed', { flakiness })).toEqual([
+      'Flaky: failed in attempt 1, then passed',
+    ])
+  })
+
+  it('reads as flaky with every failed attempt in one sentence, the numbers in one list', () => {
+    const flakiness = memberFlakiness(member(0, { attempts: 3, attempt: 2, outcome: 'passed' }), [
+      earlier(0, 1, 'timeout'),
+      earlier(0, 0, 'failed'),
+    ])
+
+    expect(flakiness).toEqual({ failedAttempts: [0, 1] })
+    expect(memberOutcomeHint('passed', { flakiness })).toEqual([
+      `Flaky: failed in attempts ${formatConjunctionList(['1', '2'])}, then passed`,
+    ])
+    expect(memberOutcomeHint('passed', { flakiness })).toEqual([
+      'Flaky: failed in attempts 1 and 2, then passed',
+    ])
+  })
+
+  it('reads as flaky a test that healed after a failed attempt', () => {
+    const flakiness = memberFlakiness(member(0, { attempts: 2, attempt: 1, outcome: 'healed' }), [
+      earlier(0, 0, 'failed'),
+    ])
+
+    expect(flakiness).toEqual({ failedAttempts: [0] })
+    expect(memberOutcomeHint('healed', { flakiness })).toEqual([
+      'Flaky: failed in attempt 1, then passed',
+    ])
+  })
+
+  it('reads as flaky a retried test of a run recorded before, naming no attempt', () => {
+    const flakiness = memberFlakiness(member(0, { attempts: 2, outcome: 'passed' }), [])
+
+    expect(flakiness).toEqual({ failedAttempts: [] })
+    expect(memberOutcomeHint('passed', { flakiness })).toEqual(['Flaky: passed after a retry'])
+  })
+
+  it('never reads as flaky a test that passed in every attempt or failed in every attempt', () => {
+    expect(memberFlakiness(member(0, { attempts: 1, outcome: 'passed' }), [])).toBeUndefined()
+    expect(
+      memberFlakiness(member(0, { attempts: 1, attempt: 1, outcome: 'passed' }), [
+        earlier(0, 0, 'passed'),
+      ]),
+    ).toBeUndefined()
+    expect(
+      memberFlakiness(member(0, { attempts: 2, attempt: 1, outcome: 'failed' }), [
+        earlier(0, 0, 'failed'),
+      ]),
+    ).toBeUndefined()
+    expect(memberFlakiness(member(0, { attempts: 2, outcome: 'failed' }), [])).toBeUndefined()
+  })
+
+  it("reads as flaky only from the member's own earlier rows", () => {
+    expect(
+      memberFlakiness(member(1, { attempts: 1, attempt: 1, outcome: 'passed' }), [
+        earlier(0, 0, 'failed'),
+        earlier(1, 0, 'skipped'),
+      ]),
+    ).toBeUndefined()
+  })
+
+  it('reads as flaky every such test of a run, also of a run that ended failed', () => {
+    const flaky = flakyMembers(
+      projection({
+        members: [
+          member(0, { attempts: 2, attempt: 1, outcome: 'passed' }),
+          member(1, { attempts: 1, attempt: 1, outcome: 'failed' }),
+          member(2, { attempts: 1, attempt: 1, outcome: 'healed' }),
+        ],
+        earlierAttempts: {
+          members: [earlier(0, 0, 'failed'), earlier(1, 0, 'passed'), earlier(2, 0, 'timeout')],
+          steps: [],
+          subActions: [],
+        },
+      }),
+    )
+
+    expect([...flaky.keys()]).toEqual([0, 2])
+    expect(flakyMembers(projection({ members: [member(0, { outcome: 'passed' })] })).size).toBe(0)
+  })
+})
+
+describe("a test row's badge hint", () => {
+  it('is the cause sentence for a failure or a timeout the infrastructure ended', () => {
+    expect(memberOutcomeHint('failed', { cause: 'session-disconnected' })).toEqual([
+      'Infrastructure: the browser or device session dropped.',
+    ])
+    expect(memberOutcomeHint('timeout', { cause: 'remote-refused' })).toEqual([
+      'Infrastructure: the remote refused the session.',
+    ])
+  })
+
+  it('shows a cause code with no sentence as recorded, in the fallback sentence', () => {
+    expect(memberOutcomeHint('failed', { cause: 'quota-exceeded' })).toEqual([
+      'Infrastructure ended this test (quota-exceeded).',
+    ])
+  })
+
+  it('speaks of the outcome the badge reads: a flaky pass, or a failure and its cause', () => {
+    const flakiness = { failedAttempts: [0] }
+    expect(
+      memberOutcomeHint('passed', { flakiness, cause: 'session-disconnected' }),
+    ).toEqual(['Flaky: failed in attempt 1, then passed'])
+    expect(memberOutcomeHint('failed', { flakiness, cause: 'session-disconnected' })).toEqual([
+      'Infrastructure: the browser or device session dropped.',
+    ])
+    expect(memberOutcomeHint('passed', {})).toEqual([])
+  })
+})
+
+describe("the run header's outcome", () => {
+  const plain = { flaky: false, infrastructure: false, hint: [] }
+
+  function retried(outcomes: readonly RunDetailMember['outcome'][], failedFirst: number[]) {
+    return projection({
+      members: outcomes.map((outcome, testIndex) =>
+        member(testIndex, { attempts: 2, attempt: 1, ...(outcome ? { outcome } : {}) }),
+      ),
+      earlierAttempts: {
+        members: outcomes.map((_, testIndex) =>
+          earlier(testIndex, 0, failedFirst.includes(testIndex) ? 'failed' : 'passed'),
+        ),
+        steps: [],
+        subActions: [],
+      },
+    })
+  }
+
+  type Cause = NonNullable<RunDetailMember['infrastructure']>['cause']
+
+  function ended(causes: readonly (Cause | undefined)[]) {
+    return projection({
+      members: causes.map((cause, testIndex) =>
+        member(testIndex, {
+          outcome: 'failed',
+          ...(cause === undefined ? {} : { infrastructure: { cause, message: 'lost' } }),
+        }),
+      ),
+    })
+  }
+
+  it('marks a passed run of several tests flaky, counting its flaky tests in the hint', () => {
+    expect(runHeaderOutcome('passed', retried(['passed', 'passed', 'passed'], [1]))).toEqual({
+      flaky: true,
+      infrastructure: false,
+      hint: ['Flaky: 1 test failed, then passed on a retry'],
+    })
+    expect(runHeaderOutcome('passed', retried(['passed', 'passed', 'passed'], [0, 2]))).toEqual({
+      flaky: true,
+      infrastructure: false,
+      hint: ['Flaky: 2 tests failed, then passed on a retry'],
+    })
+  })
+
+  it("gives a flaky run of one test that test's own flaky sentence", () => {
+    expect(runHeaderOutcome('passed', retried(['passed'], [0]))).toEqual({
+      flaky: true,
+      infrastructure: false,
+      hint: ['Flaky: failed in attempt 1, then passed'],
+    })
+  })
+
+  it('leaves a healed run with no flaky test to the badge, and marks a flaky one flaky', () => {
+    expect(runHeaderOutcome('healed', retried(['healed', 'passed'], []))).toEqual(plain)
+    expect(runHeaderOutcome('healed', retried(['healed', 'passed'], [0]))).toEqual({
+      flaky: true,
+      infrastructure: false,
+      hint: ['Flaky: 1 test failed, then passed on a retry'],
+    })
+  })
+
+  it('marks a failed run whose every failed test the infrastructure ended', () => {
+    expect(runHeaderOutcome('failed', ended(['session-disconnected', 'remote-refused']))).toEqual({
+      flaky: false,
+      infrastructure: true,
+      hint: ['Infrastructure ended 2 tests'],
+    })
+    expect(
+      runHeaderOutcome('timeout', {
+        ...ended(['remote-refused']),
+        members: [
+          member(0, {
+            outcome: 'timeout',
+            infrastructure: { cause: 'remote-refused', message: 'refused' },
+          }),
+          member(1, { outcome: 'passed' }),
+        ],
+      }),
+    ).toEqual({ flaky: false, infrastructure: true, hint: ['Infrastructure ended 1 test'] })
+  })
+
+  it("gives a failed run of one test that test's cause sentence", () => {
+    expect(runHeaderOutcome('failed', ended(['session-disconnected']))).toEqual({
+      flaky: false,
+      infrastructure: true,
+      hint: ['Infrastructure: the browser or device session dropped.'],
+    })
+  })
+
+  it('reads a failed run plain when one failed test carries no cause, or it holds a flaky test', () => {
+    expect(runHeaderOutcome('failed', ended(['session-disconnected', undefined]))).toEqual(plain)
+    expect(runHeaderOutcome('failed', retried(['passed', 'failed'], [0]))).toEqual(plain)
+  })
+
+  it('reads a cancelled run and a running run plain', () => {
+    expect(runHeaderOutcome('cancelled', retried(['passed', 'cancelled'], [0]))).toEqual(plain)
+    expect(runHeaderOutcome('running', retried(['passed', undefined], [0]))).toEqual(plain)
+  })
+})
+
 describe('the header token pair', () => {
   it('TOKEN-PAIR-LINE: labels the measured input and output, compactly', () => {
     expect(

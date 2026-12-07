@@ -1,16 +1,19 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
+import { DashboardDatabase } from '@vostride/agent-qa-dashboard'
 import { generateRunId, generateTestId } from '@vostride/agent-qa-ids'
-import { FsHandoffStore } from '@vostride/agent-qa-runner-local'
-import { CURRENT_HANDOFF_SCHEMA_VERSION } from '@vostride/agent-qa-schema'
-import type { CompletedRunHandoff, PerTestOutcome } from '@vostride/agent-qa-schema'
+import { FsEvidenceArtifactStore, FsHandoffStore } from '@vostride/agent-qa-runner-local'
+import { CURRENT_HANDOFF_SCHEMA_VERSION, RUN_EVIDENCE_DOCUMENT_SCHEMA_VERSION } from '@vostride/agent-qa-schema'
+import type {
+  CompletedRunHandoff, EvidenceDocument, PerTestOutcome, RunOverviewProjection,
+} from '@vostride/agent-qa-schema'
 import { Command } from 'commander'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { createRunsCommand, renderMarkOutcome } from '../commands/runs.js'
-import { renderRunList } from '../commands/runs-read.js'
+import { renderRunList, renderRunOverview } from '../commands/runs-read.js'
 
 const CRAFTED_NAME = '##[error]x ::set-output name=x::y'
 const PAIR = /^::stop-commands::([0-9a-f]{32})\n[\s\S]*\n::\1::\n$/u
@@ -215,6 +218,91 @@ describe('agent-qa runs output off GitHub Actions', () => {
   })
 })
 
+describe('agent-qa runs evidence --attempt', () => {
+  const address = ['--test', '0', '--step', '0', '--kind', 'console', '--json']
+  const recorded: Extract<EvidenceDocument, { kind: 'console' }> = {
+    schemaVersion: RUN_EVIDENCE_DOCUMENT_SCHEMA_VERSION, kind: 'console',
+    records: [{ level: 'error', text: 'the first attempt failed here', timestamp: 1 }],
+  }
+
+  // Test 0 ran twice: its first attempt recorded a console document at step 0, its second none.
+  function retriedProject(): { configPath: string; runId: string } {
+    const { configPath, runId } = project()
+    const agentQaRoot = join(dirname(configPath), '.agent-qa')
+    const ref = new FsEvidenceArtifactStore({ root: agentQaRoot, runId: runId as CompletedRunHandoff['runId'] })
+      .persistEvidenceDocument(recorded)
+    const db = new DashboardDatabase({ dbPath: join(agentQaRoot, 'runs.db') })
+    try {
+      db.insertRun({ id: runId, name: 'Retried', status: 'failed', duration: 1,
+        startedAt: new Date(50).toISOString(), endedAt: new Date(100).toISOString() })
+      db.upsertRunMember({ runId, testIndex: 0, name: 'retried', totalSteps: 1, outcome: 'failed' })
+      const absent = <K extends 'console' | 'network' | 'a11y' | 'variables'>(kind: K) =>
+        ({ kind, state: 'absent' as const, reason: 'empty' as const })
+      for (const attempt of [0, 1]) {
+        db.upsertRunMemberAttempt({ runId, testIndex: 0, attempt, outcome: 'failed' })
+        db.insertRunStep({ runId, testIndex: 0, attempt, stepIndex: 0, cacheStatus: 'miss', verifierVerdict: null,
+          selfHealOccurred: false, briefDigest: '', status: 'failed', evidence: {
+            console: attempt === 0
+              ? { kind: 'console', state: 'present', ref: ref as never, counts: { total: 1, errors: 1, warnings: 0 } }
+              : absent('console'),
+            network: absent('network'), a11y: absent('a11y'), variables: absent('variables'),
+          } })
+      }
+    } finally {
+      db.close()
+    }
+    return { configPath, runId }
+  }
+
+  it('--attempt 1 reads the first attempt\'s evidence, attempt 0 to the function layer', async () => {
+    const { configPath, runId } = retriedProject()
+
+    const invocation = await runs(configPath, ['evidence', runId, ...address, '--attempt', '1'])
+
+    expect(JSON.parse(invocation.stdout)).toMatchObject({
+      address: { runId, testIndex: 0, stepIndex: 0, attempt: 0 }, outcome: 'ready', document: recorded,
+    })
+    expect(invocation.exitCode).toBeUndefined()
+  })
+
+  it('without --attempt the read names no attempt and answers for the last attempt', async () => {
+    const { configPath, runId } = retriedProject()
+
+    const invocation = await runs(configPath, ['evidence', runId, ...address])
+
+    const result = JSON.parse(invocation.stdout) as { address: object }
+    expect(result).toMatchObject({ outcome: 'absent', evidence: { kind: 'console', reason: 'empty' } })
+    expect(result.address).not.toHaveProperty('attempt')
+  })
+
+  it('--attempt 3 names an attempt the run does not hold, and the address is not found', async () => {
+    const { configPath, runId } = retriedProject()
+
+    const invocation = await runs(configPath, ['evidence', runId, ...address, '--attempt', '3'])
+
+    expect(JSON.parse(invocation.stdout)).toMatchObject({ address: { attempt: 2 }, outcome: 'read-error', code: 'address-not-found' })
+    expect(invocation.exitCode).toBe(1)
+  })
+
+  it('the text line names the attempt as a person counts it', async () => {
+    const { configPath, runId } = retriedProject()
+
+    const invocation = await runs(configPath, ['evidence', runId, '--test', '0', '--step', '0', '--kind', 'console', '--attempt', '2'])
+
+    expect(invocation.stdout).toBe(`console evidence · run ${runId} · test 0 · step 0 · attempt 2 · absent (empty)`)
+  })
+
+  it.each(['0', '1.5', 'one', '-1', ''])('--attempt %j is refused before any read, saying the first attempt is 1', async value => {
+    const { configPath, runId } = project()
+
+    const invocation = await runs(configPath, ['evidence', runId, ...address, `--attempt=${value}`])
+
+    expect(invocation.exitCode).toBe(1)
+    expect(invocation.stdout).toBe('')
+    expect(invocation.stderr).toBe(`agent-qa runs evidence: --attempt takes a whole number from 1, not ${JSON.stringify(value)}: the first attempt is 1`)
+  })
+})
+
 describe('agent-qa runs overview with an infrastructure outcome', () => {
   const infrastructure = {
     cause: 'session-unavailable' as const,
@@ -258,5 +346,129 @@ describe('agent-qa runs overview with an infrastructure outcome', () => {
 
     expect('infrastructure' in tests[0]!).toBe(false)
     expect(tests[1]!.infrastructure).toEqual(infrastructure)
+  })
+})
+
+describe('agent-qa runs overview prints each attempt', () => {
+  const firstSha = 'a'.repeat(64)
+  const secondSha = 'b'.repeat(64)
+  const video = (sha: string) => ({
+    state: 'present' as const,
+    ref: { id: `recording:${sha}` as const, sha },
+    contentType: 'video/webm' as const,
+    byteLength: 2048,
+  })
+  const step = (stepIndex: number, stepText: string, pass: boolean) => ({
+    stepIndex,
+    stepText,
+    cacheStatus: 'miss',
+    servedBrief: {
+      scope: { tier: 'product', key: 'shop' }, asOfBuild: 1, budget: 400, truncation: '',
+      channel1: [], channel2: [], channel3: [], briefDigest: `brief-${String(stepIndex)}`,
+    },
+    subActions: [],
+    verifierVerdict: { pass, reasoning: 'r' },
+  }) as unknown as PerTestOutcome['steps'][number]
+  const retried = (attempts: NonNullable<PerTestOutcome['attempts']>): PerTestOutcome => ({
+    testId: generateTestId(), testName: 'checks out', filePath: 'tests/checkout.yaml', testIndex: 1,
+    outcome: 'passed', steps: [step(0, 'Open the shop', true)], attempts,
+  })
+
+  const plain: RunOverviewProjection = {
+    runId: 'r_plain',
+    scope: { tier: 'product', key: 'shop' },
+    recordedTargets: { status: 'recorded', names: ['example-web'] },
+    aggregateVerdict: 'failed',
+    buildOrdinal: 3,
+    startedAt: 1_000,
+    endedAt: 9_000,
+    tests: [{
+      testIndex: 0,
+      testId: 't_plain',
+      name: { text: 'checks out' },
+      outcome: 'failed',
+      infrastructure: { cause: 'session-unavailable', message: 'no browser\ncould start' },
+      recording: { state: 'present', address: { runId: 'r_plain', sha: firstSha },
+        contentType: 'video/webm', byteLength: 2048 },
+      steps: [{ stepIndex: 0, label: { text: 'Open the shop' }, status: 'failed',
+        capture: { state: 'unavailable' }, knowledge: { state: 'unavailable' } }],
+    }],
+    learned: {
+      knowledgeStore: 'unbound',
+      curation: { status: 'pending' },
+      snapshot: { state: 'not-recorded' },
+      changes: [],
+    },
+  }
+
+  it('prints each attempt of a retried test under its line: outcome, failed step, sentence and recording', async () => {
+    const test = retried([
+      { attempt: 0, outcome: 'failed', failureSummary: 'The total read 0.\nExpected 12.',
+        recording: video(firstSha),
+        steps: [step(0, 'Open the shop', true), step(1, 'Add the mug', true),
+          step(2, 'Check the total', false)] },
+      { attempt: 1, outcome: 'passed', recording: video(secondSha) },
+    ])
+    const { configPath, runId } = project([test])
+
+    const lines = (await runs(configPath, ['overview', runId])).stdout.split('\n')
+
+    const at = lines.indexOf(`Test 1 · ${test.testId} · checks out · passed`)
+    expect(at).toBeGreaterThan(0)
+    expect(lines.slice(at + 1, at + 8)).toEqual([
+      '  attempt 1 · failed',
+      '    step 2: Check the total',
+      '    The total read 0. Expected 12.',
+      `    recording ${firstSha} · video/webm · 2048 bytes`,
+      '  attempt 2 · passed',
+      `    recording ${secondSha} · video/webm · 2048 bytes`,
+      '  step 0 · Open the shop · no status',
+    ])
+  })
+
+  it('prints each attempt that ended on infrastructure with its cause and its message beneath', async () => {
+    const test = retried([
+      { attempt: 0, outcome: 'failed', steps: [],
+        infrastructure: { cause: 'session-disconnected', message: 'the grid\ndropped the session' } },
+      { attempt: 1, outcome: 'passed' },
+    ])
+    const { configPath, runId } = project([test])
+
+    const lines = (await runs(configPath, ['overview', runId])).stdout.split('\n')
+
+    const at = lines.indexOf('  attempt 1 · failed · infrastructure: session-disconnected')
+    expect(at).toBeGreaterThan(0)
+    expect(lines.slice(at + 1, at + 3)).toEqual(['    the grid dropped the session', '  attempt 2 · passed'])
+  })
+
+  it('prints each attempt only where a test has them: a test with none prints no attempt lines', () => {
+    expect(renderRunOverview(plain)).toBe([
+      'Run r_plain · failed · example-web · build 3',
+      'Started 1970-01-01T00:00:01.000Z · ended 1970-01-01T00:00:09.000Z',
+      '',
+      'Test 0 · t_plain · checks out · failed · infrastructure: session-unavailable',
+      '  no browser could start',
+      `  recording ${firstSha} · video/webm · 2048 bytes`,
+      '  step 0 · Open the shop · failed',
+      '    capture unavailable',
+      '',
+      'Learned: snapshot not recorded · curation pending',
+    ].join('\n'))
+  })
+
+  it('prints each attempt in --json unchanged, numbered from 0', async () => {
+    const { configPath, runId } = project([retried([
+      { attempt: 0, outcome: 'failed', steps: [step(0, 'Open the shop', false)] },
+      { attempt: 1, outcome: 'passed' },
+    ])])
+
+    const { stdout } = await runs(configPath, ['overview', runId, '--json'])
+    const tests = (JSON.parse(stdout) as RunOverviewProjection).tests
+
+    expect('attempts' in tests[0]!).toBe(false)
+    expect(tests[1]!.attempts?.map(entry => [entry.attempt, entry.outcome])).toEqual([
+      [0, 'failed'], [1, 'passed'],
+    ])
+    expect(tests[1]!.attempts?.[0]?.failedStep).toEqual({ stepIndex: 0, text: { text: 'Open the shop' } })
   })
 })

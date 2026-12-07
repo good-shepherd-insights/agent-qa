@@ -10,6 +10,7 @@ import {
   QUARANTINED_CHECKOUT,
   QUARANTINED_ELSEWHERE,
   buildReporterFixture,
+  buildSingleTestAttemptsStream,
   buildSuiteAttemptsStream,
 } from './fixtures.js'
 
@@ -202,7 +203,7 @@ describe('JUnit when a suite starts again', () => {
   const testcases = (xml: string): string[] =>
     xml.split('    <testcase ').slice(1).map((chunk) => chunk.split('    </testcase>')[0] ?? '')
 
-  it('writes each test once, with its last attempt, when the suite passes on its second attempt', async () => {
+  it('writes each test once, with its last attempt and a flakyFailure for the attempt that failed, when the suite passes on its second attempt', async () => {
     const xml = await junitOf(
       buildSuiteAttemptsStream({
         attempts: [
@@ -221,9 +222,18 @@ describe('JUnit when a suite starts again', () => {
     expect(xml).not.toContain('<failure')
     expect(cases[2]).toContain('time="3.100"')
     expect(cases[2]).toContain('1. [PASSED] Checkout step 1 (0.100s)\n2. [PASSED] Checkout step 2 (0.100s)')
+    expect(cases[2]).toContain(
+      '      <flakyFailure message="Expected the order total\nsee the screenshot" type="TestFailure">\n'
+      + '        <stackTrace>Attempt: 1\nTest: Checkout\nFile: tests/checkout.yaml\n'
+      + 'Failure summary: Expected the order total\nsee the screenshot\n\n'
+      + 'Failed step 2: Checkout step 2\nDuration: 0.100s\nError: Element not found\n</stackTrace>\n'
+      + '      </flakyFailure>\n',
+    )
+    expect(cases[0]).not.toContain('flakyFailure')
+    expect(cases[1]).not.toContain('flakyFailure')
   })
 
-  it('writes the test that failed again once, with one failure element', async () => {
+  it('writes the test that failed again once, with its last failure and a rerunFailure for the attempt before', async () => {
     const xml = await junitOf(
       buildSuiteAttemptsStream({
         attempts: [
@@ -232,10 +242,204 @@ describe('JUnit when a suite starts again', () => {
         ],
       }),
     )
-    expect(testcases(xml)).toHaveLength(3)
+    const cases = testcases(xml)
+    expect(cases).toHaveLength(3)
     expect(xml.split('<failure ')).toHaveLength(2)
     expect(xml).toContain('tests="3" failures="1" skipped="0"')
     expect(xml).toContain('type="TestFailure"')
+    expect(cases[2]?.split('<rerunFailure ')).toHaveLength(2)
+    expect(cases[2]).toContain('<stackTrace>Attempt: 1\nTest: Checkout')
+    expect(xml).not.toContain('flakyFailure')
+  })
+})
+
+describe('JUnit for a test that failed in an earlier attempt', () => {
+  const testcases = (xml: string): string[] =>
+    xml.split('    <testcase ').slice(1).map((chunk) => chunk.split('    </testcase>')[0] ?? '')
+  const tags = (testcase: string): string[] =>
+    [...testcase.matchAll(/^ {6}<([A-Za-z-]+)/gmu)].map((match) => match[1] ?? '')
+
+  it('gives only the member of a suite that failed in an earlier attempt a flakyFailure', async () => {
+    const xml = await junitOf(
+      buildSuiteAttemptsStream({
+        attempts: [
+          ['passed', 'passed', 'failed'],
+          ['passed', 'passed', 'passed'],
+        ],
+      }),
+    )
+    expect(testcases(xml).map((each) => each.split('<flakyFailure ').length - 1)).toEqual([0, 0, 1])
+  })
+
+  it('gives each member that failed in the ended attempt its own flakyFailure, the quarantined one included', async () => {
+    const xml = await junitOf(
+      buildSuiteAttemptsStream({
+        attempts: [
+          ['failed', 'failed', 'skipped'],
+          ['passed', 'passed', 'passed'],
+        ],
+        failedTestIndex: 1,
+        failureSummary: (member) => `${member} could not finish`,
+      }),
+    )
+    const [login, cart, checkout] = testcases(xml)
+    expect(login).toContain('<flakyFailure message="Login could not finish" type="TestFailure">')
+    expect(login).toContain('<stackTrace>Attempt: 1\nTest: Login\nFile: tests/login.yaml\n')
+    expect(login?.split('<flakyFailure ')).toHaveLength(2)
+    expect(cart).toContain('<flakyFailure message="Cart could not finish" type="TestFailure">')
+    expect(cart).toContain('<stackTrace>Attempt: 1\nTest: Cart\nFile: tests/cart.yaml\n')
+    expect(cart?.split('<flakyFailure ')).toHaveLength(2)
+    expect(checkout).not.toContain('flakyFailure')
+    expect(xml).toContain('<testsuites name="agent-qa" tests="3" failures="0" skipped="0"')
+  })
+
+  it('gives a test run on its own one flakyFailure per failed attempt, in attempt order', async () => {
+    const xml = await junitOf(buildSingleTestAttemptsStream({ attempts: ['failed', 'failed', 'passed'] }))
+    const flaky = [...xml.matchAll(/<flakyFailure message="([^"]*)" type="TestFailure">/gu)]
+    expect(flaky.map((match) => match[1])).toEqual([
+      'The order total was missing in attempt 1',
+      'The order total was missing in attempt 2',
+    ])
+    expect(xml).toContain(
+      '<stackTrace>Attempt: 2\nTest: Pay\nFile: tests/pay.yaml\n'
+      + 'Failure summary: The order total was missing in attempt 2\n\n'
+      + 'Failed step 2: Click Pay\nDuration: 0.100s\nError: The Pay button stayed disabled in attempt 2\n'
+      + '</stackTrace>',
+    )
+    expect(xml).toContain('tests="1" failures="0" skipped="0"')
+    expect(xml).not.toContain('<failure')
+  })
+
+  it('keeps the last attempt in failure and puts each earlier one in a rerunFailure, counted once', async () => {
+    const xml = await junitOf(buildSingleTestAttemptsStream({ attempts: ['failed', 'failed', 'failed'] }))
+    expect(xml).toContain('<failure message="The order total was missing in attempt 3" type="TestFailure">')
+    const reruns = [...xml.matchAll(/<rerunFailure message="([^"]*)" type="TestFailure">\n {8}<stackTrace>/gu)]
+    expect(reruns.map((match) => match[1])).toEqual([
+      'The order total was missing in attempt 1',
+      'The order total was missing in attempt 2',
+    ])
+    expect(xml).toContain('<testsuites name="agent-qa" tests="1" failures="1" skipped="0"')
+  })
+
+  it('writes the elements inside a testcase in the order failure, rerunFailure, flakyFailure, skipped, system-out', async () => {
+    const failedAgain = testcases(
+      await junitOf(buildSingleTestAttemptsStream({ attempts: ['failed', 'failed'] })),
+    )[0]
+    const passedLater = testcases(
+      await junitOf(buildSingleTestAttemptsStream({ attempts: ['failed', 'passed'] })),
+    )[0]
+    const skippedLater = testcases(
+      await junitOf(
+        buildSuiteAttemptsStream({
+          attempts: [
+            ['passed', 'failed', 'passed'],
+            ['failed', 'skipped', 'skipped'],
+          ],
+        }),
+      ),
+    )[1]
+    const order = ['failure', 'rerunFailure', 'flakyFailure', 'skipped', 'system-out']
+    const seen = [failedAgain, passedLater, skippedLater].map((each) => tags(each ?? ''))
+    expect(seen).toEqual([
+      ['failure', 'rerunFailure', 'system-out'],
+      ['flakyFailure', 'system-out'],
+      ['rerunFailure', 'skipped', 'system-out'],
+    ])
+    for (const each of seen) {
+      expect([...each].sort((a, b) => order.indexOf(a) - order.indexOf(b))).toEqual(each)
+    }
+  })
+
+  it('writes the rerunFailure of a member that failed in the first attempt before the skipped of the last', async () => {
+    const xml = await junitOf(
+      buildSuiteAttemptsStream({
+        attempts: [
+          ['passed', 'failed', 'passed'],
+          ['failed', 'skipped', 'skipped'],
+        ],
+      }),
+    )
+    const cart = testcases(xml)[1] ?? ''
+    expect(tags(cart)).toEqual(['rerunFailure', 'skipped', 'system-out'])
+    expect(cart).toContain('<stackTrace>Attempt: 1\nTest: Cart')
+    expect(xml).toContain('tests="3" failures="1" skipped="2"')
+  })
+
+  it('writes an earlier attempt that timed out with the same elements', async () => {
+    const xml = await junitOf(buildSingleTestAttemptsStream({ attempts: ['timeout', 'passed'] }))
+    expect(xml).toContain('<flakyFailure message="The order total was missing in attempt 1" type="TestFailure">')
+    const suite = await junitOf(
+      buildSuiteAttemptsStream({
+        attempts: [
+          ['passed', 'timeout', 'passed'],
+          ['passed', 'passed', 'passed'],
+        ],
+      }),
+    )
+    expect(testcases(suite)[1]).toContain('<flakyFailure message="Expected the order total')
+  })
+
+  it('types an earlier attempt the infrastructure ended InfrastructureFailure, with its sentence', async () => {
+    const message = 'The remote browser dropped the session.'
+    const xml = await junitOf(
+      buildSingleTestAttemptsStream({
+        attempts: ['failed', 'passed'],
+        earlierInfrastructure: { cause: 'session-disconnected', message },
+      }),
+    )
+    expect(xml).toContain(`<flakyFailure message="${message}" type="InfrastructureFailure">`)
+    const suite = await junitOf(
+      buildSuiteAttemptsStream({
+        attempts: [
+          ['passed', 'passed', 'failed'],
+          ['passed', 'passed', 'passed'],
+        ],
+        earlierInfrastructure: { cause: 'session-unavailable', message },
+      }),
+    )
+    expect(suite).toContain(`<flakyFailure message="${message}" type="InfrastructureFailure">`)
+    expect(suite).not.toContain('type="TestFailure"')
+  })
+
+  it('escapes every value inside the new elements', async () => {
+    const sentence = `Total <b>"0" & 'none'</b>`
+    const escaped = 'Total &lt;b&gt;&quot;0&quot; &amp; &apos;none&apos;&lt;/b&gt;'
+    const xml = await junitOf(
+      buildSingleTestAttemptsStream({ attempts: ['failed', 'passed'], failureSummary: () => sentence }),
+    )
+    expect(xml).toContain(`<flakyFailure message="${escaped}" type="TestFailure">`)
+    expect(xml).toContain(`Failure summary: ${escaped}\n`)
+    expect(xml).not.toContain(sentence)
+  })
+
+  it('leaves out the characters XML forbids and keeps the words, tab, newline and carriage return', async () => {
+    const sentence =
+      '\u001b[31mSetup hook "seed" failed:\u001b[0m\tcode\u0000 7\r\nsee \u001bthe log\uffff'
+    const stepError = '\u001b[1;33mThe Pay button\u0007 stayed disabled\u001b[0m'
+    const written = 'Setup hook &quot;seed&quot; failed:\tcode 7\r\nsee the log'
+    const withColour = (envelopes: RunEventEnvelope[]): RunEventEnvelope[] =>
+      envelopes.map((envelope) =>
+        envelope.type === 'stepFinalized' && 'error' in envelope.payload
+          ? ({ ...envelope, payload: { ...envelope.payload, error: stepError } } as
+              RunEventEnvelope)
+          : envelope,
+      )
+    const forbidden = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/u
+    const junitWith = (attempts: ('failed' | 'passed')[]): Promise<string> =>
+      junitOf(
+        withColour(buildSingleTestAttemptsStream({ attempts, failureSummary: () => sentence })),
+      )
+    const passing = await junitWith(['failed', 'passed'])
+    const failing = await junitWith(['failed', 'failed'])
+    for (const xml of [passing, failing]) {
+      expect(xml).not.toMatch(forbidden)
+      expect(xml).toContain(`Failure summary: ${written}\n`)
+      expect(xml).toContain('Error: The Pay button stayed disabled\n')
+    }
+    expect(passing).toContain(`<flakyFailure message="${written}" type="TestFailure">`)
+    expect(failing).toContain(`<failure message="${written}" type="TestFailure">`)
+    expect(failing).toContain(`<rerunFailure message="${written}" type="TestFailure">`)
+    expect(failing).toMatch(/<system-out>[^<]*\n {3}Error: The Pay button stayed disabled\n/u)
   })
 })
 

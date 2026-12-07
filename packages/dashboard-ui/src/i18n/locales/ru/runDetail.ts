@@ -32,7 +32,6 @@ export default {
   'runDetail.usage.respondedSteps_other': 'ответила модель {{model}} × {{count}} шага',
   'runDetail.member.didNotRun': 'не запускался',
   'runDetail.member.fallbackName': 'Тест {{number}}',
-  'runDetail.member.reran': 'перезапущен после сбоя ×{{times}}',
   'runDetail.evidence.incomplete': 'доказательства неполные',
   'runDetail.screenState.unchanged': 'состояние не изменилось',
   'runDetail.screenState.changed': 'состояние изменилось',
@@ -331,4 +330,42 @@ export default {
   'runDetail.steps.allCached': 'Все действия из кеша',
   'runDetail.steps.cachedAction': 'Действие из кеша',
   'runDetail.steps.inlinePhase': 'до',
+  'runDetail.attempts.label': 'Попытки',
+  'runDetail.attempts.labelFor': 'Попытки: {{name}}',
+  'runDetail.attempts.item': 'Попытка {{number}}',
+  'runDetail.attempts.latest': 'Последняя',
+  'runDetail.attempts.showing': 'Показана попытка {{number}}',
+  'runDetail.attempts.showingFor': 'Показана попытка {{number}}: {{name}}',
+  'runDetail.attempts.notKept':
+    'Этот запуск повторялся. Его предыдущие попытки не сохранены, поэтому показана только последняя попытка.',
+  'runDetail.member.failedInAttempt_one':
+    'Нестабилен: провален в попытке {{attempts}}, затем пройден',
+  'runDetail.member.failedInAttempt_few':
+    'Нестабилен: провален в попытках {{attempts}}, затем пройден',
+  'runDetail.member.failedInAttempt_many':
+    'Нестабилен: провален в попытках {{attempts}}, затем пройден',
+  'runDetail.member.failedInAttempt_other':
+    'Нестабилен: провален в попытках {{attempts}}, затем пройден',
+  'runDetail.member.passedAfterRetry': 'Нестабилен: пройден после повтора',
+  'runDetail.navbar.flakyHint_one':
+    'Нестабилен: {{count}} тест провалился, затем прошёл при повторе',
+  'runDetail.navbar.flakyHint_few':
+    'Нестабилен: {{count}} теста провалились, затем прошли при повторе',
+  'runDetail.navbar.flakyHint_many':
+    'Нестабилен: {{count}} тестов провалились, затем прошли при повторе',
+  'runDetail.navbar.flakyHint_other':
+    'Нестабилен: {{count}} теста провалились, затем прошли при повторе',
+  'runDetail.navbar.infrastructureHint_one': 'Инфраструктура завершила {{count}} тест',
+  'runDetail.navbar.infrastructureHint_few': 'Инфраструктура завершила {{count}} теста',
+  'runDetail.navbar.infrastructureHint_many': 'Инфраструктура завершила {{count}} тестов',
+  'runDetail.navbar.infrastructureHint_other': 'Инфраструктура завершила {{count}} теста',
+  'runDetail.infrastructure.cause.remoteRefused':
+    'Инфраструктура: удалённая среда отклонила сеанс.',
+  'runDetail.infrastructure.cause.sessionUnavailable':
+    'Инфраструктура: не удалось запустить сеанс браузера или устройства.',
+  'runDetail.infrastructure.cause.sessionDisconnected':
+    'Инфраструктура: сеанс браузера или устройства оборвался.',
+  'runDetail.infrastructure.cause.other': 'Тест завершён из-за инфраструктуры ({{cause}}).',
+  'runDetail.usage.withoutEarlierAttempts':
+    'без предыдущих попыток — всего: {{total}} · вход: {{prompt}} · выход: {{completion}}',
 } satisfies Translation<typeof en>

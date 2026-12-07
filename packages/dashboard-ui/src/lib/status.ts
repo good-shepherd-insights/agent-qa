@@ -240,10 +240,6 @@ export function statusBadgeLook(status: string): StatusBadgeLook {
       return { label: t('status.passed'), className: 'bg-emerald-500/15 text-emerald-500 border-emerald-500/20' }
     case 'failed':
       return { label: t('status.failed'), variant: 'destructive' }
-    case 'healed':
-      return { label: t('status.healed'), className: 'bg-amber-500/15 text-amber-500 border-amber-500/20' }
-    case 'flaky':
-      return { label: t('status.flaky'), className: 'bg-amber-500/15 text-amber-500 border-amber-500/20' }
     case 'skipped':
       return { label: t('status.skipped'), variant: 'secondary' }
     case 'cancelled':
@@ -256,5 +252,35 @@ export function statusBadgeLook(status: string): StatusBadgeLook {
       return { label: t('status.pending'), variant: 'outline' }
     default:
       return { label: status, variant: 'outline' }
+  }
+}
+
+export type OutcomeQualifier = 'flaky' | 'healed' | 'infrastructure'
+
+export interface OutcomeFacts {
+  flaky?: boolean
+  infrastructure?: boolean
+}
+
+export interface OutcomeBadgeLook extends StatusBadgeLook {
+  qualifier?: OutcomeQualifier
+}
+
+// A qualifier only says what kind of outcome the badge's own word names.
+export function outcomeBadgeLook(status: string, facts: OutcomeFacts = {}): OutcomeBadgeLook {
+  switch (status) {
+    case 'passed':
+      return facts.flaky
+        ? { ...statusBadgeLook('passed'), qualifier: 'flaky' }
+        : statusBadgeLook('passed')
+    case 'healed':
+      return { ...statusBadgeLook('passed'), qualifier: facts.flaky ? 'flaky' : 'healed' }
+    case 'failed':
+    case 'timeout':
+      return facts.infrastructure
+        ? { ...statusBadgeLook(status), qualifier: 'infrastructure' }
+        : statusBadgeLook(status)
+    default:
+      return statusBadgeLook(status)
   }
 }

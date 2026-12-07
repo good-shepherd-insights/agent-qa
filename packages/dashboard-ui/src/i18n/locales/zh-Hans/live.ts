@@ -123,4 +123,12 @@ export default {
   'live.run.testFallback': '测试 {{number}}',
   'live.steps.empty': '等待第一个步骤',
   'live.steps.memberFallback': '成员 {{number}}',
+  'live.run.retry.suiteAtStep':
+    '“{{test}}”在第 {{step}} 步失败。正在重新运行套件，第 {{attempt}} 次尝试，共 {{total}} 次。',
+  'live.run.retry.suite':
+    '“{{test}}”失败。正在重新运行套件，第 {{attempt}} 次尝试，共 {{total}} 次。',
+  'live.run.retry.testAtStep':
+    '“{{test}}”在第 {{step}} 步失败。正在重新运行该测试，第 {{attempt}} 次尝试，共 {{total}} 次。',
+  'live.run.retry.test':
+    '“{{test}}”失败。正在重新运行该测试，第 {{attempt}} 次尝试，共 {{total}} 次。',
 } satisfies Translation<typeof en>

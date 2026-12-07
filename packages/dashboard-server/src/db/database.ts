@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { MIGRATIONS, SCHEMA_VERSION, type DashboardMigration } from './schema.js'
+import {
+  MIGRATIONS,
+  SCHEMA_VERSION,
+  UPGRADE_FROM_VERSION_2,
+  type DashboardMigration,
+} from './schema.js'
 import {
   completeRunOwnership,
   defaultRunOwnership,
@@ -25,6 +30,8 @@ import {
   ModelUsageSchema,
   type ModelUsage,
   RunStepTokenUsageSchema,
+  type RunDetailEarlierAttempts,
+  type RunDetailEarlierMember,
   type RunDetailMember,
   type RunDetailRows,
   type RunDetailStep,
@@ -75,6 +82,7 @@ export interface RunRow {
   createdAt: string
   members?: RunMemberSummary[]
   memberOutcome?: string | null
+  flakyTests?: number
 }
 
 export interface TestRef {
@@ -89,6 +97,7 @@ export interface RunMemberSummary {
   suiteId: string | null
   name: string | null
   outcome: string | null
+  flaky?: boolean
 }
 
 export interface RunArtifactRow {
@@ -123,6 +132,8 @@ interface ExecutionLogRow {
   returnData: unknown | null
   variables: Record<string, string> | null
   createdAt: string
+  // Absent on a row written before attempts were kept, or for a hook run outside any member.
+  attempt?: number
 }
 
 interface InsertExecutionLogInput {
@@ -142,6 +153,7 @@ interface InsertExecutionLogInput {
   stderr?: string | null
   returnData?: unknown | null
   variables?: Record<string, string> | null
+  attempt?: number
 }
 
 interface RunsFilter {
@@ -241,6 +253,7 @@ function parseJsonColumn(value: unknown): unknown {
 function mapRunMemberRow(row: Record<string, unknown>): RunDetailMember {
   const outcome = optionalText(row.outcome)
   const recording = parseJsonColumn(row.recording_json)
+  const infrastructure = parseJsonColumn(row.infrastructure_json)
   return {
     testIndex: row.test_index as number,
     ...(optionalText(row.test_id) === undefined ? {} : { testId: row.test_id as string }),
@@ -258,6 +271,9 @@ function mapRunMemberRow(row: Record<string, unknown>): RunDetailMember {
     ...(optionalInt(row.retry_count) === undefined ? {} : { retryCount: row.retry_count as number }),
     attempts: (optionalInt(row.attempts) ?? 1),
     ...(recording === undefined ? {} : { recording: recording as RunDetailMember['recording'] }),
+    ...(infrastructure === undefined
+      ? {}
+      : { infrastructure: infrastructure as RunDetailMember['infrastructure'] }),
   }
 }
 
@@ -268,6 +284,48 @@ function stepModelName(usage: ModelUsage): string | undefined {
   const declared = roles.flatMap((role) => (role?.declared === undefined ? [] : [role.declared.modelId]))
   const names = [...new Set(responding.length > 0 ? responding : declared)].sort()
   return names.length > 0 ? names.join(' + ') : undefined
+}
+
+// Each member's last attempt in the runs `wanted_runs` lists. It is the highest attempt of the
+// member's rows per attempt, which a skipped member has too; a member with none, as in a file
+// upgraded from version 2, takes the highest attempt its own step and sub-action rows have, its
+// only kept attempt.
+const MEMBER_LAST_ATTEMPTS = `
+  kept_attempts AS (
+    SELECT run_id, test_index, attempt, 1 AS recorded FROM run_member_attempts
+    WHERE run_id IN (SELECT run_id FROM wanted_runs)
+    UNION ALL SELECT run_id, test_index, attempt, 0 FROM run_steps
+    WHERE run_id IN (SELECT run_id FROM wanted_runs)
+    UNION ALL SELECT run_id, test_index, attempt, 0 FROM run_sub_actions
+    WHERE run_id IN (SELECT run_id FROM wanted_runs)
+  ),
+  last_attempts AS (
+    SELECT run_id, test_index,
+      COALESCE(MAX(CASE WHEN recorded = 1 THEN attempt END), MAX(attempt)) AS attempt
+    FROM kept_attempts GROUP BY run_id, test_index
+  )
+`
+
+// Bound to one run id.
+const ONE_RUN_LAST_ATTEMPTS = `WITH wanted_runs AS (SELECT ? AS run_id), ${MEMBER_LAST_ATTEMPTS}`
+
+function mapEarlierMemberRow(row: Record<string, unknown>): RunDetailEarlierMember {
+  const outcome = optionalText(row.outcome)
+  const recording = parseJsonColumn(row.recording_json)
+  const infrastructure = parseJsonColumn(row.infrastructure_json)
+  return {
+    testIndex: row.test_index as number,
+    attempt: row.attempt as number,
+    ...(outcome === undefined ? {} : { outcome: outcome as RunDetailEarlierMember['outcome'] }),
+    ...(optionalInt(row.duration_ms) === undefined ? {} : { durationMs: row.duration_ms as number }),
+    ...(optionalText(row.failure_summary) === undefined
+      ? {}
+      : { failureSummary: row.failure_summary as string }),
+    ...(recording === undefined ? {} : { recording: recording as RunDetailEarlierMember['recording'] }),
+    ...(infrastructure === undefined
+      ? {}
+      : { infrastructure: infrastructure as RunDetailEarlierMember['infrastructure'] }),
+  }
 }
 
 function mapRunStepRow(row: Record<string, unknown>): RunDetailStep {
@@ -340,12 +398,37 @@ function mapRunSubActionRow(row: Record<string, unknown>): RunDetailSubAction {
   }
 }
 
+export interface DashboardUpgrade {
+  fromVersion: number
+  sql: readonly string[]
+}
+
+const UPGRADE: DashboardUpgrade = { fromVersion: 2, sql: UPGRADE_FROM_VERSION_2 }
+
+class UpgradeStatementFailedError extends Error {
+  constructor(cause: unknown) {
+    super('The runs database upgrade failed and was rolled back.', { cause })
+    this.name = 'UpgradeStatementFailedError'
+  }
+}
+
+class UpgradeLockHeldError extends Error {
+  constructor(cause: unknown) {
+    super('Another process held the runs database write lock past the upgrade wait.', { cause })
+    this.name = 'UpgradeLockHeldError'
+  }
+}
+
+// Returns whether this call upgraded the file; a fresh file is created at the current version.
 export function runSqliteMigrations(
   db: DashboardSqliteDatabase,
   migrations: readonly DashboardMigration[],
   schemaVersion: number,
-): void {
-  if (assertSupportedUserVersion(db, schemaVersion) === schemaVersion) return
+  upgrade?: DashboardUpgrade,
+): boolean {
+  const upgradable = upgrade?.fromVersion
+  const opened = assertSupportedUserVersion(db, schemaVersion, upgradable)
+  if (opened === schemaVersion) return false
 
   const runnableMigrations = migrations.filter(migration => migration.version <= schemaVersion)
   const terminal = runnableMigrations.length === 1 ? runnableMigrations[0] : undefined
@@ -357,17 +440,46 @@ export function runSqliteMigrations(
     )
   }
 
+  const progress = { upgrading: false }
   db.pragma('foreign_keys = OFF')
   try {
     // Another opener may have stamped the file after the read above.
     const runAll = db.transaction(() => {
-      if (assertSupportedUserVersion(db, schemaVersion) === schemaVersion) return
-      for (const sql of terminal.sql) {
+      const version = assertSupportedUserVersion(db, schemaVersion, upgradable)
+      if (version === schemaVersion) return false
+      if (version === 0 || upgrade === undefined) {
+        for (const sql of terminal.sql) {
+          db.exec(sql)
+        }
+        db.pragma(`user_version = ${terminal.version}`)
+        return false
+      }
+      progress.upgrading = true
+      for (const sql of upgrade.sql) {
         db.exec(sql)
       }
-      db.pragma(`user_version = ${terminal.version}`)
+      const broken = db.pragma('foreign_key_check') as unknown[]
+      if (broken.length > 0) {
+        throw new Error(`foreign_key_check found ${broken.length} row(s) with a missing parent`)
+      }
+      db.pragma(`user_version = ${schemaVersion}`)
+      return true
     }, { immediate: true })
-    runAll()
+    const pause = new Int32Array(new SharedArrayBuffer(4))
+    const started = Date.now()
+    for (;;) {
+      try {
+        return runAll()
+      } catch (error) {
+        // The transaction has rolled back; a commit that failed is a failed upgrade too.
+        if (progress.upgrading) throw new UpgradeStatementFailedError(error)
+        // A busy BEGIN IMMEDIATE on a version 2 file means another process is upgrading it.
+        if (opened !== upgradable || !isSqliteBusy(error)) throw error
+        if (db.pragma('user_version', { simple: true }) === schemaVersion) return false
+        if (Date.now() - started >= UPGRADE_WAIT_LIMIT_MS) throw new UpgradeLockHeldError(error)
+        Atomics.wait(pause, 0, 0, WAL_RETRY_STEP_MS)
+      }
+    }
   } finally {
     db.pragma('foreign_keys = ON')
   }
@@ -390,9 +502,13 @@ class UnsupportedUserVersionError extends Error {
   }
 }
 
-function assertSupportedUserVersion(db: DashboardSqliteDatabase, schemaVersion: number): number {
+function assertSupportedUserVersion(
+  db: DashboardSqliteDatabase,
+  schemaVersion: number,
+  upgradable?: number,
+): number {
   const currentVersion = db.pragma('user_version', { simple: true }) as number
-  if (currentVersion !== 0 && currentVersion !== schemaVersion) {
+  if (currentVersion !== 0 && currentVersion !== schemaVersion && currentVersion !== upgradable) {
     throw new UnsupportedUserVersionError(currentVersion, schemaVersion)
   }
   return currentVersion
@@ -401,6 +517,13 @@ function assertSupportedUserVersion(db: DashboardSqliteDatabase, schemaVersion: 
 const SQLITE_BUSY = 5
 const WAL_RETRY_STEP_MS = 25
 const WAL_RETRY_LIMIT_MS = 5000
+// The largest file probed took 15.8 s to upgrade.
+const UPGRADE_WAIT_LIMIT_MS = 60_000
+
+function isSqliteBusy(error: unknown): boolean {
+  const errcode = (error as { errcode?: unknown } | null)?.errcode
+  return typeof errcode === 'number' && (errcode & 0xff) === SQLITE_BUSY
+}
 
 // A fresh file's WAL switch can return SQLITE_BUSY past busy_timeout; the wait is `Atomics.wait`.
 function enableWalMode(db: DashboardSqliteDatabase): void {
@@ -410,9 +533,7 @@ function enableWalMode(db: DashboardSqliteDatabase): void {
       db.pragma('journal_mode = WAL')
       return
     } catch (error) {
-      const errcode = (error as { errcode?: unknown } | null)?.errcode
-      const busy = typeof errcode === 'number' && (errcode & 0xff) === SQLITE_BUSY
-      if (!busy || waited >= WAL_RETRY_LIMIT_MS) throw error
+      if (!isSqliteBusy(error) || waited >= WAL_RETRY_LIMIT_MS) throw error
       Atomics.wait(pause, 0, 0, WAL_RETRY_STEP_MS)
     }
   }
@@ -435,10 +556,41 @@ export class RunsDatabaseVersionRefusedError extends Error {
   }
 }
 
+// Names no row content: only the file and the SQLite error.
+export class RunsDatabaseUpgradeFailedError extends Error {
+  readonly dbPath: string
+
+  constructor(dbPath: string, cause: unknown) {
+    const reason = (cause instanceof Error ? cause.message : String(cause)).replace(/\.$/, '')
+    super(
+      `The dashboard database ${dbPath} could not be upgraded to version ${SCHEMA_VERSION}: ${reason}. `
+        + 'The file is unchanged. Fix the cause, such as a full disk, and run the command again.',
+      { cause },
+    )
+    this.name = 'RunsDatabaseUpgradeFailedError'
+    this.dbPath = dbPath
+  }
+}
+
+export class RunsDatabaseUpgradeBusyError extends Error {
+  readonly dbPath: string
+
+  constructor(dbPath: string, cause: unknown) {
+    super(
+      `Another agent-qa process is upgrading the dashboard database at ${dbPath}. `
+        + 'Run the command again in a moment.',
+      { cause },
+    )
+    this.name = 'RunsDatabaseUpgradeBusyError'
+    this.dbPath = dbPath
+  }
+}
+
 export class DashboardDatabase {
   private db: DashboardSqliteDatabase
   readonly runOwnership: RunOwnership
   readonly dbPath: string
+  readonly upgraded: boolean
   private readonly ownStamps = new Map<string, RunOwner>()
 
   constructor({
@@ -452,20 +604,26 @@ export class DashboardDatabase {
     try {
       this.db.pragma('busy_timeout = 5000')
       // Refuse before WAL mode rewrites the file header.
-      assertSupportedUserVersion(this.db, SCHEMA_VERSION)
+      assertSupportedUserVersion(this.db, SCHEMA_VERSION, UPGRADE.fromVersion)
       enableWalMode(this.db)
-      this.runMigrations()
+      this.upgraded = this.runMigrations()
     } catch (error) {
       this.db.close()
       if (error instanceof UnsupportedUserVersionError) {
         throw new RunsDatabaseVersionRefusedError(resolve(dbPath), error)
       }
+      if (error instanceof UpgradeStatementFailedError) {
+        throw new RunsDatabaseUpgradeFailedError(resolve(dbPath), error.cause)
+      }
+      if (error instanceof UpgradeLockHeldError) {
+        throw new RunsDatabaseUpgradeBusyError(resolve(dbPath), error.cause)
+      }
       throw error
     }
   }
 
-  private runMigrations(): void {
-    runSqliteMigrations(this.db, MIGRATIONS, SCHEMA_VERSION)
+  private runMigrations(): boolean {
+    return runSqliteMigrations(this.db, MIGRATIONS, SCHEMA_VERSION, UPGRADE)
   }
 
   insertRun(run: {
@@ -714,13 +872,15 @@ export class DashboardDatabase {
     failureSummary?: string
     retryCount?: number
     recording?: RunDetailMember['recording']
+    infrastructure?: RunDetailMember['infrastructure']
   }): void {
     this.db.prepare(`
       INSERT INTO run_members (
         run_id, test_index, test_id, name, file_path, suite_id, suite_name, suite_index,
-        total_steps, outcome, duration_ms, failure_summary, retry_count, recording_json
+        total_steps, outcome, duration_ms, failure_summary, retry_count, recording_json,
+        infrastructure_json
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(run_id, test_index) DO UPDATE SET
         test_id = COALESCE(excluded.test_id, run_members.test_id),
         name = COALESCE(excluded.name, run_members.name),
@@ -733,7 +893,8 @@ export class DashboardDatabase {
         duration_ms = COALESCE(excluded.duration_ms, run_members.duration_ms),
         failure_summary = COALESCE(excluded.failure_summary, run_members.failure_summary),
         retry_count = COALESCE(excluded.retry_count, run_members.retry_count),
-        recording_json = COALESCE(excluded.recording_json, run_members.recording_json)
+        recording_json = COALESCE(excluded.recording_json, run_members.recording_json),
+        infrastructure_json = COALESCE(excluded.infrastructure_json, run_members.infrastructure_json)
     `).run(
       member.runId,
       member.testIndex,
@@ -749,6 +910,45 @@ export class DashboardDatabase {
       member.failureSummary ?? null,
       member.retryCount ?? null,
       member.recording === undefined ? null : JSON.stringify(member.recording),
+      member.infrastructure === undefined ? null : JSON.stringify(member.infrastructure),
+    )
+  }
+
+  // One row per member per attempt, in the same `COALESCE` form, so a later event keeps what an
+  // earlier one wrote.
+  upsertRunMemberAttempt(row: {
+    runId: string
+    testIndex: number
+    attempt: number
+    outcome?: string
+    durationMs?: number
+    failureSummary?: string
+    recording?: RunDetailMember['recording']
+    infrastructure?: RunDetailMember['infrastructure']
+  }): void {
+    this.db.prepare(`
+      INSERT INTO run_member_attempts (
+        run_id, test_index, attempt, outcome, duration_ms, failure_summary, recording_json,
+        infrastructure_json
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(run_id, test_index, attempt) DO UPDATE SET
+        outcome = COALESCE(excluded.outcome, run_member_attempts.outcome),
+        duration_ms = COALESCE(excluded.duration_ms, run_member_attempts.duration_ms),
+        failure_summary = COALESCE(excluded.failure_summary, run_member_attempts.failure_summary),
+        recording_json = COALESCE(excluded.recording_json, run_member_attempts.recording_json),
+        infrastructure_json = COALESCE(
+          excluded.infrastructure_json, run_member_attempts.infrastructure_json
+        )
+    `).run(
+      row.runId,
+      row.testIndex,
+      row.attempt,
+      row.outcome ?? null,
+      row.durationMs ?? null,
+      row.failureSummary ?? null,
+      row.recording === undefined ? null : JSON.stringify(row.recording),
+      row.infrastructure === undefined ? null : JSON.stringify(row.infrastructure),
     )
   }
 
@@ -764,22 +964,17 @@ export class DashboardDatabase {
     this.db.prepare(`
       UPDATE run_members
       SET outcome = NULL, duration_ms = NULL, failure_summary = NULL, retry_count = NULL,
-        recording_json = NULL
+        recording_json = NULL, infrastructure_json = NULL
       WHERE run_id = ? AND test_index = ?
     `).run(runId, testIndex)
   }
 
-  // Scoped to the handle: a retry drops its steps, sub-actions and hook rows; the member row stays.
-  deleteMemberProjection(runId: string, testIndex: number): void {
-    this.db.prepare('DELETE FROM run_steps WHERE run_id = ? AND test_index = ?').run(runId, testIndex)
-    this.db.prepare('DELETE FROM run_sub_actions WHERE run_id = ? AND test_index = ?').run(runId, testIndex)
-    this.db.prepare('DELETE FROM execution_logs WHERE run_id = ? AND test_index = ?').run(runId, testIndex)
-  }
-
-  // `INSERT OR REPLACE`, so a re-run's last attempt wins; tokens stay NULL when absent, never 0.
+  // `INSERT OR REPLACE`: a second write of the same step of the same attempt replaces the first,
+  // and each attempt keeps its own row. Tokens stay NULL when absent, never 0.
   insertRunStep(step: {
     runId: string
     testIndex: number
+    attempt?: number
     stepIndex: number
     stepText?: string
     cacheStatus: string
@@ -796,14 +991,15 @@ export class DashboardDatabase {
   }): void {
     this.db.prepare(`
       INSERT OR REPLACE INTO run_steps (
-        run_id, test_index, step_index, step_text, cache_status, verifier_verdict,
+        run_id, test_index, attempt, step_index, step_text, cache_status, verifier_verdict,
         self_heal_occurred, brief_digest, status, duration_ms, error,
         prompt_tokens, completion_tokens, total_tokens, evidence_json, variable_snapshot_json, model_usage_json
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       step.runId,
       step.testIndex,
+      step.attempt ?? 0,
       step.stepIndex,
       step.stepText ?? null,
       step.cacheStatus,
@@ -832,6 +1028,7 @@ export class DashboardDatabase {
   insertRunSubAction(subAction: {
     runId: string
     testIndex: number
+    attempt?: number
     stepIndex: number
     subActionIndex: number
     plan: string
@@ -846,14 +1043,15 @@ export class DashboardDatabase {
   }): void {
     this.db.prepare(`
       INSERT OR REPLACE INTO run_sub_actions (
-        run_id, test_index, step_index, sub_action_index, plan, planned_action, grounding,
+        run_id, test_index, attempt, step_index, sub_action_index, plan, planned_action, grounding,
         result, screen_state_hash, screen_state_hash_after, artifact_refs, evidence_state_json,
         recording_offset_ms
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       subAction.runId,
       subAction.testIndex,
+      subAction.attempt ?? 0,
       subAction.stepIndex,
       subAction.subActionIndex,
       subAction.plan,
@@ -869,25 +1067,67 @@ export class DashboardDatabase {
   }
 
   // `undefined` when no run row exists; a run that projected nothing answers three empty arrays.
+  // The top level is each member's last attempt only, so a step index names one row there; the
+  // attempts below it ride `earlierAttempts`, present only when a member kept one. A plain `BEGIN`
+  // pins one snapshot for all its statements and takes no write lock.
   readRunDetailRows(runId: string): RunDetailRows | undefined {
+    return this.db.transaction(() => this.readRunDetailRowsInSnapshot(runId))()
+  }
+
+  private readRunDetailRowsInSnapshot(runId: string): RunDetailRows | undefined {
     const run = this.db.prepare('SELECT id FROM runs WHERE id = ?').get(runId) as { id: string } | undefined
     if (run === undefined) return undefined
 
     const memberRows = this.db.prepare(
       'SELECT * FROM run_members WHERE run_id = ? ORDER BY test_index',
     ).all(runId) as Record<string, unknown>[]
-    const stepRows = this.db.prepare(
-      'SELECT * FROM run_steps WHERE run_id = ? ORDER BY test_index, step_index',
+    const attemptRows = this.db.prepare(
+      'SELECT * FROM run_member_attempts WHERE run_id = ? ORDER BY test_index, attempt',
     ).all(runId) as Record<string, unknown>[]
-    const subActionRows = this.db.prepare(
-      'SELECT * FROM run_sub_actions WHERE run_id = ? ORDER BY test_index, step_index, sub_action_index',
-    ).all(runId) as Record<string, unknown>[]
+    const rowsOfAttempts = (table: 'run_steps' | 'run_sub_actions', kept: '=' | '<', order: string) =>
+      this.db.prepare(`
+        ${ONE_RUN_LAST_ATTEMPTS}
+        SELECT ${table}.* FROM ${table}
+        JOIN last_attempts ON last_attempts.run_id = ${table}.run_id
+          AND last_attempts.test_index = ${table}.test_index
+          AND ${table}.attempt ${kept} last_attempts.attempt
+        WHERE ${table}.run_id = ?
+        ORDER BY ${order}
+      `).all(runId, runId) as Record<string, unknown>[]
+    const stepOrder = 'run_steps.test_index, run_steps.attempt, run_steps.step_index'
+    const subActionOrder = 'run_sub_actions.test_index, run_sub_actions.attempt, '
+      + 'run_sub_actions.step_index, run_sub_actions.sub_action_index'
+
+    // A member's rows per attempt decide its last attempt, as `last_attempts` reads them.
+    const lastAttempt = new Map<number, Record<string, unknown>>()
+    for (const row of attemptRows) lastAttempt.set(row.test_index as number, row)
+    const earlierMembers = attemptRows
+      .filter(row => lastAttempt.get(row.test_index as number) !== row)
+      .map(row => mapEarlierMemberRow(row))
+    const earlierAttempts: RunDetailEarlierAttempts = {
+      members: earlierMembers,
+      steps: rowsOfAttempts('run_steps', '<', stepOrder)
+        .map(row => ({ ...mapRunStepRow(row), attempt: row.attempt as number })),
+      subActions: rowsOfAttempts('run_sub_actions', '<', subActionOrder)
+        .map(row => ({ ...mapRunSubActionRow(row), attempt: row.attempt as number })),
+    }
+    const keptEarlier = earlierAttempts.members.length > 0 || earlierAttempts.steps.length > 0
+      || earlierAttempts.subActions.length > 0
 
     return {
       runId,
-      members: memberRows.map(row => mapRunMemberRow(row)),
-      steps: stepRows.map(row => mapRunStepRow(row)),
-      subActions: subActionRows.map(row => mapRunSubActionRow(row)),
+      members: memberRows.map((row) => {
+        const member = mapRunMemberRow(row)
+        const last = lastAttempt.get(member.testIndex)
+        const attempt = optionalInt(last?.attempt)
+        if (attempt === undefined || attempt === 0) return member
+        const attemptDurationMs = optionalInt(last?.duration_ms)
+        return { ...member, attempt, ...(attemptDurationMs === undefined ? {} : { attemptDurationMs }) }
+      }),
+      steps: rowsOfAttempts('run_steps', '=', stepOrder).map(row => mapRunStepRow(row)),
+      subActions: rowsOfAttempts('run_sub_actions', '=', subActionOrder)
+        .map(row => mapRunSubActionRow(row)),
+      ...(keptEarlier ? { earlierAttempts } : {}),
     }
   }
 
@@ -1054,7 +1294,8 @@ export class DashboardDatabase {
     for (let offset = 0; offset < runs.length; offset += 400) {
       const batch = runs.slice(offset, offset + 400)
       const rows = this.db.prepare(`
-        SELECT run_id, test_index, test_id, file_path, suite_id, name, outcome FROM run_members
+        SELECT run_id, test_index, test_id, file_path, suite_id, name, outcome, attempts
+        FROM run_members
         WHERE run_id IN (${batch.map(() => '?').join(',')})
         ORDER BY run_id, test_index
       `).all(...batch.map(run => run.id)) as Array<{
@@ -1065,10 +1306,13 @@ export class DashboardDatabase {
         suite_id: string | null
         name: string | null
         outcome: string | null
+        attempts: number
       }>
       const byId = new Map<string, RunMemberSummary[]>()
       for (const row of rows) {
         const members = byId.get(row.run_id) ?? []
+        // `attempts` is the member's own failed attempts plus one, a quarantined member's too.
+        const flaky = row.attempts > 1 && (row.outcome === 'passed' || row.outcome === 'healed')
         members.push({
           testIndex: row.test_index,
           testId: row.test_id,
@@ -1076,10 +1320,15 @@ export class DashboardDatabase {
           suiteId: row.suite_id,
           name: row.name,
           outcome: row.outcome,
+          ...(flaky ? { flaky: true } : {}),
         })
         byId.set(row.run_id, members)
       }
-      for (const run of batch) run.members = byId.get(run.id) ?? []
+      for (const run of batch) {
+        run.members = byId.get(run.id) ?? []
+        const flakyTests = run.members.filter(member => member.flaky).length
+        if (flakyTests > 0) run.flakyTests = flakyTests
+      }
     }
     return runs
   }
@@ -1363,17 +1612,20 @@ export class DashboardDatabase {
     return { artifact: this.getRunArtifact(runId) }
   }
 
-  // Read off `run_steps.self_heal_occurred`, the bus payload's own boolean.
+  // Read off `run_steps.self_heal_occurred`, the bus payload's own boolean, on each member's last
+  // attempt only: a step healed in an attempt a retry ended does not make the run healed.
   private getHealedRunIds(runIds: string[]): Set<string> {
     if (runIds.length === 0) return new Set()
 
-    const placeholders = runIds.map(() => '?').join(', ')
     const rows = this.db.prepare(`
-      SELECT DISTINCT run_id
+      WITH wanted_runs AS (SELECT value AS run_id FROM json_each(?)), ${MEMBER_LAST_ATTEMPTS}
+      SELECT DISTINCT run_steps.run_id
       FROM run_steps
-      WHERE self_heal_occurred = 1
-        AND run_id IN (${placeholders})
-    `).all(...runIds) as Array<{ run_id: string }>
+      JOIN last_attempts ON last_attempts.run_id = run_steps.run_id
+        AND last_attempts.test_index = run_steps.test_index
+        AND last_attempts.attempt = run_steps.attempt
+      WHERE run_steps.self_heal_occurred = 1
+    `).all(JSON.stringify(runIds)) as Array<{ run_id: string }>
 
     return new Set(rows.map((row) => row.run_id))
   }
@@ -1476,6 +1728,7 @@ export class DashboardDatabase {
       })
 
     const runIds = runs.map((run) => run.id)
+    // A token total counts the steps of every attempt, so a retried run's cost includes its retries.
     const totalTokens = runIds.length > 0
       ? ((this.db.prepare(`
           SELECT COALESCE(SUM(total_tokens), 0) as total_tokens
@@ -1506,6 +1759,7 @@ export class DashboardDatabase {
     if (opts.to) { conditions.push('r.started_at <= ?'); params.push(opts.to) }
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''
 
+    // A token total counts the steps of every attempt, so a retried run's cost includes its retries.
     const rows = this.db.prepare(`
       SELECT
         r.id as run_id,
@@ -1617,6 +1871,7 @@ export class DashboardDatabase {
     if (opts.from) { stepConditions.push('r.started_at >= ?'); stepParams.push(opts.from) }
     if (opts.to) { stepConditions.push('r.started_at <= ?'); stepParams.push(opts.to) }
     const stepWhere = stepConditions.length > 0 ? `WHERE ${stepConditions.join(' AND ')}` : ''
+    // A token total counts the steps of every attempt, and so does its count of unmeasured steps.
     const stepRows = this.db.prepare(`
       SELECT
         DATE(COALESCE(r.started_at, r.created_at)) as date,
@@ -1926,8 +2181,8 @@ export class DashboardDatabase {
 
   insertExecutionLog(data: InsertExecutionLogInput): void {
     const stmt = this.db.prepare(`
-      INSERT INTO execution_logs (id, run_id, step_id, type, name, hook_id, phase, status, duration, stdout, stderr, return_data, variables, test_index, step_index)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO execution_logs (id, run_id, step_id, type, name, hook_id, phase, status, duration, stdout, stderr, return_data, variables, test_index, step_index, attempt)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     stmt.run(
       data.id,
@@ -1945,6 +2200,7 @@ export class DashboardDatabase {
       data.variables != null ? JSON.stringify(data.variables) : null,
       data.testIndex ?? null,
       data.stepIndex ?? null,
+      data.attempt ?? null,
     )
   }
 
@@ -1973,6 +2229,7 @@ export class DashboardDatabase {
       returnData: r.return_data ? JSON.parse(r.return_data as string) : null,
       variables: r.variables ? JSON.parse(r.variables as string) : null,
       createdAt: r.created_at as string,
+      ...(typeof r.attempt === 'number' ? { attempt: r.attempt } : {}),
     }))
   }
 

@@ -18,7 +18,6 @@ export default {
   'runDetail.usage.respondedSteps_other': '응답 모델: {{model}} × {{count}}단계',
   'runDetail.member.didNotRun': '실행되지 않음',
   'runDetail.member.fallbackName': '테스트 {{number}}',
-  'runDetail.member.reran': '실패 후 재실행 ×{{times}}',
   'runDetail.evidence.incomplete': '증거 불완전',
   'runDetail.screenState.unchanged': '상태 변경 없음',
   'runDetail.screenState.changed': '상태 변경됨',
@@ -263,4 +262,24 @@ export default {
   'runDetail.steps.allCached': '모든 동작이 캐시됨',
   'runDetail.steps.cachedAction': '캐시된 동작',
   'runDetail.steps.inlinePhase': '사전',
+  'runDetail.attempts.label': '시도',
+  'runDetail.attempts.labelFor': '{{name}}의 시도',
+  'runDetail.attempts.item': '시도 {{number}}',
+  'runDetail.attempts.latest': '최신',
+  'runDetail.attempts.showing': '시도 {{number}} 표시 중',
+  'runDetail.attempts.showingFor': '{{name}}의 시도 {{number}} 표시 중',
+  'runDetail.attempts.notKept':
+    '이 실행은 재시도되었습니다. 이전 시도는 보관되지 않아 마지막 시도만 표시합니다.',
+  'runDetail.member.failedInAttempt_other': '불안정: 시도 {{attempts}}에서 실패한 후 통과',
+  'runDetail.member.passedAfterRetry': '불안정: 재시도 후 통과',
+  'runDetail.navbar.flakyHint_other': '불안정: 테스트 {{count}}개가 실패한 뒤 재시도에서 통과함',
+  'runDetail.navbar.infrastructureHint_other': '인프라 문제로 테스트 {{count}}개가 종료됨',
+  'runDetail.infrastructure.cause.remoteRefused': '인프라: 원격 환경이 세션을 거부했습니다.',
+  'runDetail.infrastructure.cause.sessionUnavailable':
+    '인프라: 브라우저 또는 기기 세션을 시작하지 못했습니다.',
+  'runDetail.infrastructure.cause.sessionDisconnected':
+    '인프라: 브라우저 또는 기기 세션이 끊겼습니다.',
+  'runDetail.infrastructure.cause.other': '인프라 문제로 이 테스트가 종료되었습니다({{cause}}).',
+  'runDetail.usage.withoutEarlierAttempts':
+    '이전 시도 제외: 총 {{total}} · 입력 {{prompt}} · 출력 {{completion}}',
 } satisfies Translation<typeof en>

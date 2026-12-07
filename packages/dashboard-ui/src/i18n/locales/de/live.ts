@@ -138,4 +138,12 @@ export default {
   'live.run.testFallback': 'Test {{number}}',
   'live.steps.empty': 'Warten auf den ersten Schritt',
   'live.steps.memberFallback': 'Mitglied {{number}}',
+  'live.run.retry.suiteAtStep':
+    '„{{test}}“ ist bei Schritt {{step}} fehlgeschlagen. Die Suite wird erneut ausgeführt, Versuch {{attempt}} von {{total}}.',
+  'live.run.retry.suite':
+    '„{{test}}“ ist fehlgeschlagen. Die Suite wird erneut ausgeführt, Versuch {{attempt}} von {{total}}.',
+  'live.run.retry.testAtStep':
+    '„{{test}}“ ist bei Schritt {{step}} fehlgeschlagen. Der Test wird erneut ausgeführt, Versuch {{attempt}} von {{total}}.',
+  'live.run.retry.test':
+    '„{{test}}“ ist fehlgeschlagen. Der Test wird erneut ausgeführt, Versuch {{attempt}} von {{total}}.',
 } satisfies Translation<typeof en>

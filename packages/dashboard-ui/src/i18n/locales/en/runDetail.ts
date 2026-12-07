@@ -21,7 +21,6 @@ export default {
   'runDetail.usage.respondedSteps_other': 'responded as {{model}} × {{count}} steps',
   'runDetail.member.didNotRun': 'did not run',
   'runDetail.member.fallbackName': 'Test {{number}}',
-  'runDetail.member.reran': 're-ran after failure ×{{times}}',
   'runDetail.evidence.incomplete': 'evidence incomplete',
   'runDetail.screenState.unchanged': 'state unchanged',
   'runDetail.screenState.changed': 'state changed',
@@ -284,4 +283,27 @@ export default {
   'runDetail.steps.allCached': 'All actions cached',
   'runDetail.steps.cachedAction': 'Cached action',
   'runDetail.steps.inlinePhase': 'pre',
+  'runDetail.attempts.label': 'Attempts',
+  'runDetail.attempts.labelFor': 'Attempts of {{name}}',
+  'runDetail.attempts.item': 'Attempt {{number}}',
+  'runDetail.attempts.latest': 'Latest',
+  'runDetail.attempts.showing': 'Showing attempt {{number}}',
+  'runDetail.attempts.showingFor': 'Showing attempt {{number}} of {{name}}',
+  'runDetail.attempts.notKept':
+    'This run was retried. Its earlier attempts were not kept, so only the last attempt is shown.',
+  'runDetail.member.failedInAttempt_one': 'Flaky: failed in attempt {{attempts}}, then passed',
+  'runDetail.member.failedInAttempt_other': 'Flaky: failed in attempts {{attempts}}, then passed',
+  'runDetail.member.passedAfterRetry': 'Flaky: passed after a retry',
+  'runDetail.navbar.flakyHint_one': 'Flaky: {{count}} test failed, then passed on a retry',
+  'runDetail.navbar.flakyHint_other': 'Flaky: {{count}} tests failed, then passed on a retry',
+  'runDetail.navbar.infrastructureHint_one': 'Infrastructure ended {{count}} test',
+  'runDetail.navbar.infrastructureHint_other': 'Infrastructure ended {{count}} tests',
+  'runDetail.infrastructure.cause.remoteRefused': 'Infrastructure: the remote refused the session.',
+  'runDetail.infrastructure.cause.sessionUnavailable':
+    'Infrastructure: no browser or device session could be started.',
+  'runDetail.infrastructure.cause.sessionDisconnected':
+    'Infrastructure: the browser or device session dropped.',
+  'runDetail.infrastructure.cause.other': 'Infrastructure ended this test ({{cause}}).',
+  'runDetail.usage.withoutEarlierAttempts':
+    'without earlier attempts: {{total}} total · {{prompt}} in · {{completion}} out',
 } as const

@@ -4,7 +4,6 @@ export default {
   'status.timedOut': 'Timed out',
   'status.cancelled': 'Cancelled',
   'status.healed': 'Healed',
-  'status.flaky': 'Flaky',
   'status.skipped': 'Skipped',
   'status.running': 'Running',
   'status.pending': 'Pending',
@@ -21,4 +20,5 @@ export default {
   'status.name.skipped': 'skipped',
   'status.name.cancelled': 'cancelled',
   'status.name.timeout': 'timed out',
+  'status.hint.healed': 'Healed: a cached or recorded path failed, and agent-qa repaired it',
 } as const

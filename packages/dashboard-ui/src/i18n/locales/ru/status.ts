@@ -7,7 +7,6 @@ export default {
   'status.timedOut': 'Тайм-аут',
   'status.cancelled': 'Отменён',
   'status.healed': 'Исправлен',
-  'status.flaky': 'Нестабилен',
   'status.skipped': 'Пропущен',
   'status.running': 'Выполняется',
   'status.pending': 'Ожидает',
@@ -24,4 +23,6 @@ export default {
   'status.name.skipped': 'пропущен',
   'status.name.cancelled': 'отменён',
   'status.name.timeout': 'тайм-аут',
+  'status.hint.healed':
+    'Исправлен: сохранённый или записанный путь не сработал, и agent-qa его исправил',
 } satisfies Translation<typeof en>
