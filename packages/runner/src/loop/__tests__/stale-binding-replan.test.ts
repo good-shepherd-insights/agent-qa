@@ -47,7 +47,7 @@ function screenOf(nodes: InterimNode[]): ScreenState {
 
 function refNamed(screen: ScreenState, name: string): string {
   const element = screen.elements.find((candidate) => candidate.name === name)
-  if (element === undefined) throw new Error(`no element named ${name}`)
+  if (element?.ref === undefined) throw new Error(`no element named ${name}`)
   return element.ref
 }
 
@@ -543,12 +543,18 @@ function gateRun(
       return planned
     },
   }
-  const misses: string[] = []
+  const answered: string[] = []
+  const reported: string[] = []
   const inner = createCtrlSession(a)
   const session: CtrlSession = {
     ...loggedSession(inner, []),
+    async dispatch(action, context) {
+      const outcome = await inner.dispatch(action, context)
+      if ('staleBinding' in outcome && outcome.error !== undefined) answered.push(outcome.error)
+      return outcome
+    },
     async reportRefMiss(action, miss, context) {
-      misses.push(miss.error)
+      reported.push(miss.error)
       return inner.reportRefMiss(action, miss, context)
     },
   }
@@ -557,7 +563,8 @@ function gateRun(
     planner,
     sentAtPlan,
     debitedAtPlan,
-    misses,
+    answered,
+    reported,
     result: run(a, rerendering, { session, ...extra }),
   }
 }
@@ -570,8 +577,15 @@ const refusedAs = (outcome: AdapterBindingOutcome): ActionResult => ({
   metadata: { binding: { outcome, ref: PRIOR_NEXT, inputSent: false } },
 })
 
-describe('a binding the adapter finds lost or changed goes to one planning turn', () => {
-  it.each(['binding-lost', 'binding-changed'] as const)(
+const SAYS_WHY: Record<AdapterBindingOutcome, string> = {
+  'binding-lost': 'That element is no longer on the page.',
+  'binding-changed': 'That element now has a different role, name or row.',
+  'stale-observation': 'The page loaded a new document after the screen was observed.',
+  'frame-detached': 'The frame that held that element is gone.',
+}
+
+describe('a binding the adapter refuses goes to one planning turn', () => {
+  it.each(['binding-lost', 'binding-changed', 'stale-observation', 'frame-detached'] as const)(
     'after %s sends nothing more and plans once on the observation the dispatch returned',
     async (outcome) => {
       const log: string[] = []
@@ -593,7 +607,7 @@ describe('a binding the adapter finds lost or changed goes to one planning turn'
       expect(planner.turns[1]!.context.screenshot).toEqual(Buffer.from('fresh screen'))
       expect(planner.turns[1]!.context.failureContext).toBeUndefined()
       expect(planner.turns[1]!.context.staleBinding).toContain(
-        `Sub-action 1 named ref ${PRIOR_NEXT}.`,
+        `\nSub-action 1 named ref ${PRIOR_NEXT}. ${SAYS_WHY[outcome]}\n`,
       )
       expect(result.evidence?.subActions[0]?.result.metadata?.['binding']).toEqual({
         outcome,
@@ -605,40 +619,15 @@ describe('a binding the adapter finds lost or changed goes to one planning turn'
       expect(result.status).toBe('passed')
     },
   )
-
-  it.each(['stale-observation', 'frame-detached'] as const)(
-    'leaves %s to the ordinary failure context, with no fresh observation and no block',
-    async (outcome) => {
-      const log: string[] = []
-      const a = adapter(PRIOR, FRESH, [refusedAs(outcome), OK])
-      const planner = recordingPlanner([clickNext, clickFreshNext], log)
-      const result = await run(a, planner, { session: loggedSession(createCtrlSession(a), log) })
-
-      const firstPlan = log.indexOf('plan')
-      const sentAt = log.indexOf('dispatch', firstPlan)
-      const replan = log.indexOf('plan', firstPlan + 1)
-      expect(log.slice(sentAt + 1, replan)).toEqual(['screenshot', 'observe'])
-      expect(planner.turns[1]!.context.staleBinding).toBeUndefined()
-      expect(planner.turns[1]!.context.failureContext).toBe(
-        `Sub-action 1 failed: ${outcome}: ref ${PRIOR_NEXT}; nothing was sent\n`
-          + `Failed action: {"type":"click","ref":"${PRIOR_NEXT}"}\n`
-          + 'Adapt your approach — try a different element or strategy.',
-      )
-      expect(result.evidence?.subActions[0]?.result.metadata?.['binding']).toEqual({
-        outcome,
-        ref: PRIOR_NEXT,
-        inputSent: false,
-      })
-    },
-  )
 })
 
 describe('a ref the gate does not find goes to one planning turn', () => {
-  it('sends nothing, debits nothing and plans once on the screen the core returned', async () => {
+  it('is answered by the dispatch, sends nothing, debits nothing and plans once on the screen the core returned', async () => {
     const run = gateRun(UNMAPPED)
     const result = await run.result
 
-    expect(run.misses).toEqual([GATE_MISS])
+    expect(run.answered).toEqual([GATE_MISS])
+    expect(run.reported).toEqual([])
     expect(run.sentAtPlan).toEqual([0, 0])
     expect(run.debitedAtPlan).toEqual([0, 0])
     expect(run.planner.turns).toHaveLength(2)

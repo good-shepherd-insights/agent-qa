@@ -9,6 +9,7 @@ import type {
   InfrastructureOutcome,
   LiveFrame,
   LiveStreamKind,
+  ObservedNode,
   Platform,
   PlatformBase,
   RecordingContentType,
@@ -16,6 +17,7 @@ import type {
   ScreenState,
 } from '@vostride/agent-qa-schema'
 import type { ActionResult } from '../action-result.js'
+import type { BindingLane } from '../grounding/binding-proposal.js'
 import type { ConsoleLogEntry, NetworkLogEntry } from '../log-entries.js'
 import type {
   RemoteBrowserConfig,
@@ -80,6 +82,8 @@ export type FreshAttemptResult =
 export interface ExecuteOptions {
   remainingStepMs?: number
   abortSignal?: AbortSignal
+  // Set only for a lane whose stated row words name exactly one row of the planned screen.
+  statedRowWords?: Partial<Record<BindingLane, string>>
 }
 
 export interface PlatformAdapter<P extends Platform = Platform> {
@@ -88,6 +92,8 @@ export interface PlatformAdapter<P extends Platform = Platform> {
   setup(config: PlatformConfig): Promise<void>
   cleanup(): Promise<void>
   observe(): Promise<ScreenState>
+  // The whole tree read for a state this adapter returned; absent means it keeps none.
+  fullTreeOf?(state: ScreenState): readonly ObservedNode[] | undefined
   execute(action: ActionsFor<P>, options?: ExecuteOptions): Promise<ActionResult>
   screenshot?(): Promise<Buffer | undefined>
   // Absent means no continuous stream; an adapter whose `screenshot()` mutates state has its own.

@@ -96,7 +96,7 @@ import {
   buildSuiteMemberExecutor,
   registerAdapterLiveStream,
   computeRunConfigDigests,
-  createCtrlSession,
+  bindAdapter,
   createSuiteLifecycle,
   SUITE_LIFECYCLE_LANE,
   memoryToolGate,
@@ -106,7 +106,7 @@ import {
   resolveRunBuildOrdinal,
   resolveRunExecutionContext,
   toMemberTest,
-  type CtrlSession,
+  type CtrlBoundAdapter,
   type RunKnowledgeComposition,
   type RunSubscriberHandle,
   type SuiteMemberBinding,
@@ -2512,7 +2512,7 @@ async function markRemoteSession(
 // What a later attempt starts afresh, which the planner is told on a re-run; nothing when the
 // adapter cannot start a fresh attempt.
 function freshStartOf(
-  adapter: PlatformAdapter | null,
+  adapter: PlatformAdapter | undefined,
   appState: string | undefined,
 ): RerunFreshStart | undefined {
   if (typeof adapter?.startFreshAttempt !== 'function') return undefined
@@ -3368,9 +3368,10 @@ export async function produceSuiteRunMembers(
     suiteFile: string
     suite: SuiteDefinition
     suiteKey: string
-    suiteConfig: RunSuiteConfig
-    // Built once beside the suite's adapter; every member's config carries it.
-    session: CtrlSession
+    suiteConfig: Omit<RunSuiteConfig, 'adapter'>
+    // The suite's adapter with its session, built once when the adapter is created; the suite
+    // reads its adapter off this value, and every member's config carries both.
+    bound: CtrlBoundAdapter
     stepModelScope: StepModelScopeFactory
     modelProfiles: { planner: DeclaredModelProfile; verifier: DeclaredModelProfile }
     curationModelDeps: CurationTailModelDeps
@@ -3631,8 +3632,7 @@ export async function produceSuiteRunMembers(
             listDevicesHere: suiteDevicesHere,
           })
 
-    const adapter = await createPlatformAdapter(suitePlatform, suiteAdapterOptions)
-    const session = createCtrlSession(adapter)
+    const bound = bindAdapter(await createPlatformAdapter(suitePlatform, suiteAdapterOptions))
 
     const resolvedTarget = suite.target
       ? resolveTarget(config, suite.target)
@@ -3803,8 +3803,7 @@ export async function produceSuiteRunMembers(
       secretRedactor: variableContext?.secretRedactor,
     })
 
-    const suiteConfig: RunSuiteConfig = {
-      adapter,
+    const suiteConfig: Omit<RunSuiteConfig, 'adapter'> = {
       platformConfig,
       planner,
       verifier,
@@ -3833,7 +3832,8 @@ export async function produceSuiteRunMembers(
       visionGate: resolveVisionGate({ vision: visionFromConfig(plannerCfg.vision, plannerCapabilities) }),
       authStateCapture: suiteAuthStateCapturePaths
         ? {
-            capture: () => captureAuthStateForRun({ adapter, paths: suiteAuthStateCapturePaths }),
+            capture: () =>
+              captureAuthStateForRun({ adapter: bound.adapter, paths: suiteAuthStateCapturePaths }),
             failureSummary: formatAuthStateCaptureFailure(suiteAuthStateCapturePaths),
           }
         : undefined,
@@ -3857,7 +3857,7 @@ export async function produceSuiteRunMembers(
       suite,
       suiteKey: suiteFile,
       suiteConfig,
-      session,
+      bound,
       stepModelScope,
       modelProfiles: { planner: plannerDeclared, verifier: verifierDeclared },
       curationModelDeps: { profile: plannerProfile, auth: plannerAuth },
@@ -3878,7 +3878,7 @@ export async function produceSuiteRunMembers(
       suiteSandboxOptions: initialSuiteSandboxOptions,
       results: [],
       endedAttemptResults: [],
-      freshStart: freshStartOf(adapter, mobileResolved?.appState),
+      freshStart: freshStartOf(bound.adapter, mobileResolved?.appState),
       perMemberDigests: [],
       bootstrapFailure: undefined,
       bootstrapRemoteRefusal: false,
@@ -3992,7 +3992,7 @@ export async function produceSuiteRunMembers(
       const suiteSelected =
         suiteDevicePlace ?? (suitePlace.kind === 'remote' ? suitePlace.remote : undefined)
       try {
-        await suiteConfig.adapter.setup(suiteConfig.platformConfig)
+        await prepared.bound.adapter.setup(suiteConfig.platformConfig)
       } catch (err) {
         // A signal ends the plugin calls a setup waits on; that is the run's cancel, not a refusal.
         if (input.runCancelled?.() === true) {
@@ -4009,12 +4009,12 @@ export async function produceSuiteRunMembers(
         return
       }
       prepared.adapterSetUp = true
-      const setUpPlace = adapterPlaceEvidence(suiteConfig.adapter)
+      const setUpPlace = adapterPlaceEvidence(prepared.bound.adapter)
       if (setUpPlace !== undefined) emitSuitePlace(prepared, setUpPlace)
-      printPlaceNotes(input.terminal, setUpPlace, suiteRunMask, adapterRemoteLink(suiteConfig.adapter))
-    } else if (suiteConfig.adapter.startFreshAttempt !== undefined) {
-      const adapter = suiteConfig.adapter
-      const fresh = await suiteConfig.adapter.startFreshAttempt({
+      printPlaceNotes(input.terminal, setUpPlace, suiteRunMask, adapterRemoteLink(prepared.bound.adapter))
+    } else if (prepared.bound.adapter.startFreshAttempt !== undefined) {
+      const adapter = prepared.bound.adapter
+      const fresh = await prepared.bound.adapter.startFreshAttempt({
         // A session the adapter replaces gets its one mark now, with the ended attempt's outcome.
         beforeSessionReplaced: () => markRemoteSession(
           adapter,
@@ -4049,7 +4049,7 @@ export async function produceSuiteRunMembers(
             interpolateVariables(rawSuiteUrl, variableStore),
             (suiteConfig as { secretStore?: SecretStore }).secretStore,
           )
-          const navResult = await suiteConfig.adapter.execute({ type: 'navigate', to: 'url', url: suiteUrl } as any)
+          const navResult = await prepared.bound.adapter.execute({ type: 'navigate', to: 'url', url: suiteUrl } as any)
           if (navResult && navResult.success === false) {
             prepared.bootstrapFailure = navResult.error ?? `Failed to navigate to suite target URL "${rawSuiteUrl}"`
           }
@@ -4136,13 +4136,13 @@ export async function produceSuiteRunMembers(
 
     // The suite's one session gets one mark before cleanup releases it.
     await markRemoteSession(
-      suiteConfig.adapter,
+      prepared.bound.adapter,
       sessionMarkOf(results, prepared.memberSignal?.aborted === true, suiteRunMask),
       (line) => {
         if (effectiveLogLevel === 'debug') input.terminal?.printDebugLine(suiteRunMask(line))
       },
     )
-    try { await suiteConfig.adapter.cleanup() } catch {}
+    try { await prepared.bound.adapter.cleanup() } catch {}
 
     if (prepared.memoryWritten) {
       prepared.suiteWorkingMemory.dispose()
@@ -4224,8 +4224,9 @@ export async function produceSuiteRunMembers(
           teardown: () => suiteTeardown(prepared),
           endAttempt: () => suiteAttemptEnd(prepared),
         },
-        // Read only for the live-stream declaration, after `ensureReady` ran `adapter.setup()`.
-        adapter: prepared.suiteConfig.adapter,
+        // Set from the bound value here, and read only for the live-stream declaration, after
+        // `ensureReady` ran `adapter.setup()`.
+        adapter: prepared.bound.adapter,
         run: async (ctx) => {
           prepared.memberSignal = ctx.abortSignal
           if (prepared.bootstrapFailure) {
@@ -4297,8 +4298,7 @@ export async function produceSuiteRunMembers(
           }
 
           const memberRunConfig = Object.assign(buildMemberRunConfig({
-            adapter: suiteConfig.adapter,
-            session: prepared.session,
+            bound: prepared.bound,
             planner: suiteConfig.planner,
             verifier: suiteConfig.verifier,
             cache: suiteConfig.cache,
@@ -4360,12 +4360,12 @@ export async function produceSuiteRunMembers(
             onEvidenceContext: ctx.setEvidenceContext,
           })
           const result = await runMemberTest(toMemberTest(patched, absolutePath), memberRunConfig)
-          const memberEndPlace = adapterPlaceEvidence(suiteConfig.adapter)
+          const memberEndPlace = adapterPlaceEvidence(prepared.bound.adapter)
           if (memberEndPlace?.place === 'remote' && memberEndPlace.failureKind !== undefined) {
             emitSuitePlace(prepared, memberEndPlace, ctx.testIndex)
           }
           nameDroppedRemote(result, memberEndPlace)
-          await undoMemberLeaks(suiteConfig.adapter, test.name, ctx)
+          await undoMemberLeaks(prepared.bound.adapter, test.name, ctx)
 
           // Per-test TEARDOWN hooks (after each test).
           if ((patched as any).teardown?.length && suiteConfig.resolvedHooks && prepared.suiteSandboxOptions) {
@@ -4796,8 +4796,7 @@ export async function produceDirectRunMembers(
     let workingMemoryAttempt = 0
     let currentPlatform: 'web' | 'android' | 'ios' | null = null
     let currentAdapterKey: string | null = null
-    let adapter: import('@vostride/agent-qa-runner').PlatformAdapter | null = null
-    let session: CtrlSession | undefined
+    let bound: CtrlBoundAdapter | undefined
     let analyticsRunId: string | undefined
     let analyticsFilePath = filePath
     let analyticsPlatform: 'web' | 'android' | 'ios' | undefined
@@ -4992,15 +4991,14 @@ export async function produceDirectRunMembers(
                 listDevicesHere: directDevicesHere,
               })
 
-        adapter = await createPlatformAdapter(testPlatform, {
+        bound = bindAdapter(await createPlatformAdapter(testPlatform, {
           ...(input.hostOwnsSignals === true ? { hostOwnsSignals: true as const } : {}),
           connectionSecrets: runtimeSecrets.connectionSecretStore,
           ...(directSecretsFile === undefined ? {} : { secretsFile: directSecretsFile }),
           refusalMemory: directRefusalMemory,
           mask: singleRunMask,
           ...withPluginSessions(directPluginHost.sessionsFor(ctx.testIndex)),
-        })
-        session = createCtrlSession(adapter)
+        }))
 
         const mergedBrowser = (mergedUse as Record<string, unknown>).browser as Record<string, unknown> | undefined
         const platformConfig = buildPlatformConfig(testPlatform, testResolvedDevice, testTimeoutsForSetup, mergedBrowser ?? config.use?.browser, (testMergedConfig as any).use?.logCapture ?? config.use?.logCapture, testMobileResolved, directRemotes.get(binding), testPrepared)
@@ -5031,7 +5029,7 @@ export async function produceDirectRunMembers(
         }
 
         try {
-          await adapter.setup(platformConfig)
+          await bound.adapter.setup(platformConfig)
         } catch (err) {
           // The refused remote's kind is this test's evidence; the refusal still fails the member.
           // A signal ends the plugin calls setup waits on, which is no refusal of the remote.
@@ -5122,9 +5120,9 @@ export async function produceDirectRunMembers(
         testFlagOverrides,
       )
 
-      const startPlace = adapterPlaceEvidence(adapter)
+      const startPlace = adapterPlaceEvidence(bound?.adapter)
       emitDirectSnapshot(startPlace)
-      printPlaceNotes(input.terminal, startPlace, singleRunMask, adapterRemoteLink(adapter))
+      printPlaceNotes(input.terminal, startPlace, singleRunMask, adapterRemoteLink(bound?.adapter))
 
       const getAuthAwareSandboxOptions = () => sandboxOptions && activeTestAuthState
         ? { ...sandboxOptions, authState: activeTestAuthState }
@@ -5136,7 +5134,7 @@ export async function produceDirectRunMembers(
       // The setup values of the attempt under way, which its teardown hooks also receive.
       let attemptSetupVars: Record<string, string> = {}
 
-      const testAdapter = adapter
+      const testAdapter = bound?.adapter
       const freshStart = freshStartOf(testAdapter, testMobileResolved?.appState)
       // The result of the attempt that ended last, which marks a session a fresh attempt replaces.
       let endedAttemptResult: TestResult | undefined
@@ -5271,11 +5269,10 @@ export async function produceDirectRunMembers(
       }
 
       // Declare the direct adapter's live stream before the first step, so viewers see it.
-      registerAdapterLiveStream(ctx, adapter ?? undefined)
+      registerAdapterLiveStream(ctx, bound?.adapter)
 
       const memberRunConfig = Object.assign(buildMemberRunConfig({
-        adapter: adapter!,
-        session: session!,
+        bound: bound!,
         planner,
         verifier,
         cache: effectiveCacheEnabled ? actionCache : undefined,
@@ -5332,7 +5329,7 @@ export async function produceDirectRunMembers(
           afterPass: async (passed: TestResult): Promise<TestResult> => {
             try {
               activeTestAuthState = await captureAuthStateForRun({
-                adapter: adapter!,
+                adapter: bound!.adapter,
                 paths: testAuthStateCapturePaths,
               })
               return passed
@@ -5349,7 +5346,7 @@ export async function produceDirectRunMembers(
       })
       const result = await runMemberTest(toMemberTest(testDef, filePath), memberRunConfig)
       // After a drop the member waited for the kind to settle; cleanup clears the evidence.
-      const endPlace = adapterPlaceEvidence(adapter)
+      const endPlace = adapterPlaceEvidence(bound?.adapter)
       if (endPlace?.place === 'remote' && endPlace.failureKind !== undefined) {
         emitDirectSnapshot(endPlace)
       }
@@ -5365,7 +5362,7 @@ export async function produceDirectRunMembers(
 
       return result
     } finally {
-      if (adapter) {
+      if (bound) {
         // A test that reached no result stopped on agent-qa's own error.
         const mark: RemoteSessionMark =
           completedResult === undefined && !ctx.abortSignal.aborted
@@ -5375,10 +5372,10 @@ export async function produceDirectRunMembers(
                 ctx.abortSignal.aborted,
                 singleRunMask,
               )
-        await markRemoteSession(adapter, mark, (line) => {
+        await markRemoteSession(bound.adapter, mark, (line) => {
           if (effectiveLogLevel === 'debug') input.terminal?.printDebugLine(singleRunMask(line))
         })
-        await adapter.cleanup()
+        await bound.adapter.cleanup()
       }
       // Flushed redacted on every outcome; the helper never throws, so the exit code is untouched.
       await flushWorkingMemory(singleWorkingMemory, {

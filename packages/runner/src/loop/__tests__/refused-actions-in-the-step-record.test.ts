@@ -32,14 +32,17 @@ interface RunOptions {
 async function run(plans: ActionPlan[], options: RunOptions = {}) {
   const screen = makeScreenState()
   const executed: Action[] = []
+  const calls: string[] = []
   const adapter: PlatformAdapter = {
     platform: options.platform ?? 'web',
     async setup() {},
     async cleanup() {},
     async observe() {
+      calls.push('observe')
       return screen
     },
     async execute(action: Action) {
+      calls.push('execute')
       executed.push(action)
       return options.execute?.(action) ?? { success: true }
     },
@@ -48,6 +51,7 @@ async function run(plans: ActionPlan[], options: RunOptions = {}) {
   let call = 0
   const planner: Planner = {
     async plan(_step, _screen, context) {
+      calls.push('plan')
       contexts.push({ ...context, subActionHistory: [...(context.subActionHistory ?? [])] })
       const plan = plans[Math.min(call, plans.length - 1)]
       call++
@@ -86,7 +90,7 @@ async function run(plans: ActionPlan[], options: RunOptions = {}) {
     entry === undefined
       ? undefined
       : prompt.split('\n').find((line) => line.startsWith('  ') && line.includes(entry.action))
-  return { executed, lines, history, historyLine, verifiedAction: last?.[3] }
+  return { executed, calls, contexts, lines, history, historyLine, verifiedAction: last?.[3] }
 }
 
 type Run = Awaited<ReturnType<typeof run>>
@@ -237,7 +241,7 @@ describe('an action the core refused', () => {
     )
   })
 
-  it('a stale observation the adapter reports reads refused', async () => {
+  it('a stale observation the adapter reports reads refused and gives the next turn its block', async () => {
     const error = 'The element under ref e2 changed since it was observed. Nothing was sent.'
     const outcome = await run([turn({ type: 'click', ref: 'e2' }), GIVE_UP], {
       execute: () => ({
@@ -248,6 +252,15 @@ describe('an action the core refused', () => {
     })
 
     expectRefused(outcome, error)
+    expect(outcome.executed).toHaveLength(1)
+    // The core's settled fresh observe is the only one before the next planning turn.
+    const sent = outcome.calls.indexOf('execute')
+    expect(outcome.calls.slice(sent + 1, outcome.calls.indexOf('plan', sent))).toEqual([
+      'observe',
+      'observe',
+    ])
+    expect(outcome.contexts[1]?.staleBinding).toContain('Sub-action 1 named ref e2.')
+    expect(outcome.contexts[1]?.failureContext).toBeUndefined()
   })
 
   it('a refused action is not the action handed to the verifier at an ending', async () => {
@@ -280,7 +293,63 @@ describe('an action the core refused', () => {
     )
   })
 
-  it("the loop's stated-target refusal reads refused in its line, failed in history", async () => {
+  it('an action the step budget cut short before its first input reads refused and nothing was sent', async () => {
+    const error = 'cancelled-before-input: the click was cut short before any input reached the '
+      + 'page'
+    const outcome = await run([turn({ type: 'click', ref: 'e2' }), GIVE_UP], {
+      execute: () => ({
+        success: false,
+        error,
+        metadata: { cutShort: { by: 'step-budget', input: 'none' } },
+      }),
+    })
+
+    expectRefused(outcome, error)
+    expect(outcome.history[0]).toEqual({
+      action: outcome.history[0]?.action,
+      reasoning: 'scripted',
+      result: 'refused',
+      error,
+    })
+  })
+
+  it('an action whose outcome is not known reads outcome unknown in its line and in the history', async () => {
+    const error = 'outcome-unknown: the click was cut short after input may have reached the page; '
+      + 'whether it took effect is not known'
+    const outcome = await run([turn({ type: 'click', ref: 'e2' }), GIVE_UP], {
+      execute: () => ({
+        success: false,
+        error,
+        metadata: { cutShort: { by: 'timeout', input: 'sent' } },
+      }),
+    })
+
+    expect(outcome.lines[0]).toBe(
+      '1. click on ref="e2" (button "Log in") → outcome unknown (input may have reached the '
+        + 'page)',
+    )
+    const entry = outcome.history[0]
+    expect(entry).toMatchObject({ result: 'failure', outcomeUnknown: true, error })
+    expect(outcome.historyLine(entry)).toBe(
+      `  ✗ ${entry?.action} (scripted) — OUTCOME UNKNOWN (input may have reached the page): `
+        + error.slice(0, 120),
+    )
+  })
+
+  it('a gate refusal reads refused, nothing was sent, and the next turn reads the failure', async () => {
+    const outcome = await run([
+      turn({ type: 'click', target: { role: 'button', name: 'Archive' } }),
+      GIVE_UP,
+    ])
+
+    expect(outcome.executed).toEqual([])
+    const error = 'no element matching button "Archive" for tool "click" — re-observe or refine '
+      + 'the descriptor'
+    expectRefused(outcome, error)
+    expect(outcome.contexts[1]?.failureContext).toContain(`Sub-action 1 failed: ${error}`)
+  })
+
+  it('a stated-target refusal reads refused, nothing was sent, in its line and in the history', async () => {
     const outcome = await run([
       turn({ type: 'click', ref: 'e1', target: { role: 'button', name: 'Log in' } }),
       GIVE_UP,
@@ -288,15 +357,15 @@ describe('an action the core refused', () => {
 
     expect(outcome.executed).toEqual([])
     const entry = outcome.history[0]
-    expect(entry?.result).toBe('failure')
+    expect(entry?.result).toBe('refused')
     expect(outcome.lines[0]).toBe(
-      '1. click on ref="e1" (textbox "Email") → refused: target-mismatch: ref e1 is textbox '
-        + '"Email", but the stated target is button "Log in" (role-kind, name-no-shared-word). '
-        + 'No input was sent. Re-observe the screen and use the ref of the element you mean, or '
-        + 'state the element this ref really is.',
+      '1. click on ref="e1" (textbox "Email") → refused (nothing was sent): target-mismatch: ref '
+        + 'e1 is textbox "Email", but the stated target is button "Log in" (role-kind, '
+        + 'name-no-shared-word). No input was sent. Re-observe the screen and use the ref of the '
+        + 'element you mean, or state the element this ref…',
     )
     expect(outcome.historyLine(entry)).toBe(
-      `  ✗ ${entry?.action} (scripted) — FAILED: ${entry?.error?.slice(0, 120)}`,
+      `  ⊘ ${entry?.action} (scripted) — REFUSED (nothing was sent): ${entry?.error?.slice(0, 120)}`,
     )
   })
 })

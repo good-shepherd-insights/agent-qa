@@ -8,8 +8,8 @@ import { asRef } from '@vostride/agent-qa-runner'
 import { readBindingOutcomeMeta } from '@vostride/agent-qa-schema'
 import type { Ref, ScreenState } from '@vostride/agent-qa-schema'
 import { WebPlatformAdapter } from '../adapter.js'
-import { scrollWithRef } from '../scroll-helper.js'
-import type { RefMap } from '../types.js'
+import { scrollWithRef, type EntryOf } from '../scroll-helper.js'
+import type { SessionRefs } from '../session-refs.js'
 import {
   act,
   giveUp,
@@ -39,18 +39,38 @@ const START = html(`
   </form>`)
 
 const NEXT = html(`
+  <button type="button" onclick="document.title = 'confirmed'">Confirm</button>
   <div role="region" aria-label="Order history" style="height:150px;overflow:auto">
     <div style="height:2000px">History</div>
   </div>
   <iframe id="panel" src="/frame" style="display:block;border:0;width:380px;height:300px"></iframe>`)
 
-const FRAME = html(`
-  <button type="button">Approve</button>
+// The iframe's documents: the same Approve button, whose click writes into the document's title.
+const frameDocument = (title: string): string => html(`
+  <title>${title}</title>
+  <button type="button" onclick="document.title = 'approved'">Approve</button>
   <div role="region" aria-label="Frame history" style="height:120px;overflow:auto">
     <div style="height:2000px">Frame list</div>
   </div>`)
 
-const PAGES: Record<string, string> = { '/names': NAMES, '/start': START, '/next': NEXT, '/frame': FRAME }
+const OUTSIDE = html(`
+  <button type="button">Inside</button>
+  <script>
+    const banner = document.createElement('button')
+    banner.type = 'button'
+    banner.textContent = 'Accept cookies'
+    banner.addEventListener('click', () => { window.accepted = true })
+    document.documentElement.appendChild(banner)
+  </script>`)
+
+const PAGES: Record<string, string> = {
+  '/names': NAMES,
+  '/start': START,
+  '/next': NEXT,
+  '/frame': frameDocument('frame'),
+  '/frame-2': frameDocument('frame-2'),
+  '/outside': OUTSIDE,
+}
 
 let server: Server
 let baseUrl = ''
@@ -92,8 +112,9 @@ async function open(path: string): Promise<WebPlatformAdapter> {
   return created
 }
 
-function refMapOf(web: WebPlatformAdapter): RefMap {
-  return (web as unknown as { lastRefs: RefMap }).lastRefs
+function entryOfIn(web: WebPlatformAdapter): EntryOf {
+  const { sessionRefs } = web as unknown as { sessionRefs: SessionRefs }
+  return (ref) => sessionRefs.entryOf(ref)
 }
 
 function namesOf(screen: ScreenState, role: string): string[] {
@@ -171,6 +192,20 @@ describe('names Playwright gives an element from its children, on a page served 
   }, 60_000)
 })
 
+describe('an element mounted on the document element, outside the body', () => {
+  it('is observed with a ref beside the body, and a click on it reaches the page', async () => {
+    const web = await open('/outside')
+    const screen = await web.observe()
+
+    expect(namesOf(screen, 'button')).toEqual(['Inside', 'Accept cookies'])
+    const banner = refFor(screen, 'button', 'Accept cookies')
+    const clicked = await web.execute({ type: 'click', ref: asRef(banner) } as never)
+
+    expect(clicked.success).toBe(true)
+    expect(await web.getPage()!.evaluate(() => Reflect.get(globalThis, 'accepted'))).toBe(true)
+  }, 60_000)
+})
+
 const NAVIGATIONS = [
   { how: 'after a link click', role: 'link', name: 'Continue to next page' },
   { how: 'after a form submit', role: 'button', name: 'Submit order' },
@@ -199,7 +234,7 @@ describe.each(NAVIGATIONS)('refs $how from a real URL', ({ role, name }) => {
     expect(scrolled.success).toBe(true)
     const afterAdapter = await mainScrollTop(page)
     expect(afterAdapter).toBeGreaterThan(0)
-    const report = await scrollWithRef(page, refMapOf(web), history, 0, 100, 'vertical')
+    const report = await scrollWithRef(page, entryOfIn(web), history, 0, 100, 'vertical')
     expect(report.scrolledContainer).toBe('element')
     expect(report.scrolled).toBe(true)
     expect(await mainScrollTop(page)).toBeGreaterThan(afterAdapter)
@@ -215,18 +250,51 @@ describe.each(NAVIGATIONS)('refs $how from a real URL', ({ role, name }) => {
     expect(readBindingOutcomeMeta(result)?.outcome).toBe('stale-observation')
   }, 60_000)
 
-  it('a ref inside an iframe is still a child-frame ref', async () => {
+  it("navigating the iframe alone refuses the iframe's ref and leaves a main-frame ref reaching its element", async () => {
+    const { web } = await arriveAtNext()
+    const page = web.getPage()!
+    const screen = await web.observe()
+    const confirm = refFor(screen, 'button', 'Confirm')
+    const approve = refFor(screen, 'button', 'Approve')
+
+    const panel = page.frame({ url: /\/frame$/ })!
+    await page.locator('#panel').evaluate((iframe, src) => { Reflect.set(iframe, 'src', src) }, '/frame-2')
+    await panel.waitForURL(/\/frame-2$/)
+    await panel.getByRole('button', { name: 'Approve' }).waitFor()
+    const refused = await web.execute({ type: 'click', ref: asRef(approve) } as never)
+
+    expect(refused.success).toBe(false)
+    expect(readBindingOutcomeMeta(refused)).toEqual({
+      outcome: 'stale-observation',
+      ref: approve,
+      inputSent: false,
+    })
+    expect(await panel.title()).toBe('frame-2')
+
+    const confirmed = await web.execute({ type: 'click', ref: asRef(confirm) } as never)
+
+    expect(confirmed.success).toBe(true)
+    expect(readBindingOutcomeMeta(confirmed)).toBeUndefined()
+    await expect.poll(() => page.title()).toBe('confirmed')
+  }, 60_000)
+
+  it("a container scroll by a ref inside an iframe reports not found while one by a main-frame ref scrolls, and a removed iframe's ref is frame-detached", async () => {
     const { web } = await arriveAtNext()
     const page = web.getPage()!
     const screen = await web.observe()
     const frameHistory = refFor(screen, 'region', 'Frame history')
+    const history = refFor(screen, 'region', 'Order history')
     const approve = refFor(screen, 'button', 'Approve')
 
     const scrolled = await web.execute(scrollDown(frameHistory))
     expect(scrolled.success).toBe(true)
     expect(await frameScrollTop(page)).toBe(0)
-    const report = await scrollWithRef(page, refMapOf(web), frameHistory, 0, 100, 'vertical')
+    const report = await scrollWithRef(page, entryOfIn(web), frameHistory, 0, 100, 'vertical')
     expect(report.scrolledContainer).toBe('notFound')
+    const before = await mainScrollTop(page)
+    const main = await scrollWithRef(page, entryOfIn(web), history, 0, 100, 'vertical')
+    expect(main.scrolledContainer).toBe('element')
+    expect(await mainScrollTop(page)).toBeGreaterThan(before)
 
     await page.locator('#panel').evaluate((frame) => { frame.remove() })
     const result = await web.execute({ type: 'click', ref: asRef(approve) } as never)

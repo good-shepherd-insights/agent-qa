@@ -7,6 +7,10 @@ import type { Ref } from '@vostride/agent-qa-schema'
 import { WebPlatformAdapter } from '../adapter.js'
 import { buildScrollPrimitives, FRAME_PROBE_TIMEOUT_MS } from '../compound-web.js'
 import { runUntilVisibleLoop } from '@vostride/agent-qa-runner'
+import type { RefEntry } from '../types.js'
+
+// These scrolls name no container, so the session's lookup answers no entry.
+const noEntry = (): RefEntry | undefined => undefined
 
 const page = (title: string, body: string): string =>
   `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>${title}</title></head><body>${body}</body></html>`
@@ -178,8 +182,10 @@ const PAGES: Record<string, string | ((port: number) => string)> = {
   '/stale': STALE,
 }
 
-// The web native search waits the page's default action timeout for a target that is not in the
-// DOM; a short default keeps the absent-target cells quick and changes no result.
+// A short page default bounds every Playwright call with no timeout of its own, so a native search
+// the cells run through `buildScrollPrimitives` waits it for a target that is not in the DOM. A
+// native search an action runs through `execute` is given the action's bound, 30 s, or what is left
+// of the step a cell hands in.
 const NATIVE_SEARCH_TIMEOUT_MS = 2_000
 
 let server: Server
@@ -275,8 +281,8 @@ async function scrollY(tab: Page): Promise<number> {
 
 async function refFor(web: WebPlatformAdapter, role: string, name: string): Promise<Ref> {
   const element = (await web.observe()).elements.find((e) => e.role === role && e.name === name)
-  expect(element, `${role} "${name}" is observed`).toBeDefined()
-  return element!.ref
+  expect(element?.ref, `${role} "${name}" is observed`).toBeDefined()
+  return element!.ref!
 }
 
 function untilVisible(text: string, maxSwipes: number, ref?: Ref) {
@@ -300,12 +306,12 @@ describe('untilVisible counts a target only when it is on screen', () => {
     expect(rect.innerHeight).toBe(720)
     expect(rect.top).toBeGreaterThanOrEqual(0)
     expect(rect.bottom).toBeLessThanOrEqual(rect.innerHeight)
-    expect(await buildScrollPrimitives(tab, {}, 720).probeTargetVisible!('Paragraph 190')).toBe('visible')
+    expect(await buildScrollPrimitives(tab, noEntry, 720).probeTargetVisible!('Paragraph 190')).toBe('visible')
   }, 60_000)
 
   it('a named button below the fold is not found until it is on screen', async () => {
     const { web, tab } = await open('/buttons')
-    const probe = buildScrollPrimitives(tab, {}, 720)
+    const probe = buildScrollPrimitives(tab, noEntry, 720)
     expect(await probe.probeTargetVisible!('Buy 190')).toBe('hidden')
     expect(await probe.probeTargetVisible!('Buy 1')).toBe('visible')
     expect(await scrollY(tab)).toBe(0)
@@ -321,7 +327,7 @@ describe('untilVisible counts a target only when it is on screen', () => {
 
   it('an element clipped by a nested scroller is not visible', async () => {
     const { tab } = await open('/nested')
-    const probe = buildScrollPrimitives(tab, {}, 720)
+    const probe = buildScrollPrimitives(tab, noEntry, 720)
     // Entry 10 sits 400 px down the 200 px list: inside the viewport's rectangle, outside the list's box.
     const clipped = await rectOf(tab, '#list > div', 10)
     expect(clipped.top).toBeGreaterThan(0)
@@ -333,7 +339,7 @@ describe('untilVisible counts a target only when it is on screen', () => {
 
   it('an aria-label-only target counts when on screen', async () => {
     const { tab } = await open('/labelled')
-    const probe = buildScrollPrimitives(tab, {}, 720)
+    const probe = buildScrollPrimitives(tab, noEntry, 720)
     expect(await probe.probeTargetVisible!('close dialog')).toBe('visible')
   }, 60_000)
 
@@ -365,7 +371,7 @@ describe('a scroll by ref moves the scroller that holds the ref', () => {
     expect(await scrollY(tab), 'the window did not move').toBe(0)
   }, 60_000)
 
-  it('a ref that no longer resolves reports unknown and moves nothing', async () => {
+  it('a ref whose container left the page is refused as binding-lost and moves nothing', async () => {
     const { web, tab } = await open('/stale')
     const ref = await refFor(web, 'region', 'Feed')
     await tab.evaluate(() => {
@@ -373,9 +379,7 @@ describe('a scroll by ref moves the scroller that holds the ref', () => {
         .document.getElementById('feed').remove()
     })
     const result = await web.execute(untilVisible('No such post', 2, ref))
-    expect(result.metadata?.scrollUntilVisible).toEqual({
-      swipes: 2, reversedOnce: false, outcome: 'unresolved', endedBy: 'max-swipes',
-    })
+    expect(result.metadata?.['binding']).toEqual({ outcome: 'binding-lost', ref, inputSent: false })
     expect(await scrollY(tab), 'the window did not move').toBe(0)
   }, 60_000)
 
@@ -536,7 +540,7 @@ describe('a scroll follows the scroller under the pointer', () => {
   it('untilVisible in the nested list never ends not-found on the document boundary', async () => {
     const { web, tab } = await openPointerList()
     // The wheel under the pointer moves the list while the document sits at its bottom.
-    expect(await buildScrollPrimitives(tab, {}, 720).swipeOnce('down')).toBe('moved')
+    expect(await buildScrollPrimitives(tab, noEntry, 720).swipeOnce('down')).toBe('moved')
     const result = await web.execute({
       type: 'scroll', mode: 'untilVisible', text: 'Item 150', direction: 'down', maxSwipes: 3, retryOpposite: false,
     })
@@ -568,7 +572,7 @@ describe('a scroll follows the scroller under the pointer', () => {
       return { keys: Object.keys(globalThis).sort(), attributes }
     })
     const before = await fingerprint()
-    expect(await buildScrollPrimitives(tab, {}, 720).swipeOnce('down')).toBe('moved')
+    expect(await buildScrollPrimitives(tab, noEntry, 720).swipeOnce('down')).toBe('moved')
     const after = await fingerprint()
     expect(after.keys).toEqual(before.keys)
     expect(after.attributes).toEqual(before.attributes)
@@ -581,7 +585,7 @@ function search(direction: 'up' | 'down', maxSwipes: number) {
 }
 
 async function payNow(tab: Page): Promise<string> {
-  return buildScrollPrimitives(tab, {}, 720).probeTargetVisible!('Pay now')
+  return buildScrollPrimitives(tab, noEntry, 720).probeTargetVisible!('Pay now')
 }
 
 async function frameIntersectsViewport(tab: Page): Promise<boolean> {
@@ -673,7 +677,7 @@ describe('untilVisible across iframes', () => {
     expect(await scrollY(tab), 'the page moved').toBeGreaterThan(0)
     // Swipes only: every swipe is followed by a probe across the hung frame.
     await tab.evaluate('window.scrollTo(0, 0)')
-    const { nativeSearchScroll: _native, ...swipesOnly } = buildScrollPrimitives(tab, {}, 720)
+    const { nativeSearchScroll: _native, ...swipesOnly } = buildScrollPrimitives(tab, noEntry, 720)
     const swiped = await withSentinel(runUntilVisibleLoop(swipesOnly, {
       target: 'Far target', direction: 'down', maxSwipes: 6, retryOpposite: false,
     }))
@@ -697,7 +701,7 @@ describe('untilVisible across iframes', () => {
     const { web } = await openHung('/hung-absent')
     const run = await withSentinel(web.execute(
       { ...untilVisible('No such text', 3), retryOpposite: true },
-      { remainingStepMs: 60_000 },
+      { remainingStepMs: NATIVE_SEARCH_TIMEOUT_MS },
     ))
     expect(run.value).not.toBe(STILL_WAITING)
     expect(run.ms).toBeLessThan(15_000)
@@ -709,7 +713,7 @@ describe('untilVisible across iframes', () => {
     await expect.poll(() => tab.frames().length).toBe(2)
     const hung = tab.frames().find((frame) => frame !== tab.mainFrame())
     expect(hung!.url()).toBe('')
-    const probe = await withSentinel(buildScrollPrimitives(tab, {}, 720).probeTargetVisible!('No such text'), 5_000)
+    const probe = await withSentinel(buildScrollPrimitives(tab, noEntry, 720).probeTargetVisible!('No such text'), 5_000)
     expect(probe.value).toBe('unknown')
     expect(probe.ms).toBeLessThan(FRAME_PROBE_TIMEOUT_MS)
   }, 60_000)
@@ -725,7 +729,7 @@ describe('untilVisible across iframes', () => {
       return fakeFrame(tab, never, never)
     })
     vi.spyOn(tab, 'frames').mockReturnValue([...tab.frames(), ...fakes])
-    const primitives = buildScrollPrimitives(tab, {}, 720)
+    const primitives = buildScrollPrimitives(tab, noEntry, 720)
     const first = await withSentinel(primitives.probeTargetVisible!('No such text'), 5_000)
     expect(first.value).toBe('unknown')
     expect(first.ms).toBeGreaterThanOrEqual(FRAME_PROBE_TIMEOUT_MS - 50)
@@ -746,7 +750,7 @@ describe('untilVisible across iframes', () => {
       return judged === 1 ? late : Promise.resolve([])
     }, () => late)
     vi.spyOn(tab, 'frames').mockReturnValue([...tab.frames(), fake])
-    const primitives = buildScrollPrimitives(tab, {}, 720)
+    const primitives = buildScrollPrimitives(tab, noEntry, 720)
     const first = await withSentinel(primitives.probeTargetVisible!('No such text'), 5_000)
     expect(first.value).toBe('unknown')
     expect(first.ms).toBeGreaterThanOrEqual(FRAME_PROBE_TIMEOUT_MS - 50)
@@ -882,7 +886,7 @@ describe('hidden, transparent and covered copies do not count as visible', () =>
 
   it("a slotted target clipped by its shadow root's internal scroller is not found at zero swipes", async () => {
     const { web, tab } = await open('/slotted-clipped')
-    const primitives = buildScrollPrimitives(tab, {}, 720)
+    const primitives = buildScrollPrimitives(tab, noEntry, 720)
     expect(await primitives.probeTargetVisible!('Slot item 25')).toBe('unknown')
     // Without the native rung nothing moves the internal scroller: never found at 0 swipes, never not-found.
     const { nativeSearchScroll: _native, ...swipesOnly } = primitives
@@ -930,7 +934,7 @@ describe('hidden, transparent and covered copies do not count as visible', () =>
 
   it('a display contents holder with no text of its own reads unknown, never hidden', async () => {
     const { tab } = await open('/contents-empty')
-    expect(await buildScrollPrimitives(tab, {}, 720).probeTargetVisible!('Open menu')).toBe('unknown')
+    expect(await buildScrollPrimitives(tab, noEntry, 720).probeTargetVisible!('Open menu')).toBe('unknown')
   }, 60_000)
 })
 
@@ -942,7 +946,7 @@ async function frameDecoyNeverEndsTheSearch(path: string): Promise<void> {
   expect(result.metadata?.scrollUntilVisible).toMatchObject({ outcome: 'found', endedBy: 'target-visible' })
   expect(await realButtonOnScreen(tab), 'the real button is on screen').toBe(true)
   await tab.evaluate('window.scrollTo(0, 0)')
-  const { nativeSearchScroll: _native, ...swipesOnly } = buildScrollPrimitives(tab, {}, 720)
+  const { nativeSearchScroll: _native, ...swipesOnly } = buildScrollPrimitives(tab, noEntry, 720)
   const { meta } = await runUntilVisibleLoop(swipesOnly, {
     target: 'Delete account', direction: 'down', maxSwipes: 10, retryOpposite: false,
   })

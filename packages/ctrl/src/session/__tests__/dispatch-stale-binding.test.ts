@@ -3,11 +3,13 @@ import { describe, expect, it } from 'vitest'
 import { asRef, screenIdentityHash } from '@vostride/agent-qa-schema'
 import type { Action, ElementInfo, ScreenState } from '@vostride/agent-qa-schema'
 
+import type { StatedTargets } from '../../grounding/stated-target.js'
 import { SecretRedactor, SecretStore } from '../../secrets.js'
 import { makeScreenState } from '../../testing/screen-fixtures.js'
 import { createCtrlSession } from '../session.js'
 import type { CtrlActionMeter } from '../status.js'
 import { makeFakeAdapter } from './fake-adapter.js'
+import { rowsScreen } from './row-screens.js'
 
 function countingMeter(): CtrlActionMeter & { calls: number } {
   const meter = {
@@ -32,7 +34,14 @@ function button(ref: string, name: string): ElementInfo {
   }
 }
 
-const screenWith = (...elements: ElementInfo[]): ScreenState => makeScreenState({ elements })
+const box = { bounds: { x: 0, y: 0, width: 10, height: 10 }, center: { x: 5, y: 5 } }
+
+// The ref map holds every element's ref beside the fixture's own, so the gate finds the refs.
+const screenWith = (...elements: ElementInfo[]): ScreenState => {
+  const fixture = makeScreenState({ elements })
+  const refs = Object.fromEntries(elements.map((element) => [element.ref, box]))
+  return { ...fixture, refMap: { ...fixture.refMap, ...refs } }
+}
 
 const planned = screenWith(button('e12', 'Next'), button('e13', 'Back'))
 const replaced = screenWith(button('e31', 'Next'), button('e32', 'Back'))
@@ -322,6 +331,73 @@ describe('a ref miss reported to the session', () => {
   })
 })
 
+describe('a proposal by the stated row words', () => {
+  const clickStop = { type: 'click', ref: 'e2' } as Action
+  const stop = (row: string): StatedTargets => ({ ref: { role: 'button', name: 'Stop', row } })
+  const changed = {
+    success: false,
+    error: 'The element under e2 changed',
+    metadata: { binding: { outcome: 'binding-changed', ref: 'e2', inputSent: false } },
+  }
+
+  it("after an adapter's changed-binding block, matches the proposal by the stated words that name one row of the planned screen", async () => {
+    const proposals = []
+    for (const statedTargets of [stop('Build web'), stop('Build'), undefined]) {
+      const fake = makeFakeAdapter({
+        executeResult: changed,
+        observeResults: [rowsScreen('0:02', 11)],
+      })
+      const dispatched = await createCtrlSession(fake.adapter).dispatch(clickStop, {
+        decidedBy: 'agent-qa-loop',
+        screen: rowsScreen('0:01'),
+        ...(statedTargets !== undefined ? { statedTargets } : {}),
+      })
+      proposals.push({
+        binding: dispatched.result.metadata?.binding,
+        proposal: 'staleBinding' in dispatched ? dispatched.staleBinding.proposal : undefined,
+      })
+    }
+
+    const absent = {
+      binding: { outcome: 'binding-changed', ref: 'e2', inputSent: false, heal: 'absent' },
+      proposal: { kind: 'none', why: 'absent' },
+    }
+    expect(proposals).toStrictEqual([
+      {
+        binding: {
+          outcome: 'binding-changed',
+          ref: 'e2',
+          inputSent: false,
+          proposal: { ref: 'e12' },
+        },
+        proposal: { kind: 'proposed', refs: { ref: 'e12' }, rowsCompared: true },
+      },
+      absent,
+      absent,
+    ])
+  })
+
+  it('a reported ref miss proposes by the stated words handed in its context', async () => {
+    const proposals = []
+    for (const statedTargets of [stop('Build web'), undefined]) {
+      const session = createCtrlSession(
+        makeFakeAdapter({ observeResults: [rowsScreen('0:02', 11)] }).adapter,
+      )
+      const reported = await session.reportRefMiss(clickStop, { error: 'Unknown ref "e2"' }, {
+        decidedBy: 'agent-qa-loop',
+        screen: rowsScreen('0:01'),
+        ...(statedTargets !== undefined ? { statedTargets } : {}),
+      })
+      proposals.push(reported.staleBinding.proposal)
+    }
+
+    expect(proposals).toStrictEqual([
+      { kind: 'proposed', refs: { ref: 'e12' }, rowsCompared: true },
+      { kind: 'none', why: 'absent' },
+    ])
+  })
+})
+
 function refusedBy(outcome: string): {
   success: false
   error: string
@@ -336,7 +412,117 @@ function refusedBy(outcome: string): {
 
 const asked = { settle: { maxPolls: 3, intervalMs: 0 }, screenshot: true }
 
-describe('a lost or changed binding comes back with a fresh observation', () => {
+describe('every binding block an adapter writes comes back with a fresh observation', () => {
+  it.each([
+    { outcome: 'stale-observation', refusal: { reason: 'stale-ref', cause: 'stale-observation' } },
+    { outcome: 'frame-detached', refusal: { reason: 'stale-ref', cause: 'frame-detached' } },
+    { outcome: 'binding-lost', refusal: { reason: 'stale-ref', cause: 'binding-lost' } },
+    { outcome: 'binding-changed', refusal: { reason: 'stale-ref', cause: 'binding-changed' } },
+    { outcome: 'ref-unresolved', refusal: { reason: 'ref-unresolved' } },
+  ] as const)(
+    'refuses a $outcome block with the observation and the proposal, sending once',
+    async ({ outcome, refusal }) => {
+      const fake = makeFakeAdapter({
+        executeResult: refusedBy(outcome),
+        observeResults: [replaced],
+      })
+      const session = createCtrlSession(fake.adapter)
+
+      const dispatched = await session.dispatch(click, {
+        decidedBy: 'agent-qa-loop',
+        screen: planned,
+      })
+
+      expect(dispatched).toStrictEqual({
+        status: 'refused',
+        ...refusal,
+        ...loop,
+        result: {
+          success: false,
+          error: `The element under e12: ${outcome}`,
+          metadata: {
+            binding: { outcome, ref: 'e12', inputSent: false, proposal: { ref: 'e31' } },
+          },
+        },
+        error: `The element under e12: ${outcome}`,
+        staleBinding: {
+          observation: {
+            id: 'o1',
+            state: replaced,
+            hash: screenIdentityHash(replaced),
+            settled: false,
+          },
+          proposal: { kind: 'proposed', refs: { ref: 'e31' }, rowsCompared: false },
+        },
+      })
+      expect(fake.calls).toStrictEqual(['execute', 'observe'])
+    },
+  )
+
+  it("masks a declared secret's value in the ref the stored block names", async () => {
+    const secretStore = new SecretStore({ PASSWORD: 'tulip-orbit-7731' })
+    const fake = makeFakeAdapter({
+      executeResult: {
+        success: false,
+        error: 'The page loaded a new document',
+        metadata: {
+          binding: { outcome: 'stale-observation', ref: 'row-tulip-orbit-7731', inputSent: false },
+        },
+      },
+      observeResults: [replaced],
+    })
+    const session = createCtrlSession(fake.adapter)
+
+    const dispatched = await session.dispatch(click, {
+      decidedBy: 'agent-qa-loop',
+      secretRedactor: new SecretRedactor(secretStore),
+    })
+
+    expect(dispatched.result.metadata).toStrictEqual({
+      binding: { outcome: 'stale-observation', ref: 'row-[secret:PASSWORD]', inputSent: false },
+    })
+  })
+
+  it("stores the adapter's observed and current row text, each masked and cut to 200 characters", async () => {
+    const secretStore = new SecretStore({ PASSWORD: 'tulip-orbit-7731' })
+    const observed = `Card tulip-orbit-7731 ${'old '.repeat(80)}`
+    const current = `Card tulip-orbit-7731 ${'new '.repeat(80)}`
+    const fake = makeFakeAdapter({
+      executeResult: {
+        success: false,
+        error: 'The element under e12: binding-changed',
+        metadata: {
+          binding: {
+            outcome: 'binding-changed',
+            ref: 'e12',
+            inputSent: false,
+            rowText: { observed, current },
+          },
+        },
+      },
+      observeResults: [replaced],
+    })
+    const session = createCtrlSession(fake.adapter)
+
+    const dispatched = await session.dispatch(click, {
+      decidedBy: 'agent-qa-loop',
+      secretRedactor: new SecretRedactor(secretStore),
+    })
+
+    expect(dispatched.result.metadata).toStrictEqual({
+      binding: {
+        outcome: 'binding-changed',
+        ref: 'e12',
+        inputSent: false,
+        rowText: {
+          observed: `Card [secret:PASSWORD] ${'old '.repeat(80)}`.slice(0, 200),
+          current: `Card [secret:PASSWORD] ${'new '.repeat(80)}`.slice(0, 200),
+        },
+      },
+    })
+    expect(fake.calls).toStrictEqual(['execute', 'observe'])
+  })
+
   it('returns a lost binding with the observation and the proposal, sending once', async () => {
     const image = Buffer.from('png')
     const fake = makeFakeAdapter({
@@ -354,7 +540,8 @@ describe('a lost or changed binding comes back with a fresh observation', () => 
 
     expect(dispatched).toStrictEqual({
       status: 'refused',
-      reason: 'binding-lost',
+      reason: 'stale-ref',
+      cause: 'binding-lost',
       ...loop,
       result: {
         success: false,
@@ -398,7 +585,8 @@ describe('a lost or changed binding comes back with a fresh observation', () => 
 
     expect(dispatched).toStrictEqual({
       status: 'refused',
-      reason: 'binding-changed',
+      reason: 'stale-ref',
+      cause: 'binding-changed',
       ...loop,
       result: {
         success: false,
@@ -416,32 +604,6 @@ describe('a lost or changed binding comes back with a fresh observation', () => 
     expect(fake.calls).toStrictEqual(['execute', 'observe'])
   })
 
-  it.each(['stale-observation', 'frame-detached'] as const)(
-    'returns %s as the plain refusal with no observation',
-    async (outcome) => {
-      const fake = makeFakeAdapter({
-        executeResult: refusedBy(outcome),
-        observeResults: [replaced],
-      })
-      const session = createCtrlSession(fake.adapter)
-
-      const dispatched = await session.dispatch(click, {
-        decidedBy: 'agent-qa-loop',
-        screen: planned,
-        staleBindingObserve: asked,
-      })
-
-      expect(dispatched).toStrictEqual({
-        status: 'refused',
-        reason: outcome,
-        ...loop,
-        result: refusedBy(outcome),
-        error: `The element under e12: ${outcome}`,
-      })
-      expect(fake.calls).toStrictEqual(['execute'])
-    },
-  )
-
   it('returns a changed binding observed once with no options and no screen', async () => {
     const fake = makeFakeAdapter({
       executeResult: refusedBy('binding-changed'),
@@ -454,7 +616,8 @@ describe('a lost or changed binding comes back with a fresh observation', () => 
 
     expect(dispatched).toStrictEqual({
       status: 'refused',
-      reason: 'binding-changed',
+      reason: 'stale-ref',
+      cause: 'binding-changed',
       decidedBy: 'caller',
       verification: 'none',
       result: refusedBy('binding-changed'),
@@ -483,7 +646,8 @@ describe('a lost or changed binding comes back with a fresh observation', () => 
 
     expect(dispatched).toStrictEqual({
       status: 'refused',
-      reason: 'binding-changed',
+      reason: 'stale-ref',
+      cause: 'binding-changed',
       decidedBy: 'caller',
       verification: 'none',
       result: {

@@ -18,6 +18,8 @@ export type {
   RefBinding,
   CaptureStamp,
 } from './screen-builder.js'
+export { createRefTable } from './ref-table.js'
+export type { RefTable } from './ref-table.js'
 export {
   groundActionPlan,
   judgeStatedTarget,
@@ -131,8 +133,9 @@ export {
   withAbort,
 } from './abort.js'
 export type { AgentAbortScope, AgentTimeoutAbortReason } from './abort.js'
-export { createCtrlSession } from './session/session.js'
-export type { CtrlSession } from './session/session.js'
+export { APP_TEXT_CAP, BLOCKER_ROLE_CAP } from './session/app-text.js'
+export { bindAdapter, createCtrlSession } from './session/session.js'
+export type { CtrlBoundAdapter, CtrlSession } from './session/session.js'
 export type {
   CtrlStatus,
   CtrlDecider,
@@ -143,11 +146,13 @@ export type {
   CtrlAssertRecorder,
   CtrlWorkingMemorySink,
   CtrlActionMeter,
+  CtrlInputTransform,
   CtrlObserveOptions,
   CtrlObservation,
   CtrlStaleBinding,
   CtrlStaleBindingReason,
   CtrlStaleBindingResult,
+  CtrlStaleRefCause,
 } from './session/status.js'
 export {
   SecretStore,
@@ -165,6 +170,7 @@ export {
   containsRedactedSecretMarker,
   literalSecretMarkerRefusal,
 } from './secrets.js'
+export { maskObservedValues, maskObservedTree } from './mask-observation.js'
 export type {
   MaskExtra,
   SecretTemplate,

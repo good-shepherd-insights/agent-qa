@@ -7,6 +7,8 @@ import {
   type BuildScreenStateInput,
   type InterimNode,
 } from '../screen-builder.js'
+import { rowTextOf } from '../grounding/row-text.js'
+import { screenConformanceCases, type ConformanceInput } from '../testing/conformance.js'
 
 function makeInput(nodes: InterimNode[], overrides: Partial<BuildScreenStateInput> = {}): BuildScreenStateInput {
   return {
@@ -38,6 +40,54 @@ describe('buildScreenState — ref minting & binding', () => {
     expect(binding[asRef('e3')]).toEqual({ index: 2 })
   })
 
+  const listWithTwoItems: InterimNode[] = [
+    { role: 'list', name: 'Inbox' },
+    {
+      role: 'listitem',
+      name: 'First',
+      parentIndex: 0,
+      bounds: { x: 0, y: 0, width: 100, height: 20 },
+    },
+    {
+      role: 'listitem',
+      name: 'Second',
+      parentIndex: 0,
+      bounds: { x: 0, y: 20, width: 100, height: 20 },
+    },
+  ]
+
+  it('uses the refs it is given for the elements, their links, the ref map and the tree tags', () => {
+    const given = [asRef('e7'), asRef('e3'), asRef('e12')]
+
+    const { state, binding } = buildScreenState(makeInput(listWithTwoItems, { refs: given }))
+
+    expect(state.elements.map(e => e.ref)).toEqual(given)
+    expect(state.elements[0].hierarchy?.childRefs).toEqual([asRef('e3'), asRef('e12')])
+    expect(state.elements[1].hierarchy?.parentRef).toBe(asRef('e7'))
+    expect(state.elements[2].hierarchy?.parentRef).toBe(asRef('e7'))
+    expect(Object.keys(state.refMap)).toEqual(['e3', 'e12'])
+    expect(binding[asRef('e12')]).toEqual({ index: 2 })
+    expect(state.tree.split('\n').slice(1)).toEqual([
+      '- list "Inbox" [ref=e7]',
+      '  - listitem "First" [ref=e3] @(0,0 100x20)',
+      '  - listitem "Second" [ref=e12] @(0,20 100x20)',
+    ])
+  })
+
+  it('numbers e1..eN in document order when it is given no refs', () => {
+    const { state } = buildScreenState(makeInput(listWithTwoItems))
+
+    expect(state.elements.map(e => e.ref)).toEqual([asRef('e1'), asRef('e2'), asRef('e3')])
+    expect(state.elements[0].hierarchy?.childRefs).toEqual([asRef('e2'), asRef('e3')])
+    expect(state.elements[2].hierarchy?.parentRef).toBe(asRef('e1'))
+    expect(Object.keys(state.refMap)).toEqual(['e2', 'e3'])
+    expect(state.tree.split('\n').slice(1)).toEqual([
+      '- list "Inbox" [ref=e1]',
+      '  - listitem "First" [ref=e2] @(0,0 100x20)',
+      '  - listitem "Second" [ref=e3] @(0,20 100x20)',
+    ])
+  })
+
   it('assigns same-screen ordinals on role+nameNormalized (binding only; not on ElementInfo)', () => {
     const { state, binding } = buildScreenState(
       makeInput([
@@ -54,6 +104,206 @@ describe('buildScreenState — ref minting & binding', () => {
     // ElementInfo carries no ordinal field
     expect(state.elements[0]).not.toHaveProperty('nth')
     expect(state.elements[0]).not.toHaveProperty('ordinal')
+  })
+})
+
+describe('buildScreenState — a node handed no ref', () => {
+  const DEFAULTS = { enabled: true, focused: false, visible: true }
+
+  it('a node handed no ref gives an element with no ref and the node reason as its fact', () => {
+    const { state } = buildScreenState(
+      makeInput(
+        [
+          { role: 'button', name: 'Save', bounds: { x: 0, y: 0, width: 100, height: 20 } },
+          {
+            role: 'checkbox',
+            name: 'Agree',
+            noRef: 'no-pointer-input',
+            bounds: { x: 0, y: 20, width: 100, height: 20 },
+            state: { enabled: false },
+          },
+        ],
+        { refs: [asRef('e1'), undefined] },
+      ),
+    )
+
+    expect(state.elements).toStrictEqual([
+      {
+        ref: asRef('e1'),
+        role: 'button',
+        name: 'Save',
+        nameNormalized: 'save',
+        state: DEFAULTS,
+        labels: {},
+        attributes: {},
+        bounds: { x: 0, y: 0, width: 100, height: 20 },
+        center: { x: 50, y: 10 },
+      },
+      {
+        noRef: 'no-pointer-input',
+        role: 'checkbox',
+        name: 'Agree',
+        nameNormalized: 'agree',
+        state: { ...DEFAULTS, enabled: false },
+        labels: {},
+        attributes: {},
+        bounds: { x: 0, y: 20, width: 100, height: 20 },
+        center: { x: 50, y: 30 },
+      },
+    ])
+  })
+
+  it('an element handed no ref has no ref map entry even with bounds, and no binding', () => {
+    const { state, binding } = buildScreenState(
+      makeInput(
+        [
+          { role: 'button', name: 'Save', bounds: { x: 0, y: 0, width: 100, height: 20 } },
+          {
+            role: 'button',
+            name: 'Hidden',
+            noRef: 'zero-size',
+            bounds: { x: 0, y: 20, width: 0, height: 0 },
+          },
+          { role: 'link', name: 'Help', bounds: { x: 0, y: 40, width: 100, height: 20 } },
+        ],
+        { refs: [asRef('e1'), undefined, asRef('e3')] },
+      ),
+    )
+
+    expect(Object.keys(state.refMap)).toEqual(['e1', 'e3'])
+    expect(binding).toStrictEqual({
+      [asRef('e1')]: { index: 0 },
+      [asRef('e3')]: { index: 2 },
+    })
+  })
+
+  it('a node handed no ref and no reason gets the reason unknown', () => {
+    const { state } = buildScreenState(
+      makeInput([{ role: 'button', name: 'Save' }, { role: 'text', name: 'Note' }], {
+        refs: [asRef('e1'), undefined],
+      }),
+    )
+
+    expect(state.elements[1]).toStrictEqual({
+      noRef: 'unknown',
+      role: 'text',
+      name: 'Note',
+      nameNormalized: 'note',
+      state: DEFAULTS,
+      labels: {},
+      attributes: {},
+    })
+  })
+
+  it('a child under a parent handed no ref has its parent index and no parent ref', () => {
+    const { state } = buildScreenState(
+      makeInput(
+        [
+          { role: 'list', name: 'Cart', noRef: 'no-pointer-input' },
+          { role: 'button', name: 'Add', parentIndex: 0 },
+        ],
+        { refs: [undefined, asRef('e2')] },
+      ),
+    )
+
+    expect(state.elements[1].hierarchy).toStrictEqual({ parentIndex: 0 })
+    expect(state.elements[0].hierarchy).toStrictEqual({ childIndices: [1] })
+  })
+
+  it('a parent with a ref lists only its children with a ref as child refs, and every child by index', () => {
+    const { state } = buildScreenState(
+      makeInput(
+        [
+          { role: 'list', name: 'Cart' },
+          { role: 'button', name: 'Add', parentIndex: 0 },
+          { role: 'button', name: 'Gone', parentIndex: 0, noRef: 'zero-size' },
+          { role: 'button', name: 'Remove', parentIndex: 0 },
+        ],
+        { refs: [asRef('e1'), asRef('e2'), undefined, asRef('e4')] },
+      ),
+    )
+
+    expect(state.elements.map((element) => element.hierarchy)).toStrictEqual([
+      { childRefs: [asRef('e2'), asRef('e4')], childIndices: [1, 2, 3] },
+      { parentRef: asRef('e1'), parentIndex: 0 },
+      { parentIndex: 0 },
+      { parentRef: asRef('e1'), parentIndex: 0 },
+    ])
+  })
+
+  it('a node scroll context names its container only when the container has a ref', () => {
+    const { state } = buildScreenState(
+      makeInput(
+        [
+          { role: 'scrollview', name: 'Feed', bounds: { x: 0, y: 0, width: 100, height: 200 } },
+          { role: 'scrollview', name: 'Inner', bounds: { x: 0, y: 0, width: 100, height: 100 } },
+          {
+            role: 'button',
+            name: 'Outer row',
+            bounds: { x: 0, y: 120, width: 100, height: 20 },
+            scrollContext: { containerIndex: 0, offsetX: 0, offsetY: 120 },
+          },
+          {
+            role: 'button',
+            name: 'Inner row',
+            bounds: { x: 0, y: 40, width: 100, height: 20 },
+            scrollContext: { containerIndex: 1, offsetX: 0, offsetY: 40 },
+          },
+        ],
+        { refs: [asRef('e1'), undefined, asRef('e3'), asRef('e4')] },
+      ),
+    )
+
+    expect(state.refMap[asRef('e3')].scrollContext).toStrictEqual({
+      container: asRef('e1'),
+      offsetX: 0,
+      offsetY: 120,
+    })
+    expect(state.refMap[asRef('e4')].scrollContext).toStrictEqual({ offsetX: 0, offsetY: 40 })
+  })
+
+  it('builds nodes handed a ref beside one handed no ref as it builds them with every ref', () => {
+    const nodes: InterimNode[] = [
+      { role: 'list', name: 'Cart', bounds: { x: 0, y: 0, width: 100, height: 100 } },
+      { role: 'img', name: 'Spacer', noRef: 'zero-size' },
+      {
+        role: 'button',
+        name: 'Add',
+        parentIndex: 0,
+        bounds: { x: 0, y: 20, width: 100, height: 20 },
+        scrollContext: { containerIndex: 0, offsetX: 0, offsetY: 20 },
+      },
+    ]
+    const every = buildScreenState(
+      makeInput(nodes, { refs: [asRef('e1'), asRef('e2'), asRef('e3')] }),
+    )
+    const gapped = buildScreenState(
+      makeInput(nodes, { refs: [asRef('e1'), undefined, asRef('e3')] }),
+    )
+
+    expect(gapped.state.elements[0]).toStrictEqual(every.state.elements[0])
+    expect(gapped.state.elements[2]).toStrictEqual(every.state.elements[2])
+    expect(gapped.state.refMap[asRef('e1')]).toStrictEqual(every.state.refMap[asRef('e1')])
+    expect(gapped.state.refMap[asRef('e3')]).toStrictEqual(every.state.refMap[asRef('e3')])
+    expect(gapped.binding[asRef('e3')]).toStrictEqual(every.binding[asRef('e3')])
+  })
+
+  it('numbers every node e1..eN when it is handed no refs, whatever reason a node carries', () => {
+    const { state, binding } = buildScreenState(
+      makeInput([
+        { role: 'button', name: 'Save', noRef: 'zero-size' },
+        { role: 'button', name: 'Help', noRef: 'no-pointer-input' },
+        { role: 'text', name: 'Note', noRef: 'unknown' },
+      ]),
+    )
+
+    expect(state.elements.map((element) => element.ref)).toEqual([
+      asRef('e1'),
+      asRef('e2'),
+      asRef('e3'),
+    ])
+    for (const element of state.elements) expect(element).not.toHaveProperty('noRef')
+    expect(Object.keys(binding)).toEqual(['e1', 'e2', 'e3'])
   })
 })
 
@@ -117,6 +367,24 @@ describe('buildScreenState — hierarchy', () => {
     expect(state.elements[0].hierarchy?.parentRef).toBeUndefined()
   })
 
+  it('links a parent and its two children by index beside their refs', () => {
+    const { state } = buildScreenState(
+      makeInput([
+        { role: 'link', name: 'Help' },
+        { role: 'list', name: 'Cart' },
+        { role: 'button', name: 'Add', parentIndex: 1 },
+        { role: 'button', name: 'Remove', parentIndex: 1 },
+      ]),
+    )
+
+    expect(state.elements.map((element) => element.hierarchy)).toEqual([
+      undefined,
+      { childRefs: [asRef('e3'), asRef('e4')], childIndices: [2, 3] },
+      { parentRef: asRef('e2'), parentIndex: 1 },
+      { parentRef: asRef('e2'), parentIndex: 1 },
+    ])
+  })
+
   it('omits hierarchy entirely for elements with no links', () => {
     const { state } = buildScreenState(makeInput([{ role: 'button', name: 'Solo' }]))
     expect(state.elements[0].hierarchy).toBeUndefined()
@@ -136,6 +404,169 @@ describe('buildScreenState — state derivations', () => {
     )
     expect(state.elements[0].state.checked).toBe(true)
     expect(state.elements[0].state).toEqual({ enabled: true, focused: false, visible: true, checked: true })
+  })
+})
+
+describe('buildScreenState — flags and value facts', () => {
+  const DEFAULTS = { enabled: true, focused: false, visible: true }
+
+  it('carries expanded, pressed and a mixed marker a node gives, and none a node does not', () => {
+    const { state } = buildScreenState(
+      makeInput([
+        { role: 'button', name: 'Menu', state: { expanded: false, pressed: true } },
+        { role: 'checkbox', name: 'All', state: { checkedMixed: true } },
+        { role: 'button', name: 'Bold', state: { pressedMixed: true } },
+        { role: 'button', name: 'Plain' },
+      ]),
+    )
+
+    expect(state.elements).toEqual([
+      {
+        ref: asRef('e1'),
+        role: 'button',
+        name: 'Menu',
+        nameNormalized: 'menu',
+        state: { ...DEFAULTS, expanded: false, pressed: true },
+        labels: {},
+        attributes: {},
+      },
+      {
+        ref: asRef('e2'),
+        role: 'checkbox',
+        name: 'All',
+        nameNormalized: 'all',
+        state: { ...DEFAULTS, checkedMixed: true },
+        labels: {},
+        attributes: {},
+      },
+      {
+        ref: asRef('e3'),
+        role: 'button',
+        name: 'Bold',
+        nameNormalized: 'bold',
+        state: { ...DEFAULTS, pressedMixed: true },
+        labels: {},
+        attributes: {},
+      },
+      {
+        ref: asRef('e4'),
+        role: 'button',
+        name: 'Plain',
+        nameNormalized: 'plain',
+        state: DEFAULTS,
+        labels: {},
+        attributes: {},
+      },
+    ])
+  })
+
+  it('carries the value facts a node gives, and none a node does not', () => {
+    const { state } = buildScreenState(
+      makeInput([
+        { role: 'textbox', name: 'Password', valueStatus: 'withheld', holdsValue: true },
+        { role: 'textbox', name: 'Notes', valueStatus: 'not-read' },
+        {
+          role: 'combobox',
+          name: 'Shade',
+          value: 'Red',
+          selectedOptions: [{ label: 'Red', value: 'r' }],
+        },
+        { role: 'textbox', name: 'City' },
+      ]),
+    )
+
+    expect(state.elements).toEqual([
+      {
+        ref: asRef('e1'),
+        role: 'textbox',
+        name: 'Password',
+        nameNormalized: 'password',
+        state: DEFAULTS,
+        labels: {},
+        attributes: {},
+        valueStatus: 'withheld',
+        holdsValue: true,
+      },
+      {
+        ref: asRef('e2'),
+        role: 'textbox',
+        name: 'Notes',
+        nameNormalized: 'notes',
+        state: DEFAULTS,
+        labels: {},
+        attributes: {},
+        valueStatus: 'not-read',
+      },
+      {
+        ref: asRef('e3'),
+        role: 'combobox',
+        name: 'Shade',
+        nameNormalized: 'shade',
+        state: DEFAULTS,
+        labels: {},
+        attributes: {},
+        value: 'Red',
+        selectedOptions: [{ label: 'Red', value: 'r' }],
+      },
+      {
+        ref: asRef('e4'),
+        role: 'textbox',
+        name: 'City',
+        nameNormalized: 'city',
+        state: DEFAULTS,
+        labels: {},
+        attributes: {},
+      },
+    ])
+  })
+
+  it('renders an expanded, pressed or valued element on the line it has without them', () => {
+    const bounds = { x: 1, y: 2, width: 3, height: 4 }
+    const plain = buildScreenState(
+      makeInput([
+        { role: 'button', name: 'Menu', bounds },
+        { role: 'textbox', name: 'City', bounds },
+        { role: 'textbox', name: 'Password', bounds },
+        { role: 'combobox', name: 'Shade', bounds },
+      ]),
+    ).state
+    const carried = buildScreenState(
+      makeInput([
+        { role: 'button', name: 'Menu', bounds, state: { expanded: true, pressed: true } },
+        { role: 'textbox', name: 'City', bounds, value: 'Paris' },
+        { role: 'textbox', name: 'Password', bounds, valueStatus: 'withheld', holdsValue: true },
+        {
+          role: 'combobox',
+          name: 'Shade',
+          bounds,
+          value: 'Red',
+          selectedOptions: [{ label: 'Red', value: 'r' }],
+        },
+      ]),
+    ).state
+
+    expect(carried.tree).toBe(plain.tree)
+  })
+
+  it('passes the conformance case on fabricated state keys when no node gives expanded', () => {
+    const fabricatedKeys = screenConformanceCases.find(
+      c => c.name === 'state derivations: defaults applied; no optional state keys fabricated',
+    )
+    const make = (): ConformanceInput => {
+      const { platform, nodes: _, ...buildInput } = makeInput([])
+      return {
+        platform,
+        nodes: [
+          { role: 'button', name: 'Bold', state: { pressed: false } },
+          { role: 'checkbox', name: 'All', state: { checkedMixed: true } },
+          { role: 'button', name: 'Plain' },
+        ],
+        buildInput,
+      }
+    }
+
+    expect(fabricatedKeys).toBeDefined()
+    expect(() => fabricatedKeys!.run(make)).not.toThrow()
   })
 })
 
@@ -307,6 +738,75 @@ describe('renderScreenTree — toggle state markers', () => {
         { role: 'text', name: 'Caption', state: { checked: true } },
       ]),
     ).toEqual(['- button "Save" [ref=e1] [selected]', '- text "Caption" [ref=e2]'])
+  })
+})
+
+describe('renderScreenTree — an element with no ref', () => {
+  function linesOf(nodes: InterimNode[], refs: BuildScreenStateInput['refs']): string[] {
+    const { state } = buildScreenState(makeInput(nodes, { refs }))
+    return state.tree.split('\n').slice(1)
+  }
+
+  it('prints the line of an element with no ref with its role, name and state and no ref tag', () => {
+    expect(
+      linesOf(
+        [
+          { role: 'group', name: 'Shipping', state: { enabled: false }, noRef: 'no-pointer-input' },
+          { role: 'radio', name: 'Express', parentIndex: 0 },
+        ],
+        [undefined, asRef('e4')],
+      ),
+    ).toEqual(['- group "Shipping" [disabled]', '  - radio "Express" [ref=e4]'])
+  })
+
+  it('prints a child with a ref one level deeper than its parent with no ref, with its own tag', () => {
+    expect(
+      linesOf(
+        [
+          { role: 'main', name: 'Shop' },
+          { role: 'list', name: 'Cart', parentIndex: 0 },
+          { role: 'button', name: 'Add', parentIndex: 1 },
+        ],
+        [asRef('e1'), undefined, asRef('e3')],
+      ),
+    ).toEqual(['- main "Shop" [ref=e1]', '  - list "Cart"', '    - button "Add" [ref=e3]'])
+  })
+
+  it('gives a button with a ref inside a row with no ref that row text as its row text', () => {
+    const { state } = buildScreenState(
+      makeInput(
+        [
+          { role: 'row', text: 'Green mug 2 x 9.00' },
+          { role: 'button', name: 'Remove', parentIndex: 0 },
+        ],
+        { refs: [undefined, asRef('e2')] },
+      ),
+    )
+    const button = state.elements[1]
+
+    expect(button.ref).toBe(asRef('e2'))
+    expect(rowTextOf(button, state.elements)).toBe('Green mug 2 x 9.00 Remove')
+    expect(state.tree.split('\n').slice(1)).toEqual([
+      '- row text: "Green mug 2 x 9.00"',
+      '  - button "Remove" [ref=e2]',
+    ])
+  })
+
+  it('prints a tree whose every element has a ref line for line as before', () => {
+    expect(
+      linesOf(
+        [
+          { role: 'main', name: 'Shop' },
+          { role: 'list', name: 'Cart', parentIndex: 0, state: { enabled: false } },
+          { role: 'button', name: 'Add', parentIndex: 1 },
+        ],
+        [asRef('e1'), asRef('e2'), asRef('e3')],
+      ),
+    ).toEqual([
+      '- main "Shop" [ref=e1]',
+      '  - list "Cart" [ref=e2] [disabled]',
+      '    - button "Add" [ref=e3]',
+    ])
   })
 })
 

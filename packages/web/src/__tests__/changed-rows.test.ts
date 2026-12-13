@@ -1,8 +1,18 @@
 import { afterEach, describe, expect, it } from 'vitest'
+import { createCtrlSession } from '@vostride/agent-qa-ctrl'
 import { rowTextOf } from '@vostride/agent-qa-runner'
 import type { Action, ExecuteOptions, Planner, PlannerConfig } from '@vostride/agent-qa-runner'
-import { readBindingOutcomeMeta, type ScreenState } from '@vostride/agent-qa-schema'
+import { readBindingOutcomeMeta, type Ref, type ScreenState } from '@vostride/agent-qa-schema'
 import { WebPlatformAdapter } from '../adapter.js'
+import {
+  DRAFT_ROWS_PAGE,
+  INVOICE_ROWS_PAGE,
+  LAP_ROWS_PAGE,
+  TIMER_ROWS_PAGE,
+  type DraftRowsPage,
+  type InvoiceRowsPage,
+  type TimerRowsPage,
+} from './fixtures/check-pages.js'
 import {
   act,
   changingBeforeDispatch,
@@ -165,7 +175,7 @@ function elmButtons(screen: ScreenState): string[] {
   return screen.elements
     .filter((element) => element.role === 'button' && element.name === 'Edit label')
     .filter((element) => rowTextOf(element, screen.elements)?.includes('7 Elm Street') === true)
-    .map((element) => element.ref)
+    .map((element) => element.ref!)
 }
 
 async function runLeg(leg: Leg) {
@@ -216,18 +226,23 @@ async function runLeg(leg: Leg) {
 }
 
 describe('rows that change between observation and dispatch', () => {
-  it('navigated: stale-observation, nothing sent, never healed', async () => {
+  it('navigated: refused as a new document, and one planning turn clicks the proposed Elm row', async () => {
     const web = await open(ROWS_PAGE)
     const navigating = navigatingBeforeDispatch(web, ROWS_PAGE)
-    const editElm = (screen: Parameters<typeof refFor>[0]) => act(
-      { type: 'click', ref: refFor(screen, 'button', 'Edit label', 0), target: ELM_TARGET },
-      true,
-      'Edit the Elm Street label',
-    )
+    let handedElm: string[] = []
     const planner = scriptedPlanner([
-      editElm,
-      editElm,
-      () => giveUp('the Elm Street label could not be edited'),
+      (screen) => act(
+        { type: 'click', ref: refFor(screen, 'button', 'Edit label', 0), target: ELM_TARGET },
+        true,
+        'Edit the Elm Street label',
+      ),
+      (screen) => {
+        handedElm = elmButtons(screen)
+        const [only, ...more] = handedElm
+        return only !== undefined && more.length === 0
+          ? act({ type: 'click', ref: only, target: ELM_TARGET }, true, 'Edit the Elm Street label')
+          : giveUp('the Elm Street label could not be edited')
+      },
     ])
     const run = await runScriptedStep({
       adapter: navigating.adapter,
@@ -240,16 +255,17 @@ describe('rows that change between observation and dispatch', () => {
     const [first, second] = run.result.evidence!.subActions
     expect(first.result.success).toBe(false)
     expect(first.result.error).toMatch(/^stale-observation:/)
+    expect(handedElm).toHaveLength(1)
     expect(readBindingOutcomeMeta(first.result)).toEqual({
       outcome: 'stale-observation',
       ref: (first.plannedAction as { ref?: string }).ref,
       inputSent: false,
+      proposal: { ref: handedElm[0] },
     })
-    const stages = (first.grounding?.attempts ?? []).map((attempt) => attempt.stage)
-    expect(stages).not.toContain('tree-search')
     expect(navigating.clicksAfterFirst()).toEqual([])
 
     expect(second.result.success).toBe(true)
+    expect((second.plannedAction as { ref?: string }).ref).toBe(handedElm[0])
     expect(await pageClicks(web)).toEqual(['7 Elm Street, Springfield'])
     expect(planner.calls).toBe(2)
     expect(run.executed).toHaveLength(2)
@@ -345,6 +361,10 @@ describe('rows that change between observation and dispatch', () => {
       ref: (refused.plannedAction as { ref?: string }).ref,
       inputSent: false,
       proposal: { ref: (reissued.plannedAction as { ref?: string }).ref },
+      rowText: {
+        observed: 'Work 7 Elm Street, Springfield Edit label',
+        current: 'Old 9 Oak Road, Springfield Edit label',
+      },
     })
     expect(reissued.grounding?.usedProposedRef).toBe(true)
   }, 90_000)
@@ -404,6 +424,68 @@ describe('rows that change between observation and dispatch', () => {
     expect(run.result.status).toBe('passed')
   }, 90_000)
 
+  it('cached: a saved path is kept when the page loads a new document before the cached click', async () => {
+    const cache = memoryCache()
+    const instruction = "Edit the label of the address '7 Elm Street'"
+
+    const live = await open(ROWS_PAGE)
+    const livePlanner = scriptedPlanner([
+      (screen) => act(
+        { type: 'click', ref: refFor(screen, 'button', 'Edit label', 0), target: ELM_TARGET },
+        true,
+        'Edit the Elm Street label',
+      ),
+    ])
+    const first = await runScriptedStep({
+      adapter: live,
+      instruction,
+      planner: livePlanner,
+      verifier: passes,
+      cache,
+      plannerConfig: LIMITS,
+    })
+    expect(first.result.status).toBe('passed')
+    expect(cache.sets).toHaveLength(1)
+    const key = cache.sets[0]
+    const saved = cache.store.get(key)
+
+    const readsBefore = cache.gets.length
+    const web = await open(ROWS_PAGE)
+    const navigating = navigatingBeforeDispatch(web, ROWS_PAGE)
+    const planner = scriptedPlanner([
+      (screen) => {
+        const [only, ...more] = elmButtons(screen)
+        return only !== undefined && more.length === 0
+          ? act({ type: 'click', ref: only, target: ELM_TARGET }, true, 'Edit the Elm Street label')
+          : giveUp('the Elm Street label could not be edited')
+      },
+    ])
+    const run = await runScriptedStep({
+      adapter: navigating.adapter,
+      instruction,
+      planner,
+      verifier: passes,
+      cache,
+      plannerConfig: LIMITS,
+    })
+
+    expect(cache.gets[readsBefore]).toEqual({ key, hit: true })
+    const [refused, reissued] = run.result.evidence!.subActions
+    expect(readBindingOutcomeMeta(refused.result)).toEqual({
+      outcome: 'stale-observation',
+      ref: (refused.plannedAction as { ref?: string }).ref,
+      inputSent: false,
+      proposal: { ref: (reissued.plannedAction as { ref?: string }).ref },
+    })
+    expect(navigating.clicksAfterFirst()).toEqual([])
+    expect(planner.calls).toBe(1)
+    expect(run.executed).toHaveLength(2)
+    expect(await pageClicks(web)).toEqual(['7 Elm Street, Springfield'])
+    expect(run.result.status).toBe('passed')
+    expect(run.result.evidence?.selfHeal).toBeUndefined()
+    expect(cache.store.get(key)).toEqual(saved)
+  }, 90_000)
+
   it('cached without row words: the repeated label is a miss', async () => {
     const cache = memoryCache()
     const instruction = "Edit the label of the address '7 Elm Street'"
@@ -453,4 +535,335 @@ describe('rows that change between observation and dispatch', () => {
     expect(await pageClicks(web)).toEqual([])
     expect(cache.store.size).toBe(0)
   }, 90_000)
+})
+
+// The one button with this name whose row holds `row`, or a thrown error.
+function refInRow(screen: ScreenState, name: string, row: string): Ref {
+  const [only, ...more] = screen.elements.filter((element) =>
+    element.role === 'button'
+    && element.name === name
+    && rowTextOf(element, screen.elements)?.includes(row) === true)
+  if (only?.ref === undefined || more.length > 0) {
+    throw new Error(`No one button "${name}" in the row "${row}"`)
+  }
+  return only.ref
+}
+
+const tickTimers: PageChange = (page) =>
+  page.evaluate(() => { (globalThis as unknown as TimerRowsPage).tick() })
+
+const BUILD_WEB_STOP = { role: 'button', name: 'Stop', row: 'Build web' }
+
+describe('rows under stated row words', () => {
+  it('a row whose timer ticked after the observation is clicked on its stated words', async () => {
+    const web = await open(TIMER_ROWS_PAGE)
+    const stop = refInRow(await web.observe(), 'Stop', 'Build web')
+    await tickTimers(web.getPage()!)
+
+    const result = await web.execute(
+      { type: 'click', ref: stop },
+      { statedRowWords: { ref: 'Build web' } },
+    )
+
+    expect(result.success).toBe(true)
+    expect(await pageClicks(web)).toEqual(['Build web 00:00:02'])
+  }, 60_000)
+
+  it('through the loop, a timer row named by its stated words is clicked on the first try', async () => {
+    const web = await open(TIMER_ROWS_PAGE)
+    const changing = changingBeforeDispatch(web, tickTimers, pageClicks)
+    const planner = scriptedPlanner([
+      (screen) => act(
+        { type: 'click', ref: refInRow(screen, 'Stop', 'Build web'), target: BUILD_WEB_STOP },
+        true,
+        'Stop the Build web timer',
+      ),
+    ])
+    const run = await runScriptedStep({
+      adapter: changing.adapter,
+      instruction: "Stop the timer of 'Build web'",
+      planner,
+      verifier: passes,
+      plannerConfig: LIMITS,
+    })
+
+    expect(changing.firstResult()?.success).toBe(true)
+    expect(changing.logAfterFirst()).toEqual(['Build web 00:00:02'])
+    expect(await pageClicks(web)).toEqual(['Build web 00:00:02'])
+    expect(planner.calls).toBe(1)
+    expect(run.executed).toHaveLength(1)
+    expect(run.result.status).toBe('passed')
+  }, 90_000)
+
+  it('stated words that fit two timer rows leave the whole row compared, so the ticked row is refused', async () => {
+    const web = await open(TIMER_ROWS_PAGE)
+    const session = createCtrlSession(web)
+    const observation = await session.observe()
+    const stop = refInRow(observation.state, 'Stop', 'Build web')
+    await tickTimers(web.getPage()!)
+
+    const dispatched = await session.dispatch({ type: 'click', ref: stop } as Action, {
+      decidedBy: 'caller',
+      screen: observation.state,
+      statedTargets: { ref: { role: 'button', name: 'Stop', row: 'Build' } },
+    })
+
+    expect(dispatched.status).toBe('refused')
+    expect(readBindingOutcomeMeta(dispatched.result)).toEqual({
+      outcome: 'binding-changed',
+      ref: stop,
+      inputSent: false,
+      heal: 'absent',
+      rowText: { observed: 'Build web 00:00:01 Stop', current: 'Build web 00:00:02 Stop' },
+    })
+    expect(await pageClicks(web)).toEqual([])
+  }, 60_000)
+
+  // Playwright issues a new native ref for an element whose name changed, so the observed one is
+  // gone.
+  it('a button whose own name ticked is refused as a stale ref though its row still holds the stated words', async () => {
+    const web = await open(LAP_ROWS_PAGE)
+    const lap = refInRow(await web.observe(), 'Lap 00:00:01', 'Build web')
+    await tickTimers(web.getPage()!)
+
+    const result = await web.execute(
+      { type: 'click', ref: lap },
+      { statedRowWords: { ref: 'Build web' } },
+    )
+
+    expect(result.success).toBe(false)
+    expect(readBindingOutcomeMeta(result)).toEqual({
+      outcome: 'binding-lost',
+      ref: lap,
+      inputSent: false,
+    })
+    expect(await pageClicks(web)).toEqual([])
+  }, 60_000)
+
+  it('a recycled row whose stated words changed is refused with the old and the new row text, and nothing is clicked', async () => {
+    const web = await open(INVOICE_ROWS_PAGE)
+    const pay = refInRow(await web.observe(), 'Pay', 'Invoice 947')
+    await web.getPage()!.evaluate(() => { (globalThis as unknown as InvoiceRowsPage).recycle() })
+
+    const result = await web.execute(
+      { type: 'click', ref: pay },
+      { statedRowWords: { ref: 'Invoice 947' } },
+    )
+
+    expect(result.success).toBe(false)
+    expect(readBindingOutcomeMeta(result)).toEqual({
+      outcome: 'binding-changed',
+      ref: pay,
+      inputSent: false,
+      rowText: { observed: 'Invoice 947 due Pay', current: 'Invoice 946 due Pay' },
+    })
+    expect(await pageClicks(web)).toEqual([])
+  }, 60_000)
+
+  it('a recycled row is refused for a direct caller whose stated row words have no word in them, with the old and the new row text, and nothing is clicked', async () => {
+    const web = await open(INVOICE_ROWS_PAGE)
+    const pay = refInRow(await web.observe(), 'Pay', 'Invoice 947')
+    await web.getPage()!.evaluate(() => { (globalThis as unknown as InvoiceRowsPage).recycle() })
+
+    const result = await web.execute(
+      { type: 'click', ref: pay },
+      { statedRowWords: { ref: ' -- , . ' } },
+    )
+
+    expect(result.success).toBe(false)
+    expect(readBindingOutcomeMeta(result)).toEqual({
+      outcome: 'binding-changed',
+      ref: pay,
+      inputSent: false,
+      rowText: { observed: 'Invoice 947 due Pay', current: 'Invoice 946 due Pay' },
+    })
+    expect(await pageClicks(web)).toEqual([])
+  }, 60_000)
+
+  it('through the session, a recycled row is a stale ref with its fresh observation and the stored row texts', async () => {
+    const web = await open(INVOICE_ROWS_PAGE)
+    const session = createCtrlSession(web)
+    const observation = await session.observe()
+    const pay = refInRow(observation.state, 'Pay', 'Invoice 947')
+    await web.getPage()!.evaluate(() => { (globalThis as unknown as InvoiceRowsPage).recycle() })
+
+    const dispatched = await session.dispatch({ type: 'click', ref: pay } as Action, {
+      decidedBy: 'caller',
+      screen: observation.state,
+      statedTargets: { ref: { role: 'button', name: 'Pay', row: 'Invoice 947' } },
+    })
+
+    expect(dispatched).toMatchObject({
+      status: 'refused',
+      reason: 'stale-ref',
+      cause: 'binding-changed',
+    })
+    expect(readBindingOutcomeMeta(dispatched.result)).toEqual({
+      outcome: 'binding-changed',
+      ref: pay,
+      inputSent: false,
+      heal: 'absent',
+      rowText: { observed: 'Invoice 947 due Pay', current: 'Invoice 946 due Pay' },
+    })
+    const stale = 'staleBinding' in dispatched ? dispatched.staleBinding : undefined
+    expect(stale?.observation.id).not.toBe(observation.id)
+    const fresh = stale!.observation.state
+    expect(
+      fresh.elements
+        .filter((element) => element.role === 'button' && element.name === 'Pay')
+        .map((element) => rowTextOf(element, fresh.elements)),
+    ).toEqual(['Invoice 946 due Pay', 'Invoice 948 due Pay'])
+    expect(stale?.proposal).toEqual({ kind: 'none', why: 'absent' })
+    expect(await pageClicks(web)).toEqual([])
+  }, 60_000)
+
+  it('a saved step in a list with timers is replayed on its row words after the timers ticked', async () => {
+    const cache = memoryCache()
+    const instruction = "Stop the timer of 'Build web'"
+
+    const live = await open(TIMER_ROWS_PAGE)
+    const livePlanner = scriptedPlanner([
+      (screen) => act(
+        { type: 'click', ref: refInRow(screen, 'Stop', 'Build web'), target: BUILD_WEB_STOP },
+        true,
+        'Stop the Build web timer',
+      ),
+    ])
+    const first = await runScriptedStep({
+      adapter: live,
+      instruction,
+      planner: livePlanner,
+      verifier: passes,
+      cache,
+      plannerConfig: LIMITS,
+    })
+    expect(first.result.status).toBe('passed')
+    expect(cache.sets).toHaveLength(1)
+    const key = cache.sets[0]
+    expect(cache.store.get(key)?.groundedLocator).toEqual([BUILD_WEB_STOP])
+
+    const web = await open(TIMER_ROWS_PAGE)
+    const changing = changingBeforeDispatch(web, tickTimers, pageClicks)
+    const silent = scriptedPlanner([() => giveUp('the saved Build web step did not replay')])
+    const run = await runScriptedStep({
+      adapter: changing.adapter,
+      instruction,
+      planner: silent,
+      verifier: passes,
+      cache,
+      plannerConfig: LIMITS,
+    })
+
+    expect(cache.gets.at(-1)).toEqual({ key, hit: true })
+    expect(changing.logAfterFirst()).toEqual(['Build web 00:00:02'])
+    expect(await pageClicks(web)).toEqual(['Build web 00:00:02'])
+    const [replayed, ...more] = run.result.evidence!.subActions
+    expect(more).toEqual([])
+    expect(replayed.plan).toBe('Replayed from cache')
+    expect(replayed.result.success).toBe(true)
+    expect(run.result.evidence?.cacheStatus).toBe('hit')
+    expect(silent.calls).toBe(0)
+    expect(run.executed).toHaveLength(1)
+    expect(run.result.status).toBe('passed')
+  }, 90_000)
+
+  it('a saved step whose row was recycled to other words before the replay is refused and planned live', async () => {
+    const cache = memoryCache()
+    const instruction = "Pay invoice 'Invoice 947'"
+    const invoice947 = { role: 'button', name: 'Pay', row: 'Invoice 947' }
+
+    const live = await open(INVOICE_ROWS_PAGE)
+    const livePlanner = scriptedPlanner([
+      (screen) => act(
+        { type: 'click', ref: refInRow(screen, 'Pay', 'Invoice 947'), target: invoice947 },
+        true,
+        'Pay invoice 947',
+      ),
+    ])
+    const first = await runScriptedStep({
+      adapter: live,
+      instruction,
+      planner: livePlanner,
+      verifier: passes,
+      cache,
+      plannerConfig: LIMITS,
+    })
+    expect(first.result.status).toBe('passed')
+    expect(cache.sets).toHaveLength(1)
+    const key = cache.sets[0]
+    expect(cache.store.get(key)?.groundedLocator).toEqual([invoice947])
+
+    const web = await open(INVOICE_ROWS_PAGE)
+    const recycle: PageChange = (page) =>
+      page.evaluate(() => { (globalThis as unknown as InvoiceRowsPage).recycle() })
+    const changing = changingBeforeDispatch(web, recycle, pageClicks)
+    const staleBindings: (string | undefined)[] = []
+    const planner = scriptedPlanner([(_screen, context) => {
+      staleBindings.push(context.staleBinding)
+      return giveUp('invoice 947 is no longer listed')
+    }])
+    const run = await runScriptedStep({
+      adapter: changing.adapter,
+      instruction,
+      planner,
+      verifier: passes,
+      cache,
+      plannerConfig: LIMITS,
+    })
+
+    expect(cache.gets.at(-1)).toEqual({ key, hit: true })
+    expect(readBindingOutcomeMeta(changing.firstResult())).toEqual({
+      outcome: 'binding-changed',
+      ref: (run.executed[0] as { ref?: string }).ref,
+      inputSent: false,
+      rowText: { observed: 'Invoice 947 due Pay', current: 'Invoice 946 due Pay' },
+    })
+    expect(changing.logAfterFirst()).toEqual([])
+    expect(run.result.evidence!.subActions[0].plan).toBe('Replayed from cache')
+    expect(planner.calls).toBe(1)
+    expect(staleBindings).toEqual([expect.any(String)])
+    expect(run.executed).toHaveLength(1)
+    expect(await pageClicks(web)).toEqual([])
+  }, 90_000)
+
+  it('identical rows whose node only moved: the click follows the ref to that node', async () => {
+    const web = await open(DRAFT_ROWS_PAGE)
+    const session = createCtrlSession(web)
+    const observation = await session.observe()
+    const edit = refFor(observation.state, 'button', 'Edit', 0)
+    await web.getPage()!.evaluate(() => { (globalThis as unknown as DraftRowsPage).reorder() })
+
+    const dispatched = await session.dispatch({ type: 'click', ref: edit } as Action, {
+      decidedBy: 'caller',
+      screen: observation.state,
+      statedTargets: { ref: { role: 'button', name: 'Edit', row: 'Draft' } },
+    })
+
+    expect(dispatched.status).toBe('dispatched')
+    expect(dispatched.result.success).toBe(true)
+    expect(await pageClicks(web)).toEqual(['draft-1'])
+  }, 60_000)
+
+  it('identical rows rendered again in another order, so the ref\'s element is gone: refused, and nothing is clicked', async () => {
+    const web = await open(DRAFT_ROWS_PAGE)
+    const session = createCtrlSession(web)
+    const observation = await session.observe()
+    const edit = refFor(observation.state, 'button', 'Edit', 0)
+    await web.getPage()!.evaluate(() => { (globalThis as unknown as DraftRowsPage).rerender() })
+
+    const dispatched = await session.dispatch({ type: 'click', ref: edit } as Action, {
+      decidedBy: 'caller',
+      screen: observation.state,
+      statedTargets: { ref: { role: 'button', name: 'Edit', row: 'Draft' } },
+    })
+
+    expect(dispatched).toMatchObject({ status: 'refused', reason: 'stale-ref', cause: 'binding-lost' })
+    expect(readBindingOutcomeMeta(dispatched.result)).toEqual({
+      outcome: 'binding-lost',
+      ref: edit,
+      inputSent: false,
+      heal: 'not-unique',
+    })
+    expect(await pageClicks(web)).toEqual([])
+  }, 60_000)
 })

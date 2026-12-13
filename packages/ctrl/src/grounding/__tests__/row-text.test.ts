@@ -10,6 +10,7 @@ import {
   wordTokens,
   type InterimNode,
 } from '../../index.js'
+import { rowsHolding, statedRowWordsFor } from '../row-text.js'
 import { strictMatch } from '../strict-match.js'
 
 function elementsOf(nodes: InterimNode[]): ElementInfo[] {
@@ -36,7 +37,25 @@ const ADDRESSES: InterimNode[] = [
   { role: 'button', name: 'Edit label', parentIndex: 2 },
 ]
 
+function withoutIndexLinks(elements: ElementInfo[]): ElementInfo[] {
+  return elements.map((element) => {
+    if (element.hierarchy === undefined) return { ...element }
+    const { parentIndex: _parent, childIndices: _children, ...refLinks } = element.hierarchy
+    return { ...element, hierarchy: refLinks }
+  })
+}
+
 describe('row text and row containment', () => {
+  it('a button in a row has the same row text with index links and with ref links only', () => {
+    const elements = elementsOf(ADDRESSES)
+    const refLinksOnly = withoutIndexLinks(elements)
+
+    expect(elements[1].hierarchy?.parentIndex).toBe(0)
+    expect(refLinksOnly[1].hierarchy).toEqual({ parentRef: elements[0].ref })
+    expect(rowTextOf(refLinksOnly[1], refLinksOnly)).toBe(rowTextOf(elements[1], elements))
+    expect(rowTextOf(refLinksOnly[3], refLinksOnly)).toBe('Home 1 Home Street, Springfield Edit label')
+  })
+
   it('the nearest row container wins over an outer cell', () => {
     const elements = elementsOf([
       { role: 'cell', name: 'Outer cell' },
@@ -309,5 +328,103 @@ describe('row text and row containment', () => {
   it('wordTokens reads a well-formed lakh group as one number', () => {
     expect(wordTokens('1,00,000')).toEqual(['100000'])
     expect(wordTokens('12,34,567 1,23,45,678')).toEqual(['1234567', '12345678'])
+  })
+})
+
+describe('the rows that hold stated words', () => {
+  const TIMERS: InterimNode[] = [
+    { role: 'list', name: 'Builds' },
+    { role: 'listitem', text: 'Build web 0:01', parentIndex: 0 },
+    { role: 'button', name: 'Stop', parentIndex: 1 },
+    { role: 'listitem', text: 'Build api 0:04', parentIndex: 0 },
+    { role: 'button', name: 'Stop', parentIndex: 3 },
+    { role: 'listitem', text: 'Deploy docs 0:09', parentIndex: 0 },
+    { role: 'button', name: 'Stop', parentIndex: 5 },
+  ]
+
+  it("one row of three holds the words and it is the target's row: the words are used", () => {
+    const elements = elementsOf(TIMERS)
+    expect(rowsHolding(elements, 'Build web')).toEqual([elements[1]])
+    expect(statedRowWordsFor(elements[2], elements, 'Build web')).toBe('Build web')
+  })
+
+  it('three identical rows that hold the words are three rows, so the words are not used', () => {
+    const elements = elementsOf([
+      { role: 'list', name: 'Drafts' },
+      { role: 'listitem', text: 'Draft', parentIndex: 0 },
+      { role: 'button', name: 'Stop', parentIndex: 1 },
+      { role: 'listitem', text: 'Draft', parentIndex: 0 },
+      { role: 'button', name: 'Stop', parentIndex: 3 },
+      { role: 'listitem', text: 'Draft', parentIndex: 0 },
+      { role: 'button', name: 'Stop', parentIndex: 5 },
+    ])
+    expect(rowsHolding(elements, 'Draft')).toEqual([elements[1], elements[3], elements[5]])
+    expect(statedRowWordsFor(elements[2], elements, 'Draft')).toBeUndefined()
+  })
+
+  it("the one row that holds the words is not the target's row: the words are not used", () => {
+    const elements = elementsOf(TIMERS)
+    expect(statedRowWordsFor(elements[4], elements, 'Build web')).toBeUndefined()
+  })
+
+  it('words that fit two rows are not used', () => {
+    const elements = elementsOf(TIMERS)
+    expect(rowsHolding(elements, 'Build')).toEqual([elements[1], elements[3]])
+    expect(statedRowWordsFor(elements[2], elements, 'Build')).toBeUndefined()
+  })
+
+  it('words with no word token are not used', () => {
+    const elements = elementsOf(TIMERS)
+    for (const words of [undefined, '', '   ', ' — ']) {
+      expect(statedRowWordsFor(elements[2], elements, words)).toBeUndefined()
+    }
+  })
+
+  it('a row and the row that encloses it both hold the words, so the words are not used', () => {
+    const elements = elementsOf([
+      { role: 'treeitem', name: '2025' },
+      { role: 'treeitem', name: 'Invoices', parentIndex: 0 },
+      { role: 'treeitem', name: '2024' },
+      { role: 'treeitem', name: 'Receipts', parentIndex: 2 },
+    ])
+    expect(rowsHolding(elements, 'Invoices')).toEqual([elements[0], elements[1]])
+    expect(statedRowWordsFor(elements[1], elements, 'Invoices')).toBeUndefined()
+  })
+
+  it('words inside one cell of a table row count that row once, not the row and the cell', () => {
+    const elements = elementsOf([
+      { role: 'table', name: 'Invoices' },
+      { role: 'row', name: '', parentIndex: 0 },
+      { role: 'cell', name: 'Invoice 947', parentIndex: 1 },
+      { role: 'cell', name: '', parentIndex: 1 },
+      { role: 'button', name: 'Pay', parentIndex: 3 },
+      { role: 'row', name: '', parentIndex: 0 },
+      { role: 'cell', name: 'Invoice 946', parentIndex: 5 },
+      { role: 'cell', name: '', parentIndex: 5 },
+      { role: 'button', name: 'Pay', parentIndex: 7 },
+    ])
+    expect(rowsHolding(elements, 'Invoice 947')).toEqual([elements[1]])
+    expect(statedRowWordsFor(elements[4], elements, 'Invoice 947')).toBe('Invoice 947')
+  })
+
+  it('a cell with no row above it is a row of its own', () => {
+    const elements = elementsOf([
+      { role: 'cell', name: 'Invoice 947' },
+      { role: 'button', name: 'Pay', parentIndex: 0 },
+      { role: 'cell', name: 'Invoice 946' },
+      { role: 'button', name: 'Pay', parentIndex: 2 },
+    ])
+    expect(rowsHolding(elements, 'Invoice 947')).toEqual([elements[0]])
+    expect(statedRowWordsFor(elements[1], elements, 'Invoice 947')).toBe('Invoice 947')
+  })
+
+  it('a target in no row has no words used', () => {
+    const elements = elementsOf([
+      { role: 'listitem', text: 'Build web 0:01' },
+      { role: 'button', name: 'Stop', parentIndex: 0 },
+      { role: 'button', name: 'Stop all' },
+    ])
+    expect(rowsHolding(elements, 'Build web')).toEqual([elements[0]])
+    expect(statedRowWordsFor(elements[2], elements, 'Build web')).toBeUndefined()
   })
 })

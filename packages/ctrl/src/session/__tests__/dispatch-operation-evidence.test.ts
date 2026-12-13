@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { asRef, type Action } from '@vostride/agent-qa-schema'
+import { asRef, type Action, type ElementInfo, type ScreenState } from '@vostride/agent-qa-schema'
 
 import type { ActionResult } from '../../action-result.js'
 import { CLIPBOARD_TEXT_LIMIT, CLIPBOARD_TRUNCATION_MARKER } from '../../compound/metadata.js'
@@ -112,6 +112,14 @@ describe('a result whose only metadata was a download and a clipboard write', ()
   })
 })
 
+const box = { bounds: { x: 0, y: 0, width: 10, height: 10 }, center: { x: 5, y: 5 } }
+
+// The ref map holds the element's ref beside the fixture's own, so the gate finds the ref.
+function screenWith(element: ElementInfo): ScreenState {
+  const fixture = makeScreenState({ elements: [element] })
+  return { ...fixture, refMap: { ...fixture.refMap, ...Object.fromEntries([[element.ref, box]]) } }
+}
+
 describe('a no-op', () => {
   it('yields one input entry with no input sent and its current state masked', async () => {
     const fake = makeFakeAdapter()
@@ -125,6 +133,7 @@ describe('a no-op', () => {
       labels: {},
       attributes: {},
       value: SECRET,
+      selectedOptions: [{ label: SECRET, value: 'token-option' }],
     }
 
     const dispatched = await session.dispatch(
@@ -132,13 +141,13 @@ describe('a no-op', () => {
       {
         decidedBy: 'agent-qa-loop',
         secretRedactor: new SecretRedactor(new SecretStore({ TOKEN: SECRET })),
-        screen: makeScreenState({ elements: [picker] }),
+        screen: screenWith(picker),
       },
     )
 
     expect(dispatched.status).toBe('no-op')
     expect(dispatched.operationEvidence).toStrictEqual({
-      input: [{ verb: 'select', inputSent: false, currentState: MASKED }],
+      input: [{ verb: 'select', inputSent: false, currentState: MASKED, property: 'value' }],
     })
     expect(fake.executed).toStrictEqual([])
   })
@@ -154,6 +163,7 @@ describe('a no-op', () => {
       labels: {},
       attributes: {},
       value: 'red',
+      selectedOptions: [{ label: 'red', value: 'colour-red' }],
     }
 
     const dispatched = await session.dispatch(
@@ -161,13 +171,26 @@ describe('a no-op', () => {
       {
         decidedBy: 'agent-qa-loop',
         secretRedactor: new SecretRedactor(new SecretStore({ VERB: 'select' })),
-        screen: makeScreenState({ elements: [picker] }),
+        screen: screenWith(picker),
       },
     )
 
     expect(dispatched.status).toBe('no-op')
     expect(dispatched.operationEvidence).toStrictEqual({
-      input: [{ verb: '[secret:VERB]', inputSent: false, currentState: 'red' }],
+      input: [
+        { verb: '[secret:VERB]', inputSent: false, currentState: 'red', property: 'value' },
+      ],
+    })
+  })
+
+  it('yields an entry with no property from a block that names none', async () => {
+    const dispatched = await dispatchReturning({
+      success: false,
+      metadata: { idempotentNoop: { currentState: 'checked', inputSent: false } },
+    })
+
+    expect(dispatched.operationEvidence).toStrictEqual({
+      input: [{ verb: 'tap', inputSent: false, currentState: 'checked' }],
     })
   })
 })

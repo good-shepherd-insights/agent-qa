@@ -441,6 +441,7 @@ describe('every action path is counted against the action limit', () => {
     expect(noop?.error).toBeUndefined()
     expect(noop?.metadata?.['idempotentNoop']).toEqual({
       currentState: 'checked',
+      property: 'checked',
       inputSent: false,
     })
   })
@@ -466,8 +467,11 @@ describe('every action path is counted against the action limit', () => {
   })
 
   it("the gate's ref miss on a cached replay is not debited and goes to one planning turn", async () => {
-    const noRefMap = (): ScreenState => ({ ...makeScreenState(), refMap: {} })
-    const adapter = scriptedAdapter([{ success: true }], noRefMap)
+    // The screen the replay is grounded on lacks its ref; the one the turn after plans on has it.
+    let replayLookedUp = false
+    const screen = (): ScreenState =>
+      replayLookedUp ? makeScreenState() : { ...makeScreenState(), refMap: {} }
+    const adapter = scriptedAdapter([{ success: true }], screen)
     const planner = {
       calls: 0,
       async plan(_step: string, screen: ScreenState) {
@@ -477,7 +481,14 @@ describe('every action path is counted against the action limit', () => {
       },
     }
     const invalidate = vi.fn(async () => {})
-    const cache: ActionPlanCache = { ...alwaysCache(CACHED_LOGIN), invalidate }
+    const cache: ActionPlanCache = {
+      ...alwaysCache(CACHED_LOGIN),
+      async get() {
+        replayLookedUp = true
+        return CACHED_LOGIN
+      },
+      invalidate,
+    }
     const result = await executeStep(
       'Click Log in',
       ports({ adapter, planner, cache, plannerConfig: limits(5) }),
@@ -575,7 +586,7 @@ function bulkScreen(marked: ReadonlySet<string>): ScreenState {
     state: { ...base.elements[1].state, checked: marked.has(`r${i + 1}`) },
   }))
   const refMap: ScreenState['refMap'] = {}
-  for (const el of elements) refMap[el.ref] = { bounds: el.bounds!, center: el.center! }
+  for (const el of elements) refMap[el.ref!] = { bounds: el.bounds!, center: el.center! }
   return {
     ...base,
     tree: [

@@ -2,7 +2,7 @@ import type { BoundingBox } from '../primitives/bounding-box'
 import { asRef } from '../primitives/ref'
 import type { Ref } from '../primitives/ref'
 import type { ElementBounds } from '../screen/element-bounds'
-import type { ElementInfo } from '../screen/element-info'
+import type { ElementHierarchy, ElementInfo } from '../screen/element-info'
 import type { ScreenState } from '../screen/screen-state'
 import { sha256hex } from './sha256'
 
@@ -97,9 +97,49 @@ function serializeStringMap(values: Record<string, string>): string {
   )
 }
 
+function hasNewerFacts(element: ElementInfo): boolean {
+  const { state } = element
+  return state.expanded !== undefined || state.pressed !== undefined ||
+    state.checkedMixed !== undefined || state.pressedMixed !== undefined ||
+    element.valueStatus !== undefined || element.holdsValue !== undefined ||
+    element.selectedOptions !== undefined
+}
+
+function serializeNewerFacts(element: ElementInfo): string[] {
+  if (!hasNewerFacts(element)) return []
+  const options = element.selectedOptions
+  return [record('facts', [
+    optionalBoolean(element.state.expanded),
+    optionalBoolean(element.state.pressed),
+    optionalBoolean(element.state.checkedMixed),
+    optionalBoolean(element.state.pressedMixed),
+    optionalString(element.valueStatus),
+    optionalBoolean(element.holdsValue),
+    options === undefined
+      ? '0'
+      : `1${FIELD}${arrayValue(options.map(option => record('option', [
+        text(option.label),
+        text(option.value),
+      ])))}`,
+  ])]
+}
+
+function holdsIndexLinksOnly(hierarchy: ElementHierarchy): boolean {
+  return (hierarchy.parentIndex !== undefined || hierarchy.childIndices !== undefined)
+    && hierarchy.parentRef === undefined
+    && hierarchy.childRefs === undefined
+}
+
+// `text` always starts with a length, so the record of an absent ref equals no present ref.
+function serializeRef(element: ElementInfo): string {
+  return element.ref === undefined
+    ? record('noRef', [text(element.noRef ?? '')])
+    : text(element.ref)
+}
+
 function serializeElement(element: ElementInfo): string {
   return record('element', [
-    text(element.ref),
+    serializeRef(element),
     text(element.role),
     text(element.name),
     text(element.nameNormalized),
@@ -121,13 +161,16 @@ function serializeElement(element: ElementInfo): string {
       optionalString(element.labels.placeholder),
       optionalString(element.labels.title),
     ]),
-    element.hierarchy === undefined
+    // The index links stay outside the hash, so a state hashes the same with or without them.
+    element.hierarchy === undefined || holdsIndexLinksOnly(element.hierarchy)
       ? '0'
       : `1${FIELD}${record('hierarchy', [
         optionalRef(element.hierarchy.parentRef),
         optionalRefArray(element.hierarchy.childRefs),
       ])}`,
     serializeStringMap(element.attributes),
+    // Written only when a newer fact is present; keeps recorded screenStateHash values stable.
+    ...serializeNewerFacts(element),
   ])
 }
 

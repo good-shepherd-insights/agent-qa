@@ -3,7 +3,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { asRef } from '@vostride/agent-qa-schema'
-import { WebPlatformAdapter } from '../adapter.js'
+import { ACTION_TIMEOUT_MS, WebPlatformAdapter } from '../adapter.js'
+import { hideAgentQaElements, restoreAgentQaElements } from '../page/overlays.js'
+
+// The overlay pair answers one fixed generation, so every observation is of one known document.
+const GENERATION = 1000
+function overlayGeneration(fn: unknown): number | undefined {
+  return fn === hideAgentQaElements || fn === restoreAgentQaElements ? GENERATION : undefined
+}
 
 // The fill compound re-reads `inputValue()`, so the mock echoes the last filled value.
 let lastFilledValue = ''
@@ -19,20 +26,29 @@ const mockLocatorEvaluateFn = vi.fn().mockResolvedValue(undefined)
 const mockNthFn = vi.fn().mockReturnThis()
 
 const REALISTIC_ARIA_TREE = [
-  '- navigation "Main Nav" [ref=e1]',
-  '  - link "Home" [ref=e2]',
-  '  - link "About" [ref=e3]',
-  '  - link "Contact" [ref=e4]',
-  '- heading "Welcome to Example" [level=1] [ref=e5]',
-  '- region "Content" [ref=e6]',
-  '  - textbox "Email" [ref=e7]',
-  '  - textbox "Password" [ref=e8]',
-  '  - button "Sign In" [ref=e9]',
-  '  - link "Forgot password?" [ref=e10]',
-  '- heading "Features" [level=2] [ref=e11]',
-  '  - listitem "Fast performance" [ref=e12]',
-  '  - listitem "Easy to use" [ref=e13]',
-].join('\n')
+  {
+    role: 'navigation', name: 'Main Nav', ref: 'e1', children: [
+      { role: 'link', name: 'Home', ref: 'e2' },
+      { role: 'link', name: 'About', ref: 'e3' },
+      { role: 'link', name: 'Contact', ref: 'e4' },
+    ],
+  },
+  { role: 'heading', name: 'Welcome to Example', level: 1, ref: 'e5' },
+  {
+    role: 'region', name: 'Content', ref: 'e6', children: [
+      { role: 'textbox', name: 'Email', ref: 'e7' },
+      { role: 'textbox', name: 'Password', ref: 'e8' },
+      { role: 'button', name: 'Sign In', ref: 'e9' },
+      { role: 'link', name: 'Forgot password?', ref: 'e10' },
+    ],
+  },
+  {
+    role: 'heading', name: 'Features', level: 2, ref: 'e11', children: [
+      { role: 'listitem', name: 'Fast performance', ref: 'e12' },
+      { role: 'listitem', name: 'Easy to use', ref: 'e13' },
+    ],
+  },
+]
 
 const mockLocatorBoundingBoxFn = vi.fn().mockResolvedValue(null)
 
@@ -55,23 +71,17 @@ function createMockLocator() {
 const mockGotoFn = vi.fn().mockResolvedValue(undefined)
 const mockKeyPressFn = vi.fn().mockResolvedValue(undefined)
 const mockWaitForSelectorFn = vi.fn().mockResolvedValue(undefined)
-const mockPageEvaluateFn = vi.fn().mockResolvedValue(undefined)
+const mockPageEvaluateFn = vi.fn(async (fn: unknown, _arg?: unknown) => overlayGeneration(fn))
 const mockScreenshotFn = vi.fn().mockResolvedValue(Buffer.from('fake-screenshot'))
 const mockWaitForLoadStateFn = vi.fn().mockResolvedValue(undefined)
 const mockPageCloseFn = vi.fn().mockResolvedValue(undefined)
 const mockAriaSnapshotFn = vi.fn().mockResolvedValue(REALISTIC_ARIA_TREE)
-// page.locator('aria-ref=eN'): the observed element's locator.
-const mockAriaRefLocatorFn = vi.fn().mockReturnValue(createMockLocator())
+// page.getByRef('eN'): the observed element's locator.
+const mockRefLocatorFn = vi.fn().mockReturnValue(createMockLocator())
 
-// ':root' answers the ai snapshot (observe and the pre-dispatch binding check); any other
-// selector is an aria-ref locator.
-function pageLocator(selector: string) {
-  return selector === ':root' ? { ariaSnapshot: mockAriaSnapshotFn } : mockAriaRefLocatorFn(selector)
-}
-
-// The observation's document handle: still the page's document, disposable.
-function documentHandle() {
-  return { evaluate: vi.fn().mockResolvedValue(true), dispose: vi.fn().mockResolvedValue(undefined) }
+// The root's locator answers the ai snapshot (observe and the pre-dispatch binding check).
+function pageLocator(_selector: string) {
+  return { ariaSnapshotJSON: mockAriaSnapshotFn }
 }
 
 const mockMouseMoveFn = vi.fn().mockResolvedValue(undefined)
@@ -90,7 +100,9 @@ const mockPage = {
   waitForLoadState: mockWaitForLoadStateFn,
   close: mockPageCloseFn,
   locator: vi.fn(pageLocator),
-  evaluateHandle: vi.fn(async () => documentHandle()),
+  getByRef: mockRefLocatorFn,
+  // The no-ref wheel's scroller snapshot: no handle, so its movement signal is unknown.
+  evaluateHandle: vi.fn(async () => undefined),
   on: vi.fn(),
   url: vi.fn().mockReturnValue('https://example.com'),
   viewportSize: vi.fn().mockReturnValue({ width: 1280, height: 720 }),
@@ -137,14 +149,14 @@ describe('Integration: WebPlatformAdapter lifecycle', () => {
     mockAriaSnapshotFn.mockResolvedValue(REALISTIC_ARIA_TREE)
     mockPage.locator.mockImplementation(pageLocator)
     mockPage.url.mockReturnValue('https://example.com')
-    mockAriaRefLocatorFn.mockReturnValue(createMockLocator())
+    mockRefLocatorFn.mockReturnValue(createMockLocator())
     mockNthFn.mockReturnThis()
     mockChromiumLaunch.mockResolvedValue(mockBrowser)
     mockFirefoxLaunch.mockResolvedValue(mockBrowser)
     mockWebkitLaunch.mockResolvedValue(mockBrowser)
     mockBrowser.newContext.mockResolvedValue(mockContext)
     mockContext.newPage.mockResolvedValue(mockPage)
-    mockPageEvaluateFn.mockResolvedValue(undefined)
+    mockPageEvaluateFn.mockImplementation(async (fn: unknown) => overlayGeneration(fn))
     mockGotoFn.mockResolvedValue(undefined)
     mockKeyPressFn.mockResolvedValue(undefined)
     mockClickFn.mockResolvedValue(undefined)
@@ -187,7 +199,7 @@ describe('Integration: WebPlatformAdapter lifecycle', () => {
     expect(signInElement).toBeDefined()
 
     // Execute click
-    const result = await adapter.execute({ type: 'click', ref: signInElement!.ref })
+    const result = await adapter.execute({ type: 'click', ref: signInElement!.ref! })
     expect(result.success).toBe(true)
     expect(mockClickFn).toHaveBeenCalled()
 
@@ -235,17 +247,8 @@ describe('Integration: WebPlatformAdapter lifecycle', () => {
     expect(typeof state.timestamp).toBe('number')
 
     // schema v2 refMap lives at state.refMap (geometry only); it is present but empty
-    // here because the mocked aria-ref locators answer no element handle to enrich into bounds.
+    // here because the mocked snapshot gives no element a box to take bounds from.
     expect(state.refMap).toBeDefined()
-
-    const lastRefs = adapter['lastRefs']
-    expect(Object.keys(lastRefs).length).toBe(state.elements.length)
-    for (const el of state.elements) {
-      expect(lastRefs[el.ref]).toBeDefined()
-      expect(lastRefs[el.ref].role).toBe(el.role)
-      expect(lastRefs[el.ref].name).toBe(el.name)
-      expect(lastRefs[el.ref].nativeRef).toMatch(/^e\d+$/)
-    }
   })
 
   it('execute fill action calls locator.fill()', async () => {
@@ -256,9 +259,12 @@ describe('Integration: WebPlatformAdapter lifecycle', () => {
     const textbox = state.elements.find(e => e.role === 'textbox')
     expect(textbox).toBeDefined()
 
-    const result = await adapter.execute({ type: 'fill', ref: textbox!.ref, text: 'test@example.com', clearMode: 'replace', submit: false })
+    const result = await adapter.execute({ type: 'fill', ref: textbox!.ref!, text: 'test@example.com', clearMode: 'replace', submit: false })
     expect(result.success).toBe(true)
-    expect(mockFillFn).toHaveBeenCalledWith('test@example.com')
+    expect(mockFillFn).toHaveBeenCalledWith(
+      'test@example.com',
+      expect.objectContaining({ timeout: ACTION_TIMEOUT_MS }),
+    )
   })
 
   it('execute navigate action calls page.goto()', async () => {
@@ -279,24 +285,24 @@ describe('Integration: WebPlatformAdapter lifecycle', () => {
     expect(result.metadata?.scrollUntilVisible).toBeDefined()
   })
 
-  it('direction scroll with a container ref scrolls inside the aria-ref locator\'s element, not mouse.wheel', async () => {
+  it('direction scroll with a container ref scrolls inside the element getByRef resolves to, not mouse.wheel', async () => {
     await adapter.setup({ platform: 'web' })
-    await adapter.observe()
+    const state = await adapter.observe()
+    const item = state.elements.find(e => e.role === 'listitem' && e.name === 'Fast performance')
 
     mockMouseMoveFn.mockClear()
     mockMouseWheelFn.mockClear()
-    mockAriaRefLocatorFn.mockClear()
+    mockRefLocatorFn.mockClear()
     mockLocatorEvaluateFn.mockClear()
     const located = { ...createMockLocator(), count: vi.fn().mockResolvedValue(1) }
     located.nth = vi.fn().mockReturnValue(located)
-    mockAriaRefLocatorFn.mockReturnValue(located)
+    mockRefLocatorFn.mockReturnValue(located)
     mockLocatorEvaluateFn.mockResolvedValue({ bounds: null, scrolledContainer: 'element', scrolled: true, offsets: { before: 0, after: 720, max: 2000 } })
-    adapter['lastRefs']['e1'] = { nativeRef: 'e12', role: 'listitem', name: 'Item 1' }
 
-    const result = await adapter.execute({ type: 'scroll', mode: 'direction', direction: 'down', amount: 'page', retryOpposite: false, ref: asRef('e1') })
+    const result = await adapter.execute({ type: 'scroll', mode: 'direction', direction: 'down', amount: 'page', retryOpposite: false, ref: asRef(item!.ref!) })
 
     expect(result.success).toBe(true)
-    expect(mockAriaRefLocatorFn).toHaveBeenCalledWith('aria-ref=e12')
+    expect(mockPage.getByRef).toHaveBeenCalledWith('e12')
     expect(located.nth).not.toHaveBeenCalled()
     const scrollCall = mockLocatorEvaluateFn.mock.calls.find((call: unknown[]) => typeof call[0] === 'function')
     expect(scrollCall).toBeDefined()
@@ -315,10 +321,9 @@ describe('Integration: WebPlatformAdapter lifecycle', () => {
     expect(mockMouseWheelFn).toHaveBeenCalledWith(0, -360)
   })
 
-  it('untilVisible scroll rides scrollUntilVisible metadata with its key set and leaves lastRefs untouched', async () => {
+  it('untilVisible scroll rides scrollUntilVisible metadata with its key set and leaves the observed refs as they were', async () => {
     await adapter.setup({ platform: 'web' })
-    await adapter.observe()
-    const refsBefore = { ...adapter['lastRefs'] }
+    const refsBefore = (await adapter.observe()).elements.map(e => e.ref)
 
     const result = await adapter.execute({
       type: 'scroll', mode: 'untilVisible', text: 'Nonexistent Target', direction: 'down', maxSwipes: 2, retryOpposite: true,
@@ -332,7 +337,7 @@ describe('Integration: WebPlatformAdapter lifecycle', () => {
     // The mock page reports no offsets, so nothing proves movement or a boundary: both directions
     // use their budget and the search stays unresolved.
     expect(meta).toEqual({ swipes: 4, reversedOnce: true, outcome: 'unresolved', endedBy: 'max-swipes' })
-    expect(adapter['lastRefs']).toEqual(refsBefore)
+    expect((await adapter.observe()).elements.map(e => e.ref)).toEqual(refsBefore)
   })
 
   it('direction scroll without ref does not surface a legacy data block', async () => {
@@ -344,13 +349,12 @@ describe('Integration: WebPlatformAdapter lifecycle', () => {
 
   it('execute error handling wraps errors in ActionResult', async () => {
     await adapter.setup({ platform: 'web' })
-    await adapter.observe()
+    const state = await adapter.observe()
 
     // Make click throw
     mockClickFn.mockRejectedValueOnce(new Error('Element detached'))
 
-    const signIn = adapter['lastRefs']
-    const firstRef = Object.keys(signIn)[0]
+    const firstRef = state.elements[0].ref!
     const result = await adapter.execute({ type: 'click', ref: asRef(firstRef) })
     expect(result.success).toBe(false)
     expect(result.error).toContain('Element detached')
@@ -364,7 +368,7 @@ describe('Integration: WebPlatformAdapter lifecycle', () => {
     const button = (await adapter.observe()).elements.find(e => e.role === 'button')
     expect(button).toBeDefined()
 
-    const result = await adapter.execute({ type: 'fill', ref: button!.ref, text: 'text', clearMode: 'replace', submit: false })
+    const result = await adapter.execute({ type: 'fill', ref: button!.ref!, text: 'text', clearMode: 'replace', submit: false })
     expect(result.success).toBe(false)
     expect(result.error).toContain('not fillable')
   })
@@ -378,15 +382,15 @@ describe('Integration: WebPlatformAdapter lifecycle', () => {
     expect(textbox1).toBeDefined()
 
     // Execute fill on first observation's ref
-    const fillResult = await adapter.execute({ type: 'fill', ref: textbox1!.ref, text: 'hello', clearMode: 'replace', submit: false })
+    const fillResult = await adapter.execute({ type: 'fill', ref: textbox1!.ref!, text: 'hello', clearMode: 'replace', submit: false })
     expect(fillResult.success).toBe(true)
 
     // Change ARIA tree for second observation (and the binding check that follows it)
     mockAriaSnapshotFn.mockResolvedValue([
-      '- heading "Updated Page" [level=1] [ref=e14]',
-      '- button "Submit" [ref=e15]',
-      '- textbox "Search" [ref=e16]',
-    ].join('\n'))
+      { role: 'heading', name: 'Updated Page', level: 1, ref: 'e14' },
+      { role: 'button', name: 'Submit', ref: 'e15' },
+      { role: 'textbox', name: 'Search', ref: 'e16' },
+    ])
 
     // Second observation — refs regenerated
     const state2 = await adapter.observe()
@@ -395,7 +399,7 @@ describe('Integration: WebPlatformAdapter lifecycle', () => {
     // Execute click on second observation's ref
     const btn = state2.elements.find(e => e.role === 'button')
     expect(btn).toBeDefined()
-    const clickResult = await adapter.execute({ type: 'click', ref: btn!.ref })
+    const clickResult = await adapter.execute({ type: 'click', ref: btn!.ref! })
     expect(clickResult.success).toBe(true)
   })
 

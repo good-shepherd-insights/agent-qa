@@ -1,4 +1,4 @@
-import type { Browser, BrowserContext, CDPSession, Dialog, Disposable, Page } from 'playwright-core'
+import type { Browser, BrowserContext, CDPSession, Dialog, Disposable, Locator, Page } from 'playwright-core'
 import type {
   ActionsFor,
   ActionResult,
@@ -43,24 +43,37 @@ import {
   RemoteRefusalError,
 } from '@vostride/agent-qa-ctrl/adapter'
 import { buildScreenState } from '@vostride/agent-qa-ctrl'
-import type { ScreenState } from '@vostride/agent-qa-schema'
+import type { CutShortMeta, ObservedNode, ScreenState } from '@vostride/agent-qa-schema'
 import { convertKeysForPlatform, isMacPlatform } from '@vostride/agent-qa-ctrl'
-import { parseAriaSnapshot, enrichWebNodes, captureWebScroll } from './observer.js'
-import { ElementResolver, buildRefMap } from './element-resolver.js'
+import { captureWebScroll, observeTree } from './observation.js'
+import type { SnapshotOptions } from './observation.js'
+import { boundingBoxOf, locatorOf } from './element-resolver.js'
+import { bindingRefusal, checkRef, laneRefs } from './binding.js'
+import type { BindingLane } from './binding.js'
+import { lookupTimeoutMs } from './enrichment.js'
 import {
-  bindingRefusal,
-  captureEpoch,
-  checkBinding,
-  checkDocument,
-  disposeEpoch,
-  laneRefs,
-  snapshotRoot,
-} from './binding.js'
-import type { ObservationEpoch, SnapshotRootOptions } from './binding.js'
+  abortedBy,
+  ActionBudgetSpentError,
+  budgetSpentResult,
+  createActionBudget,
+  cutShortResult,
+  spent,
+} from './action-budget.js'
+import { finiteNumber } from './coerce.js'
+import type { ActionBudget } from './action-budget.js'
+import {
+  blockedRefusal,
+  checkParentFrames,
+  checkTarget,
+  scrolledMetadata,
+  targetKindOf,
+} from './target-check.js'
+import type { TargetCheck } from './target-check.js'
 import { validateAction } from './action-validator.js'
 import { waitForPageReady } from './smart-wait.js'
 import { runWebFillCompound, runWebScrollCompound, webOpenAppError } from './compound-web.js'
-import type { RefMap } from './types.js'
+import type { RefEntry } from './types.js'
+import { createSessionRefs } from './session-refs.js'
 import { captureAuthState, readAuthStateFile, restoreSessionStorage } from './auth-state.js'
 import type { CapturedAuthState, SessionStorageByOrigin } from './auth-state.js'
 import { formatMissingBrowserError, isPlaywrightMissingBrowserError } from './browser-install-error.js'
@@ -77,6 +90,10 @@ import { createScreencastRecording, type ScreencastRecording } from './recording
 import { isHeadlessLaunch, OperationCapture } from './operation-capture.js'
 import type { PluginConnect, RemoteDisconnectKind } from './remote-connection.js'
 import type { CapturedOperations } from './operation-capture.js'
+import { dispatchPaste, writeClipboardText } from './page/clipboard.js'
+import { readInputWitness } from './page/input-witness.js'
+import { hideWebdriverFlag, readPlatform } from './page/navigator.js'
+import { readLocalStorage, readLocalStorageItem, writeLocalStorage } from './page/web-storage.js'
 
 interface PageLogBuffers {
   consoleLogs: ConsoleLogEntry[]
@@ -86,17 +103,24 @@ interface PageLogBuffers {
   pendingRequests: Map<string, { url: string; method: string; headers: Record<string, string>; startTime: number; postData?: string }>
 }
 
+// What the check before input leaves for the failure path: its decision on the action's target, and
+// the entry of a target whose live read armed the input witness.
+type LiveCheck = { target?: TargetCheck; witness?: RefEntry }
+
 // A hung iframe keeps the snapshot and `document.fonts.ready` pending, so both are bounded.
 /** The longest observe's first ai-mode snapshot waits; a child frame that has not answered by then is left empty. */
 export const OBSERVE_SNAPSHOT_TIMEOUT_MS = 5_000
 /** The bound a main-frame snapshot gets after it outlasts the short one: Playwright's default. */
 export const OBSERVE_SNAPSHOT_RETRY_TIMEOUT_MS = 30_000
-const OBSERVE_SNAPSHOT: SnapshotRootOptions = {
+const OBSERVE_SNAPSHOT: SnapshotOptions = {
   timeoutMs: OBSERVE_SNAPSHOT_TIMEOUT_MS,
   retryTimeoutMs: OBSERVE_SNAPSHOT_RETRY_TIMEOUT_MS,
 }
 /** The longest screenshot() waits before it gives up and returns undefined. */
 export const SCREENSHOT_TIMEOUT_MS = 5_000
+// The most one Playwright call of an action is given: Playwright's default.
+export const ACTION_TIMEOUT_MS = 30_000
+export const WITNESS_READ_TIMEOUT_MS = 1_000
 /** The longest a remote cleanup waits on the remote before it disconnects anyway. */
 export const REMOTE_CLEANUP_BOUND_MS = 2_000
 // The disconnect's grace: a silent remote never answers its close, and what waited on it rejects.
@@ -161,6 +185,17 @@ function withOperationMetadata(result: ActionResult, captured: CapturedOperation
     ...result,
     metadata: { ...result.metadata, ...(download ? { download } : {}), ...(clipboard ? { clipboard } : {}) },
   }
+}
+
+// A direct caller's options are read field by field: a value that is no string is no words.
+function statedRowWordsOf(
+  options: ExecuteOptions | undefined,
+  lane: BindingLane,
+): string | undefined {
+  const all: unknown = options?.statedRowWords
+  if (typeof all !== 'object' || all === null) return undefined
+  const words: unknown = Reflect.get(all, lane)
+  return typeof words === 'string' ? words : undefined
 }
 
 function clickDelayOption(clickDelay?: number): { delay?: number } {
@@ -322,9 +357,10 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
   private unwatchLease: (() => void) | undefined
   // Set when the plugin that leased this session stopped under the test.
   private leaseEnded: RemoteLeaseEnded | undefined
-  // Adapter-private: observe returns only the `ScreenState`, never the native binding.
-  private lastRefs: RefMap = {}
-  private epoch: ObservationEpoch | undefined
+  // From setup to cleanup: every ref this session hands out, and what each was issued for. Every
+  // ref an action names resolves through its entry; observe returns only the `ScreenState`.
+  private sessionRefs = createSessionRefs()
+  private readonly fullTrees = new WeakMap<ScreenState, readonly ObservedNode[]>()
   private pageLogBuffers = new Map<Page, PageLogBuffers>()
   private logCaptureConfig: { console: boolean; network: boolean } = { console: true, network: true }
   private navigationTimeoutMs = DEFAULT_NAVIGATION_TIMEOUT_MS
@@ -602,15 +638,13 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
     this.logCaptureConfig = { console: config.logCapture?.console !== false, network: config.logCapture?.network !== false }
 
     // Hide automation signals so bot-protected sites don't redirect
-    this.webdriverScript = await this.context.addInitScript(() => {
-      Object.defineProperty(navigator, 'webdriver', { get: () => false })
-    })
+    this.webdriverScript = await this.context.addInitScript(hideWebdriverFlag)
 
     const page = await this.newRestoredPage(reused ? viewport : undefined)
     this.setActivePage(page)
     if (remote !== undefined) {
-      const platform = await page.evaluate(() => navigator.platform)
-      this.remoteIsMac = /^Mac/.test(platform)
+      const platform: unknown = await page.evaluate(readPlatform)
+      this.remoteIsMac = typeof platform === 'string' && /^Mac/.test(platform)
     }
     this.attachLogListeners(page)
 
@@ -1093,7 +1127,7 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
     this.page = null
     this.operationCapture = null
     this.operationCaptureSupport = undefined
-    this.lastRefs = {}
+    this.sessionRefs = createSessionRefs()
     this.sessionStorageEntries = new Map()
     this.pageLogBuffers.clear()
     this.disconnected = false
@@ -1134,7 +1168,8 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
   }
 
   // Ends recording, screencast, capture, the context's routes, offline mode, throttle and dialog
-  // arm, the observation epoch, the last refs and the page logs. Each step is best-effort.
+  // arm and the page logs, and starts the session refs' next attempt, so every ref issued before is
+  // of an earlier one. Each step is best-effort.
   private async releaseContextState(context: BrowserContext | null): Promise<void> {
     try { await this.recordingCapability?.stop() } catch { /* best-effort */ }
     this.recordingCapability = undefined
@@ -1147,9 +1182,7 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
     try { await this.operationCapture?.dispose() } catch { /* best-effort */ }
     // Undo routes, offline mode, the throttle and the dialog arm before closing.
     await this.undoContextLeaks(context, undefined)
-    await disposeEpoch(this.epoch)
-    this.epoch = undefined
-    this.lastRefs = {}
+    this.sessionRefs.retire()
     this.pageLogBuffers.clear()
   }
 
@@ -1433,35 +1466,30 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
     const page = this.page
 
     await waitForPageReady(page)
+    return this.observeDocument(page)
+  }
 
-    // The epoch is taken before the snapshot, so any later document replacement reads as stale.
-    const epoch = await captureEpoch(page)
-    try {
-      const state = await this.observeDocument(page)
-      await disposeEpoch(this.epoch)
-      this.epoch = epoch
-      return state
-    } catch (error) {
-      await disposeEpoch(epoch)
-      throw error
-    }
+  // The whole snapshot tree read for a state this adapter returned, keyed on that very object.
+  fullTreeOf(state: ScreenState): readonly ObservedNode[] | undefined {
+    return this.fullTrees.get(state)
   }
 
   private async observeDocument(page: Page): Promise<ScreenState> {
-    // The snapshot's native `[ref=eN]` handles are adapter-private; aria-ref locators use them.
-    const ariaTree = await snapshotRoot(page, OBSERVE_SNAPSHOT)
-
-    const { nodes, nativeRefs, inChildFrame } = parseAriaSnapshot(ariaTree)
-    if (nodes.length > 0) {
-      await enrichWebNodes(page, nodes, nativeRefs)
-    }
+    // One JSON snapshot, whose native refs stay adapter-private for `page.getByRef`, and one
+    // page read per frame, which makes one more call, a lookup by its own ref, for each kept node
+    // with a native ref and no box that it left without an element: one that has nothing located
+    // inside it, and one the walk could not place through a located descendant.
+    const { nodes, nativeRefs, frameKeys, fullTree, generations } =
+      await observeTree(page, OBSERVE_SNAPSHOT)
     const { viewport, scroll } = await captureWebScroll(page)
 
-    // The shared runner builder mints refs, normalizes names, and assembles the schema
-    // v2 ScreenState. The binding stays adapter-private; only the state crosses the port.
-    const { state, binding } = buildScreenState({
+    // The session issues the refs, each for its page, attempt, frame, document generation and
+    // native ref; the shared builder takes them, normalizes names and assembles the schema v2
+    // ScreenState. The native refs stay in the session's entries; only the state crosses the port.
+    const { state } = buildScreenState({
       platform: 'web',
       nodes,
+      refs: this.sessionRefs.issue({ page, nativeRefs, frameKeys, generations }),
       viewport,
       scroll,
       coordSpace: 'viewport',
@@ -1469,7 +1497,8 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
       url: page.url(),
     })
 
-    this.lastRefs = buildRefMap(binding, nodes, nativeRefs, state.elements, inChildFrame)
+    this.sessionRefs.remember(nodes, state.elements)
+    this.fullTrees.set(state, fullTree)
     return state
   }
 
@@ -1508,9 +1537,15 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
       throw new Error('WebPlatformAdapter not initialized — call setup() first')
     }
 
+    // The deadline is set once, when the action starts; a step with nothing left gets no call.
+    const budget = createActionBudget(options, ACTION_TIMEOUT_MS)
+    if (budget.read() === undefined) {
+      this.recordingCapability?.endAction()
+      return budgetSpentResult(action.type, false)
+    }
     const capture = this.operationCapture
     await capture?.arm(action, options, this.page)
-    const result = await this.executeWithErrorResult(action)
+    const result = await this.executeWithErrorResult(action, budget, options)
     // The download-start grace and clipboard read-back follow the action, outside its interval.
     this.recordingCapability?.endAction()
     let captured: CapturedOperations | undefined
@@ -1533,35 +1568,96 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
     }
   }
 
-  private async executeWithErrorResult(action: ActionsFor<'web'>): Promise<ActionResult> {
+  private async executeWithErrorResult(
+    action: ActionsFor<'web'>,
+    budget: ActionBudget,
+    options?: ExecuteOptions,
+  ): Promise<ActionResult> {
     if (!this.page) {
       throw new Error('WebPlatformAdapter not initialized — call setup() first')
     }
+    const page = this.page
+    // The entries this call's check returned: a failure takes a box only through one of them.
+    const checked = new Map<string, RefEntry>()
+    const live: LiveCheck = {}
     try {
-      return await this.executeAction(action)
+      return await this.executeAction(action, checked, live, budget, options)
     } catch (err) {
-      let screenshot: Buffer | undefined
-      let boundingBox: { x: number; y: number; width: number; height: number } | undefined
-      try {
-        screenshot = await this.page.screenshot({ scale: 'css' })
-      } catch {
-        // ignore screenshot failure
+      const scrolled = scrolledMetadata(live.target).metadata
+      // A call the budget had no time for was not made, so there is nothing to screenshot.
+      if (err instanceof ActionBudgetSpentError) {
+        const cut = budgetSpentResult(action.type, err.inputStarted)
+        return { ...cut, metadata: { ...cut.metadata, ...scrolled } }
       }
-      try {
-        if ('ref' in action && typeof (action as any).ref === 'string') {
-          const resolver = new ElementResolver(this.page, this.lastRefs)
-          const box = await resolver.getBoundingBox((action as any).ref)
+      const message = err instanceof Error ? err.message : String(err)
+      const ref: unknown = Reflect.get(action, 'ref')
+      const entry = typeof ref === 'string' ? checked.get(ref) : undefined
+      // The screenshot, then the box read, each take what is left of the step when it is made and
+      // its signal, and neither is made when nothing is left.
+      const evidence = async () => {
+        const shotOptions = budget.read()
+        if (shotOptions === undefined) return {}
+        let screenshot: Buffer | undefined
+        let boundingBox: { x: number; y: number; width: number; height: number } | undefined
+        try {
+          screenshot = await page.screenshot({ scale: 'css', ...shotOptions })
+        } catch {
+          // ignore screenshot failure
+        }
+        const boxOptions = entry !== undefined ? budget.read() : undefined
+        if (entry !== undefined && boxOptions !== undefined) {
+          const box = await boundingBoxOf(locatorOf(page, entry), boxOptions)
           if (box) boundingBox = box
         }
-      } catch {
-        // ignore bounding box failure
+        return { screenshot, boundingBox }
       }
-      return {
-        success: false,
-        error: err instanceof Error ? err.message : String(err),
-        screenshot,
-        boundingBox,
+
+      // A call cut short is told by its type and the signal, never by its text. The action's own
+      // bound cuts short only a verb the check armed the witness for; any other verb's timeout is
+      // a failure, worded as it was. An aborted call takes no screenshot and reads no box. A failure
+      // keeps its own message even when the abort cuts its evidence short.
+      const kind = targetKindOf(action)
+      const by = abortedBy(err, options?.abortSignal)
+        ? 'abort'
+        : kind !== undefined && err instanceof Error && err.name === 'TimeoutError'
+          ? 'timeout'
+          : undefined
+      if (by === undefined) {
+        return {
+          success: false,
+          error: message,
+          ...(await evidence()),
+          ...(scrolled ? { metadata: scrolled } : {}),
+        }
       }
+
+      const input = kind === undefined ? 'unknown' : await this.inputWitnessed(live.witness)
+      const cutShort: CutShortMeta = { by, input }
+      const cut = cutShortResult(
+        action.type,
+        cutShort,
+        by === 'timeout' && input === 'none' ? message : undefined,
+      )
+      const result = { ...cut, metadata: { ...cut.metadata, ...scrolled } }
+      if (by === 'abort') return result
+      return { ...result, ...(await evidence()) }
+    }
+  }
+
+  // What the witness the check armed counted since: none, sent, or unknown when there is none or it
+  // cannot be read within its bound.
+  private async inputWitnessed(entry: RefEntry | undefined): Promise<CutShortMeta['input']> {
+    if (entry === undefined || !this.page) return 'unknown'
+    try {
+      const count = finiteNumber(
+        await this.page.getByRef(entry.nativeRef).evaluate(readInputWitness, undefined, {
+          timeout: WITNESS_READ_TIMEOUT_MS,
+        }),
+      )
+      if (count === 0) return 'none'
+      return count !== undefined && count > 0 ? 'sent' : 'unknown'
+    } catch {
+      return 'unknown'
     }
   }
 
@@ -1732,47 +1828,98 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
     return undefined
   }
 
-  private async executeAction(action: ActionsFor<'web'>): Promise<ActionResult> {
+  private async executeAction(
+    action: ActionsFor<'web'>,
+    checked: Map<string, RefEntry>,
+    live: LiveCheck,
+    budget: ActionBudget,
+    options?: ExecuteOptions,
+  ): Promise<ActionResult> {
     const page = this.page!
-    const resolver = new ElementResolver(page, this.lastRefs)
+    const signal = options?.abortSignal
+    const signalled = signal ? { signal } : {}
+    // Every Playwright call below with no timeout of its own spreads the budget's options: `next`
+    // for a call that can send input, `read` for one that only reads.
+    const inputCall = () => budget.next() ?? spent(budget)
+    const readCall = () => budget.read() ?? spent(budget)
 
-    // An element that differs from the observed one is a typed refusal with no page interaction.
-    for (const ref of laneRefs(action)) {
-      const entry = this.lastRefs[ref]
-      if (entry === undefined) continue
-      // A scroll's ref names its container, so only its document is checked.
-      const check = action.type === 'scroll'
-        ? await checkDocument(page, this.epoch)
-        : await checkBinding(page, this.epoch, entry, OBSERVE_SNAPSHOT)
-      if (check.outcome !== 'ok') return bindingRefusal(check.outcome, ref)
-    }
-
-    // Validate action-element compatibility for ref-targeting actions
-    if ('ref' in action && typeof (action as any).ref === 'string') {
-      const refData = this.lastRefs[(action as any).ref]
-      const role = refData?.role
-      const validation = validateAction(action, role)
-      if (!validation.valid) {
-        return { success: false, error: validation.error }
+    // A scroll's ref names its container, whose rows may change under it, so its role, name and
+    // row are not compared. An action its target's role refuses gets the binding check only:
+    // nothing is read live, scrolled or armed for it, and a ref that is not confirmed is still
+    // refused first.
+    const actionRef: unknown = Reflect.get(action, 'ref')
+    const validation = typeof actionRef === 'string'
+      ? validateAction(action, this.sessionRefs.entryOf(actionRef)?.role)
+      : { valid: true as const }
+    const liveKind = validation.valid ? targetKindOf(action) : undefined
+    const offset = action.type === 'doubleClick' || action.type === 'rightClick'
+      ? action.relativePosition
+      : undefined
+    let target: TargetCheck | undefined
+    for (const { lane, ref } of laneRefs(action)) {
+      const kind = ref === actionRef ? liveKind : undefined
+      const rowWords = statedRowWordsOf(options, lane)
+      const check = await checkRef(page, this.sessionRefs, ref, {
+        compare: action.type !== 'scroll',
+        snapshot: OBSERVE_SNAPSHOT,
+        ...(kind !== undefined ? { kind, ...(offset ? { offset } : {}) } : {}),
+        ...(rowWords !== undefined ? { rowWords } : {}),
+      })
+      if (check.outcome !== 'ok') return bindingRefusal(check.outcome, ref, check.rowText)
+      checked.set(ref, check.entry)
+      if (kind !== undefined && check.target !== undefined) {
+        target = await checkParentFrames(
+          page,
+          check.entry,
+          kind,
+          checkTarget(check.target, kind),
+          lookupTimeoutMs(OBSERVE_SNAPSHOT.timeoutMs),
+        )
+        live.target = target
+        if (check.target.witness) live.witness = check.entry
       }
     }
+    if (target?.outcome === 'blocked' && typeof actionRef === 'string') {
+      return blockedRefusal(target.reason, actionRef, target)
+    }
+    // Every string ref was checked or refused above, so only an action whose `ref` is not a
+    // string, as one read back from a store can be, finds no entry here.
+    const locatorFor = (ref: string): Locator => {
+      const entry = checked.get(ref)
+      if (entry === undefined) throw new Error(`Unknown ref "${String(ref)}"`)
+      return locatorOf(page, entry)
+    }
+
+    if (!validation.valid) return { success: false, error: validation.error }
 
     switch (action.type) {
       case 'click': {
-        const locator = resolver.resolve(action.ref)
-        const box = await resolver.getBoundingBox(action.ref)
+        const locator = locatorFor(action.ref)
+        const box = target?.outcome === 'clear' && target.box !== undefined
+          ? target.box
+          : await boundingBoxOf(locator, readCall())
         const coordinates = box ? { x: box.x + box.width / 2, y: box.y + box.height / 2 } : undefined
         await locator.click({
+          ...inputCall(),
           ...clickDelayOption(action.clickDelay),
           ...(this.operationCapture ? { noWaitAfter: true } : {}),
         })
-        return { success: true, coordinates, boundingBox: box ?? undefined }
+        return {
+          success: true,
+          coordinates,
+          boundingBox: box ?? undefined,
+          ...scrolledMetadata(target),
+        }
       }
 
       case 'fill': {
-        const locator = resolver.resolve(action.ref)
-        const box = await resolver.getBoundingBox(action.ref)
-        return runWebFillCompound(locator, box ?? undefined, action)
+        const locator = locatorFor(action.ref)
+        const box = target?.outcome === 'clear' && target.box !== undefined
+          ? target.box
+          : await boundingBoxOf(locator, readCall())
+        const filled = await runWebFillCompound(locator, box ?? undefined, action, budget)
+        const scrolled = scrolledMetadata(target).metadata
+        return scrolled ? { ...filled, metadata: { ...filled.metadata, ...scrolled } } : filled
       }
 
       case 'openApp': {
@@ -1780,26 +1927,28 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
       }
 
       case 'select': {
-        const locator = resolver.resolve(action.ref)
-        const box = await resolver.getBoundingBox(action.ref)
-        await locator.selectOption(action.value)
-        return { success: true, boundingBox: box ?? undefined }
+        const locator = locatorFor(action.ref)
+        const box = target?.outcome === 'clear' && target.box !== undefined
+          ? target.box
+          : await boundingBoxOf(locator, readCall())
+        await locator.selectOption(action.value, inputCall())
+        return { success: true, boundingBox: box ?? undefined, ...scrolledMetadata(target) }
       }
 
       case 'navigate': {
         try {
           switch (action.to) {
             case 'url':
-              await page.goto(action.url, { waitUntil: 'domcontentloaded' })
+              await page.goto(action.url, { waitUntil: 'domcontentloaded', ...signalled })
               break
             case 'back':
-              await page.goBack({ waitUntil: 'domcontentloaded' })
+              await page.goBack({ waitUntil: 'domcontentloaded', ...signalled })
               break
             case 'forward':
-              await page.goForward({ waitUntil: 'domcontentloaded' })
+              await page.goForward({ waitUntil: 'domcontentloaded', ...signalled })
               break
             case 'reload':
-              await page.reload({ waitUntil: 'domcontentloaded' })
+              await page.reload({ waitUntil: 'domcontentloaded', ...signalled })
               break
           }
         } catch (err) {
@@ -1811,24 +1960,40 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
       }
 
       case 'scroll': {
-        return runWebScrollCompound(page, this.lastRefs, action)
+        return runWebScrollCompound(page, (ref) => this.sessionRefs.entryOf(ref), action, budget)
       }
 
       case 'waitFor': {
         const timeout = action.timeoutMs
+        // Playwright reads a timeout of zero, or one that is no number, as no timeout at all.
+        if (!Number.isFinite(timeout) || timeout <= 0) {
+          return {
+            success: false,
+            error: 'waitFor: timeoutMs must be a finite number above 0. Nothing was waited for.',
+          }
+        }
         try {
           switch (action.on) {
             case 'text':
-              await page.getByText(action.text).first().waitFor({ state: 'visible', timeout })
+              await page.getByText(action.text).first().waitFor({
+                state: 'visible',
+                timeout,
+                ...signalled,
+              })
               break
             case 'gone':
-              await page.getByText(action.text).first().waitFor({ state: 'hidden', timeout })
+              await page.getByText(action.text).first().waitFor({
+                state: 'hidden',
+                timeout,
+                ...signalled,
+              })
               break
             case 'selector':
-              await page.waitForSelector(action.selector, { timeout })
+              await page.waitForSelector(action.selector, { timeout, ...signalled })
               break
           }
-        } catch {
+        } catch (err) {
+          if (abortedBy(err, signal)) throw err
           const what = action.on === 'selector' ? `selector "${action.selector}"` : `text "${action.text}"`
           const how = action.on === 'gone' ? 'was still present after' : 'did not appear within'
           return { success: false, error: `waitFor: ${what} ${how} ${timeout}ms.` }
@@ -1837,15 +2002,35 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
       }
 
       case 'delay': {
-        await page.waitForTimeout(action.ms)
-        return { success: true }
+        // A delay sends nothing, so one the step's abort ends was cut short before any input.
+        if (signal === undefined) {
+          await page.waitForTimeout(action.ms)
+          return { success: true }
+        }
+        const cancelled = cutShortResult(action.type, { by: 'abort', input: 'none' })
+        if (signal.aborted) return cancelled
+        let onAbort = () => {}
+        const aborted = new Promise<'aborted'>((resolve) => {
+          onAbort = () => resolve('aborted')
+          signal.addEventListener('abort', onAbort, { once: true })
+        })
+        const waited = page.waitForTimeout(action.ms).then(() => 'waited' as const)
+        waited.catch(() => undefined)
+        try {
+          return (await Promise.race([waited, aborted])) === 'aborted'
+            ? cancelled
+            : { success: true }
+        } finally {
+          signal.removeEventListener('abort', onAbort)
+        }
       }
 
       case 'waitForUrl': {
         try {
-          await page.waitForURL(action.pattern, { timeout: this.navigationTimeoutMs })
+          await page.waitForURL(action.pattern, { timeout: this.navigationTimeoutMs, ...signalled })
           return { success: true }
         } catch (err) {
+          if (abortedBy(err, signal)) throw err
           return {
             success: false,
             error: `URL pattern "${action.pattern}" did not match within ${this.navigationTimeoutMs}ms. Hint: use "**" wildcards for substring matching (e.g., "**/dashboard**"). ${err instanceof Error ? err.message : String(err)}`,
@@ -1873,28 +2058,22 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
       }
 
       case 'hover': {
-        const locator = resolver.resolve(action.ref)
-        const box = await resolver.getBoundingBox(action.ref)
-        await locator.hover()
-        return { success: true, boundingBox: box ?? undefined }
+        const locator = locatorFor(action.ref)
+        const box = target?.outcome === 'clear' && target.box !== undefined
+          ? target.box
+          : await boundingBoxOf(locator, readCall())
+        await locator.hover(inputCall())
+        return { success: true, boundingBox: box ?? undefined, ...scrolledMetadata(target) }
       }
 
       case 'paste': {
-        const locator = resolver.resolve(action.ref)
-        const box = await resolver.getBoundingBox(action.ref)
-        await locator.focus()
-        await page.evaluate(`(() => {
-          const el = document.activeElement;
-          if (!el) return;
-          const dt = new DataTransfer();
-          dt.setData('text/plain', ${JSON.stringify(action.value)});
-          el.dispatchEvent(new ClipboardEvent('paste', {
-            clipboardData: dt,
-            bubbles: true,
-            cancelable: true,
-          }));
-        })()`)
-        return { success: true, boundingBox: box ?? undefined }
+        const locator = locatorFor(action.ref)
+        const box = target?.outcome === 'clear' && target.box !== undefined
+          ? target.box
+          : await boundingBoxOf(locator, readCall())
+        await locator.focus(inputCall())
+        await page.evaluate(dispatchPaste, action.value)
+        return { success: true, boundingBox: box ?? undefined, ...scrolledMetadata(target) }
       }
 
       case 'fileUpload': {
@@ -1905,17 +2084,17 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
             return { success: false, error: `File not found: ${filePath}` }
           }
         }
-        const locator = resolver.resolve(action.ref)
-        const box = await resolver.getBoundingBox(action.ref)
-        await locator.setInputFiles(action.files)
+        const locator = locatorFor(action.ref)
+        const box = await boundingBoxOf(locator, readCall())
+        await locator.setInputFiles(action.files, inputCall())
         return { success: true, boundingBox: box ?? undefined }
       }
 
       case 'copy': {
-        const locator = resolver.resolve(action.ref)
-        const box = await resolver.getBoundingBox(action.ref)
-        const text = (await locator.textContent()) ?? ''
-        await page.evaluate(`navigator.clipboard.writeText(${JSON.stringify(text)})`)
+        const locator = locatorFor(action.ref)
+        const box = await boundingBoxOf(locator, readCall())
+        const text = (await locator.textContent(readCall())) ?? ''
+        await page.evaluate(writeClipboardText, text)
         return { success: true, boundingBox: box ?? undefined, data: { copied: text } }
       }
 
@@ -1925,7 +2104,7 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
           const newPage = await this.newRestoredPage()
           this.attachLogListeners(newPage)
           try {
-            await newPage.goto(action.url, { waitUntil: 'domcontentloaded' })
+            await newPage.goto(action.url, { waitUntil: 'domcontentloaded', ...signalled })
           } catch (err) {
             await this.stopLoading(newPage)
             throw err
@@ -2014,16 +2193,10 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
               return { success: true, data: action.key ? null : {} }
             }
             if (action.key) {
-              const value = await page.evaluate(
-                (k: string) => localStorage.getItem(k), action.key
-              )
+              const value: unknown = await page.evaluate(readLocalStorageItem, action.key)
               return { success: true, data: value }
             }
-            const all = await page.evaluate(
-              () => Object.fromEntries(
-                Object.keys(localStorage).map(k => [k, localStorage.getItem(k)])
-              )
-            )
+            const all: unknown = await page.evaluate(readLocalStorage)
             return { success: true, data: all }
           }
         }
@@ -2040,19 +2213,17 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
       }
 
       case 'setLocalStorage': {
-        await page.evaluate((entries: Array<{ key: string; value: string }>) => {
-          for (const { key, value } of entries) {
-            localStorage.setItem(key, value)
-          }
-        }, action.entries)
+        await page.evaluate(writeLocalStorage, action.entries)
         return { success: true }
       }
 
       case 'focus': {
-        const locator = resolver.resolve(action.ref)
-        const box = await resolver.getBoundingBox(action.ref)
-        await locator.focus()
-        return { success: true, boundingBox: box ?? undefined }
+        const locator = locatorFor(action.ref)
+        const box = target?.outcome === 'clear' && target.box !== undefined
+          ? target.box
+          : await boundingBoxOf(locator, readCall())
+        await locator.focus(inputCall())
+        return { success: true, boundingBox: box ?? undefined, ...scrolledMetadata(target) }
       }
 
       case 'assertValue': {
@@ -2068,11 +2239,7 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
             case 'storage':
               value = page.url() === 'about:blank'
                 ? {}
-                : await page.evaluate(
-                    () => Object.fromEntries(
-                      Object.keys(localStorage).map(k => [k, localStorage.getItem(k)])
-                    )
-                  )
+                : await page.evaluate(readLocalStorage)
               break
             case 'network':
               value = this.peekNetworkLogs()
@@ -2083,41 +2250,59 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
       }
 
       case 'clearText': {
-        const loc = resolver.resolve(action.ref)
-        const clearBox = await resolver.getBoundingBox(action.ref)
-        await loc.clear()
-        return { success: true, boundingBox: clearBox ?? undefined }
+        const loc = locatorFor(action.ref)
+        const clearBox = target?.outcome === 'clear' && target.box !== undefined
+          ? target.box
+          : await boundingBoxOf(loc, readCall())
+        await loc.clear(inputCall())
+        return { success: true, boundingBox: clearBox ?? undefined, ...scrolledMetadata(target) }
       }
 
       case 'doubleClick': {
-        const locator = resolver.resolve(action.ref)
-        const box = await resolver.getBoundingBox(action.ref)
+        const locator = locatorFor(action.ref)
+        const box = target?.outcome === 'clear' && target.box !== undefined
+          ? target.box
+          : await boundingBoxOf(locator, readCall())
         const coordinates = box
           ? action.relativePosition
             ? { x: box.x + action.relativePosition.x, y: box.y + action.relativePosition.y }
             : { x: box.x + box.width / 2, y: box.y + box.height / 2 }
           : undefined
         await locator.dblclick({
+          ...inputCall(),
           ...(action.relativePosition && { position: action.relativePosition }),
           ...clickDelayOption(action.clickDelay),
         })
-        return { success: true, coordinates, boundingBox: box ?? undefined }
+        return {
+          success: true,
+          coordinates,
+          boundingBox: box ?? undefined,
+          ...scrolledMetadata(target),
+        }
       }
 
       case 'rightClick': {
-        const locator = resolver.resolve(action.ref)
-        const box = await resolver.getBoundingBox(action.ref)
+        const locator = locatorFor(action.ref)
+        const box = target?.outcome === 'clear' && target.box !== undefined
+          ? target.box
+          : await boundingBoxOf(locator, readCall())
         const coordinates = box
           ? action.relativePosition
             ? { x: box.x + action.relativePosition.x, y: box.y + action.relativePosition.y }
             : { x: box.x + box.width / 2, y: box.y + box.height / 2 }
           : undefined
         await locator.click({
+          ...inputCall(),
           button: 'right',
           ...(action.relativePosition && { position: action.relativePosition }),
           ...clickDelayOption(action.clickDelay),
         })
-        return { success: true, coordinates, boundingBox: box ?? undefined }
+        return {
+          success: true,
+          coordinates,
+          boundingBox: box ?? undefined,
+          ...scrolledMetadata(target),
+        }
       }
 
       case 'route': {

@@ -75,7 +75,7 @@ afterEach(async () => {
   for (const res of parkedResponses) res.destroy()
 }, 60_000)
 
-type SnapshotSpy = MockInstance<Locator['ariaSnapshot']>
+type SnapshotSpy = MockInstance<Locator['ariaSnapshotJSON']>
 
 async function open(path: string): Promise<{ web: WebPlatformAdapter; tab: Page; snapshot: SnapshotSpy }> {
   const created = new WebPlatformAdapter()
@@ -89,7 +89,7 @@ async function open(path: string): Promise<{ web: WebPlatformAdapter; tab: Page;
   // A page holding a hung iframe never fires `load`.
   await tab.goto(baseUrl + path, { waitUntil: 'domcontentloaded' })
   const proto = Object.getPrototypeOf(tab.locator(':root')) as Locator
-  return { web: created, tab, snapshot: vi.spyOn(proto, 'ariaSnapshot') }
+  return { web: created, tab, snapshot: vi.spyOn(proto, 'ariaSnapshotJSON') }
 }
 
 function timeoutsOf(snapshot: SnapshotSpy): (number | undefined)[] {
@@ -105,7 +105,9 @@ async function hookDisplay(tab: Page): Promise<string> {
 }
 
 function timeoutError(): Error {
-  return Object.assign(new Error('locator.ariaSnapshot: Timeout exceeded'), { name: 'TimeoutError' })
+  return Object.assign(new Error('locator.ariaSnapshotJSON: Timeout exceeded'), {
+    name: 'TimeoutError',
+  })
 }
 
 describe('the ai-mode snapshot timeout', () => {

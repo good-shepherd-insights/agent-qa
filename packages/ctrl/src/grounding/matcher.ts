@@ -2,6 +2,7 @@
 
 import { normalizeAccessibleName } from '@vostride/agent-qa-schema'
 import type { ElementInfo, Ref } from '@vostride/agent-qa-schema'
+import { structureOf, type ElementStructure } from './structure.js'
 
 // A pre-normalized `nameNormalized` passes untouched, so a legitimate trailing digit survives.
 export interface DescriptorInput {
@@ -29,30 +30,23 @@ export interface DescriptorMatchInput {
 }
 
 /**
- * The matcher's discriminated result. `ambiguous` carries the surviving candidate refs
- * (never a pick); `rejected` carries the structured pre-rung rejection reason.
+ * The matcher's discriminated result. `ambiguous` carries the refs of the survivors that have one
+ * (never a pick) and `count`, the number of elements that matched, refs or not; `rejected`
+ * carries the structured pre-rung rejection reason.
  */
 export type MatchResult =
   | { kind: 'resolved'; ref: Ref }
   | { kind: 'no-match' }
-  | { kind: 'ambiguous'; candidates: Ref[] }
+  | { kind: 'ambiguous'; candidates: Ref[]; count: number }
   | { kind: 'rejected'; reason: 'name-missing' | 'near-unsupported' }
 
 /** A structural ancestor-chain link: role + nameNormalized, ref-free. */
 type ChainLink = string
 
-function ancestorChain(start: ElementInfo, elements: readonly ElementInfo[]): ChainLink[] {
-  const chain: ChainLink[] = []
-  const seen = new Set<string>()
-  let parentRef = start.hierarchy?.parentRef
-  while (parentRef !== undefined && !seen.has(parentRef)) {
-    seen.add(parentRef)
-    const parent = elements.find((element) => element.ref === parentRef)
-    if (parent === undefined) break
-    chain.push(`${parent.role}\0${parent.nameNormalized}`)
-    parentRef = parent.hierarchy?.parentRef
-  }
-  return chain
+function ancestorChain(start: ElementInfo, structure: ElementStructure): ChainLink[] {
+  return structure
+    .ancestorsOf(start)
+    .map((ancestor) => `${ancestor.role}\0${ancestor.nameNormalized}`)
 }
 
 function chainsEqual(a: ChainLink[], b: ChainLink[]): boolean {
@@ -75,19 +69,29 @@ export function matchDescriptor(input: DescriptorMatchInput): MatchResult {
   const survivors = firstNonEmptyRung(descriptor.role, nameNormalized, elements)
   if (survivors.length === 0) return { kind: 'no-match' }
 
-  // No position selects.
-  if (survivors.length === 1) return { kind: 'resolved', ref: survivors[0].ref }
+  // No position selects; a sole survivor with no ref is no match.
+  if (survivors.length === 1) return resolvedOrNoMatch(survivors[0])
 
   // Two or more survivors: try hierarchy disambiguation, else stay ambiguous.
   if (prior !== undefined) {
-    const priorChain = ancestorChain(prior.target, prior.elements)
+    const priorChain = ancestorChain(prior.target, structureOf(prior.elements))
+    const structure = structureOf(elements)
     const disambiguated = survivors.filter((candidate) =>
-      chainsEqual(ancestorChain(candidate, elements), priorChain),
+      chainsEqual(ancestorChain(candidate, structure), priorChain),
     )
-    if (disambiguated.length === 1) return { kind: 'resolved', ref: disambiguated[0].ref }
+    if (disambiguated.length === 1) return resolvedOrNoMatch(disambiguated[0])
   }
 
-  return { kind: 'ambiguous', candidates: survivors.map((element) => element.ref) }
+  // A survivor with no ref still counts toward the ambiguity; only present refs are candidates.
+  const candidates: Ref[] = []
+  for (const element of survivors) {
+    if (element.ref !== undefined) candidates.push(element.ref)
+  }
+  return { kind: 'ambiguous', candidates, count: survivors.length }
+}
+
+function resolvedOrNoMatch(element: ElementInfo): MatchResult {
+  return element.ref === undefined ? { kind: 'no-match' } : { kind: 'resolved', ref: element.ref }
 }
 
 // A pre-normalized `nameNormalized` passes untouched; a raw `name` is normalized once.

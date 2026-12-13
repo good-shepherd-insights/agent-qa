@@ -125,8 +125,12 @@ export interface StepContext {
   failureContext?: string
   // The block for the planning turn after a stale-binding result; never under the failure heading.
   staleBinding?: string
+  // The block for the turn after a blocked target or an unknown outcome; never under the failure
+  // heading.
+  actionNotice?: string
   // Outcomes decide; screen change is not recorded here.
-  subActionHistory?: { action: string; reasoning?: string; result: 'success' | 'failure' | 'no-input' | 'refused'; error?: string; verifierRejection?: string; data?: string; evidence?: string }[]
+  // `outcomeUnknown` marks a failure whose input may have reached the app.
+  subActionHistory?: { action: string; reasoning?: string; result: 'success' | 'failure' | 'no-input' | 'refused'; outcomeUnknown?: true; error?: string; verifierRejection?: string; data?: string; evidence?: string }[]
   plannerConfig?: PlannerConfig
   // The step's planning-call meter, bound by the loop before each `plan()` call.
   planningCallGate?: PlanningCallGate

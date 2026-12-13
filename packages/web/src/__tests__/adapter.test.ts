@@ -2,8 +2,27 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { asRef } from '@vostride/agent-qa-schema'
-import { WebPlatformAdapter } from '../adapter.js'
+import type { Mock, MockInstance } from 'vitest'
+import { createTimeoutAbortReason } from '@vostride/agent-qa-ctrl'
+import type { ActionsFor } from '@vostride/agent-qa-ctrl/adapter'
+import { asRef, readCutShortMeta } from '@vostride/agent-qa-schema'
+import {
+  ACTION_TIMEOUT_MS,
+  OBSERVE_SNAPSHOT_TIMEOUT_MS,
+  WITNESS_READ_TIMEOUT_MS,
+  WebPlatformAdapter,
+} from '../adapter.js'
+import { lookupTimeoutMs } from '../enrichment.js'
+import { writeClipboardText } from '../page/clipboard.js'
+import { readInputWitness } from '../page/input-witness.js'
+import { hideAgentQaElements, restoreAgentQaElements } from '../page/overlays.js'
+import { readTargetState } from '../page/target-state.js'
+
+// The overlay pair answers one fixed generation, so every observation is of one known document.
+const GENERATION = 1000
+function overlayGeneration(fn: unknown): number | undefined {
+  return fn === hideAgentQaElements || fn === restoreAgentQaElements ? GENERATION : undefined
+}
 
 // Track browser event listeners so tests can simulate disconnect
 let browserListeners: Record<string, Function[]> = {}
@@ -11,10 +30,11 @@ let mockPageListeners: Record<string, Function[]> = {}
 let mockPage2Listeners: Record<string, Function[]> = {}
 let newPageCallCount = 0
 
-// One locator double answers both `:root` (the ai snapshot) and `aria-ref=e1` (the element).
-const DEFAULT_TREE = '- button "Test" [ref=e1]'
+// One locator double is both the root's, which answers the ai snapshot, and the element that
+// `page.getByRef('e1')` resolves to.
+const DEFAULT_TREE = [{ role: 'button', name: 'Test', ref: 'e1' }]
 const mockLocator = {
-  ariaSnapshot: vi.fn().mockResolvedValue(DEFAULT_TREE),
+  ariaSnapshotJSON: vi.fn().mockResolvedValue(DEFAULT_TREE),
   click: vi.fn().mockResolvedValue(undefined),
   fill: vi.fn().mockResolvedValue(undefined),
   selectOption: vi.fn().mockResolvedValue(undefined),
@@ -25,12 +45,15 @@ const mockLocator = {
   setInputFiles: vi.fn().mockResolvedValue(undefined),
   textContent: vi.fn().mockResolvedValue('hello world'),
   focus: vi.fn().mockResolvedValue(undefined),
+  clear: vi.fn().mockResolvedValue(undefined),
 }
 
-// The observation's document handle: still the page's document, disposable.
-function documentHandle() {
-  return { evaluate: vi.fn().mockResolvedValue(true), dispose: vi.fn().mockResolvedValue(undefined) }
+// What `page.getByText(text).first()` resolves to, for an explicit wait on text.
+const mockTextLocator = {
+  first: vi.fn(),
+  waitFor: vi.fn().mockResolvedValue(undefined),
 }
+mockTextLocator.first.mockReturnValue(mockTextLocator)
 
 const mockPage = {
   goto: vi.fn().mockResolvedValue(undefined),
@@ -44,12 +67,13 @@ const mockPage = {
   waitForTimeout: vi.fn().mockResolvedValue(undefined),
   waitForURL: vi.fn().mockResolvedValue(undefined),
   bringToFront: vi.fn().mockResolvedValue(undefined),
-  evaluate: vi.fn().mockResolvedValue(undefined),
+  evaluate: vi.fn(async (fn: unknown, _arg?: unknown) => overlayGeneration(fn)),
   screenshot: vi.fn().mockResolvedValue(Buffer.from('fake-screenshot')),
   addInitScript: vi.fn().mockResolvedValue(undefined),
   video: vi.fn().mockReturnValue(null),
-  evaluateHandle: vi.fn().mockImplementation(async () => documentHandle()),
   locator: vi.fn().mockReturnValue(mockLocator),
+  getByRef: vi.fn().mockReturnValue(mockLocator),
+  getByText: vi.fn().mockReturnValue(mockTextLocator),
   on: vi.fn().mockImplementation((event: string, cb: Function) => {
     if (!mockPageListeners[event]) mockPageListeners[event] = []
     mockPageListeners[event].push(cb)
@@ -61,6 +85,18 @@ const mockPage = {
   unroute: vi.fn().mockResolvedValue(undefined),
   goBack: vi.fn().mockResolvedValue(null),
   close: vi.fn().mockResolvedValue(undefined),
+  isClosed: vi.fn().mockReturnValue(false),
+}
+
+const mockLocator2 = {
+  ariaSnapshotJSON: vi.fn().mockResolvedValue([{ role: 'button', name: 'Test2', ref: 'e2' }]),
+  click: vi.fn().mockResolvedValue(undefined),
+  fill: vi.fn().mockResolvedValue(undefined),
+  selectOption: vi.fn().mockResolvedValue(undefined),
+  hover: vi.fn().mockResolvedValue(undefined),
+  dblclick: vi.fn().mockResolvedValue(undefined),
+  evaluate: vi.fn().mockResolvedValue(undefined),
+  boundingBox: vi.fn().mockResolvedValue({ x: 50, y: 100, width: 200, height: 40 }),
 }
 
 const mockPage2 = {
@@ -72,21 +108,12 @@ const mockPage2 = {
     click: vi.fn().mockResolvedValue(undefined),
   },
   waitForSelector: vi.fn().mockResolvedValue(undefined),
-  evaluate: vi.fn().mockResolvedValue(undefined),
+  evaluate: vi.fn(async (fn: unknown, _arg?: unknown) => overlayGeneration(fn)),
   screenshot: vi.fn().mockResolvedValue(Buffer.from('fake-screenshot-2')),
   addInitScript: vi.fn().mockResolvedValue(undefined),
   video: vi.fn().mockReturnValue(null),
-  evaluateHandle: vi.fn().mockImplementation(async () => documentHandle()),
-  locator: vi.fn().mockReturnValue({
-    ariaSnapshot: vi.fn().mockResolvedValue('- button "Test2" [ref=e2]'),
-    click: vi.fn().mockResolvedValue(undefined),
-    fill: vi.fn().mockResolvedValue(undefined),
-    selectOption: vi.fn().mockResolvedValue(undefined),
-    hover: vi.fn().mockResolvedValue(undefined),
-    dblclick: vi.fn().mockResolvedValue(undefined),
-    evaluate: vi.fn().mockResolvedValue(undefined),
-    boundingBox: vi.fn().mockResolvedValue({ x: 50, y: 100, width: 200, height: 40 }),
-  }),
+  locator: vi.fn().mockReturnValue(mockLocator2),
+  getByRef: vi.fn().mockReturnValue(mockLocator2),
   on: vi.fn().mockImplementation((event: string, cb: Function) => {
     if (!mockPage2Listeners[event]) mockPage2Listeners[event] = []
     mockPage2Listeners[event].push(cb)
@@ -144,7 +171,7 @@ describe('WebPlatformAdapter', () => {
     mockPage2Listeners = {}
     newPageCallCount = 0
     vi.clearAllMocks()
-    mockLocator.ariaSnapshot.mockResolvedValue(DEFAULT_TREE)
+    mockLocator.ariaSnapshotJSON.mockResolvedValue(DEFAULT_TREE)
   })
 
   it('has platform set to web', () => {
@@ -339,35 +366,221 @@ describe('WebPlatformAdapter', () => {
     await adapter.observe()
 
     const result = await adapter.execute({ type: 'click', ref: asRef('e1') })
-    // The adapter delegates to ElementResolver, which acts through the observed aria-ref
+    // The adapter checks the session's entry for the ref and acts through `page.getByRef` on the
+    // native ref it stored
     // Since refs are populated from observe, this should succeed
     expect(result.success).toBe(true)
   })
 
-  it('execute() handles select actions through Playwright selectOption', async () => {
-    await adapter.setup({ platform: 'web' })
-    mockLocator.ariaSnapshot.mockResolvedValue('- combobox "State" [ref=e1]')
-    const state = await adapter.observe()
-    expect(state.elements[0].role).toBe('combobox')
-
-    const locator = mockLocator
-    mockPage.locator.mockClear()
-    locator.selectOption.mockClear()
-
-    const result = await adapter.execute({ type: 'select', ref: asRef('e1'), value: 'CA' })
-
-    expect(result.success).toBe(true)
-    expect(mockPage.locator).toHaveBeenCalledWith('aria-ref=e1')
-    expect(locator.selectOption).toHaveBeenCalledWith('CA')
-  })
-
-  it('execute() wraps errors in ActionResult', async () => {
+  it('execute() refuses a ref the session never issued with a typed block', async () => {
     await adapter.setup({ platform: 'web' })
 
-    // Try to click a ref that doesn't exist (no observe() called, lastRefs is empty)
+    // Try to click a ref that doesn't exist (no observe() called, the session issued no ref)
     const result = await adapter.execute({ type: 'click', ref: asRef('nonexistent') })
     expect(result.success).toBe(false)
-    expect(result.error).toContain('Unknown ref')
+    expect(result.error).toMatch(/^ref-unresolved:/)
+    expect(result.metadata?.['binding']).toEqual({
+      outcome: 'ref-unresolved',
+      ref: 'nonexistent',
+      inputSent: false,
+    })
+  })
+
+  it("a click whose check cannot re-capture a closed page fails with the re-capture's message, no binding block and no box", async () => {
+    await adapter.setup({ platform: 'web' })
+    await adapter.observe()
+    mockPage.evaluate.mockImplementation(async (fn: unknown) => {
+      if (fn === hideAgentQaElements) throw new Error('Target page, context or browser has been closed')
+      return overlayGeneration(fn)
+    })
+    mockPage.isClosed.mockReturnValue(true)
+    try {
+      const result = await adapter.execute({ type: 'click', ref: asRef('e1') })
+
+      expect(result.success).toBe(false)
+      expect(result.error).toBe('Target page, context or browser has been closed')
+      expect(result.metadata?.['binding']).toBeUndefined()
+      expect(result.boundingBox).toBeUndefined()
+      expect(mockLocator.click).not.toHaveBeenCalled()
+    } finally {
+      mockPage.evaluate.mockImplementation(async (fn: unknown) => overlayGeneration(fn))
+      mockPage.isClosed.mockReturnValue(false)
+    }
+  })
+
+  it("a click that fails after its check carries the checked element's box", async () => {
+    await adapter.setup({ platform: 'web' })
+    await adapter.observe()
+    mockLocator.click.mockRejectedValueOnce(new Error('Element is not attached to the DOM'))
+
+    const result = await adapter.execute({ type: 'click', ref: asRef('e1') })
+
+    expect(result.success).toBe(false)
+    expect(result.error).toBe('Element is not attached to the DOM')
+    expect(result.boundingBox).toEqual({ x: 50, y: 100, width: 200, height: 40 })
+  })
+
+  // The live read's answer for a target that is not visible and that nothing else blocks. On a real
+  // page only an element hidden between the check's re-capture and its read gets this answer.
+  const NOT_VISIBLE = {
+    box: { x: 0, y: 0, width: 0, height: 0 },
+    disabled: false,
+    visible: false,
+    inert: false,
+  }
+
+  for (const type of ['click', 'hover'] as const) {
+    it(`a ${type} whose target is hidden at the live read is refused as hidden with nothing sent`, async () => {
+      await adapter.setup({ platform: 'web' })
+      await adapter.observe()
+      mockLocator.evaluate.mockImplementation(async (fn: unknown) =>
+        fn === readTargetState ? NOT_VISIBLE : undefined,
+      )
+      try {
+        const result = await adapter.execute({ type, ref: asRef('e1') })
+
+        expect(result.success).toBe(false)
+        expect(result.error).toBe(
+          'target-hidden: ref e1 — the element is not visible; nothing was sent',
+        )
+        expect(result.metadata?.['blockedTarget']).toStrictEqual({
+          reason: 'hidden',
+          ref: 'e1',
+          inputSent: false,
+        })
+        expect(mockLocator.click).not.toHaveBeenCalled()
+        expect(mockLocator.hover).not.toHaveBeenCalled()
+      } finally {
+        mockLocator.evaluate.mockResolvedValue(undefined)
+      }
+    })
+  }
+
+  // For text entry, select and focus the read also answers read-only.
+  const TEXT_VERBS: Array<{ role: string; action: ActionsFor<'web'> }> = [
+    {
+      role: 'textbox',
+      action: { type: 'fill', ref: asRef('e1'), text: 'typed', clearMode: 'replace', submit: false },
+    },
+    { role: 'combobox', action: { type: 'select', ref: asRef('e1'), value: 'CA' } },
+    { role: 'textbox', action: { type: 'focus', ref: asRef('e1') } },
+  ]
+
+  for (const { role, action } of TEXT_VERBS) {
+    it(`a ${action.type} whose target the live read finds hidden is refused as hidden with nothing sent`, async () => {
+      await adapter.setup({ platform: 'web' })
+      mockLocator.ariaSnapshotJSON.mockResolvedValue([{ role, name: 'Field', ref: 'e1' }])
+      await adapter.observe()
+      mockLocator.evaluate.mockImplementation(async (fn: unknown) =>
+        fn === readTargetState ? { ...NOT_VISIBLE, readOnly: false } : undefined,
+      )
+      try {
+        const result = await adapter.execute(action)
+
+        expect(result.success).toBe(false)
+        expect(result.error).toBe(
+          'target-hidden: ref e1 — the element is not visible; nothing was sent',
+        )
+        expect(result.metadata?.['blockedTarget']).toStrictEqual({
+          reason: 'hidden',
+          ref: 'e1',
+          inputSent: false,
+        })
+        expect(mockLocator.fill).not.toHaveBeenCalled()
+        expect(mockLocator.selectOption).not.toHaveBeenCalled()
+        expect(mockLocator.focus).not.toHaveBeenCalled()
+      } finally {
+        mockLocator.evaluate.mockResolvedValue(undefined)
+      }
+    })
+  }
+
+  const ELEMENT_GONE = 'binding-lost: ref e1 — the observed element is no longer on the page; '
+    + 'nothing was sent'
+
+  it('a click whose live read throws is refused as an element gone, and nothing is clicked', async () => {
+    await adapter.setup({ platform: 'web' })
+    await adapter.observe()
+    mockLocator.evaluate.mockImplementation(async (fn: unknown) => {
+      if (fn === readTargetState) throw new Error('Execution context was destroyed')
+      return undefined
+    })
+    try {
+      const result = await adapter.execute({ type: 'click', ref: asRef('e1') })
+
+      expect(result.success).toBe(false)
+      expect(result.error).toBe(ELEMENT_GONE)
+      expect(result.metadata?.['binding']).toStrictEqual({
+        outcome: 'binding-lost',
+        ref: 'e1',
+        inputSent: false,
+      })
+      expect(mockLocator.click).not.toHaveBeenCalled()
+    } finally {
+      mockLocator.evaluate.mockResolvedValue(undefined)
+    }
+  })
+
+  it("a click whose live read runs out is refused as an element gone, nothing is clicked, and the read was handed the lookup's bound", async () => {
+    await adapter.setup({ platform: 'web' })
+    await adapter.observe()
+    mockLocator.evaluate.mockImplementation(async (fn: unknown) => {
+      if (fn === readTargetState) {
+        const error = new Error('locator.evaluate: Timeout 2000ms exceeded.')
+        error.name = 'TimeoutError'
+        throw error
+      }
+      return undefined
+    })
+    try {
+      const result = await adapter.execute({ type: 'click', ref: asRef('e1') })
+
+      expect(result.success).toBe(false)
+      expect(result.error).toBe(ELEMENT_GONE)
+      expect(result.metadata?.['binding']).toStrictEqual({
+        outcome: 'binding-lost',
+        ref: 'e1',
+        inputSent: false,
+      })
+      expect(mockLocator.evaluate).toHaveBeenCalledWith(readTargetState, expect.anything(), {
+        timeout: lookupTimeoutMs(OBSERVE_SNAPSHOT_TIMEOUT_MS),
+      })
+      expect(mockLocator.click).not.toHaveBeenCalled()
+    } finally {
+      mockLocator.evaluate.mockResolvedValue(undefined)
+    }
+  })
+
+  it('a fill on a stale ref whose role the verb does not fit is refused as the stale ref it is', async () => {
+    await adapter.setup({ platform: 'web' })
+    await adapter.observe()
+    mockLocator.ariaSnapshotJSON.mockResolvedValue([])
+
+    const result = await adapter.execute({
+      type: 'fill',
+      ref: asRef('e1'),
+      text: 'typed',
+      clearMode: 'replace',
+      submit: false,
+    })
+
+    expect(result).toEqual({
+      success: false,
+      error: ELEMENT_GONE,
+      metadata: { binding: { outcome: 'binding-lost', ref: 'e1', inputSent: false } },
+    })
+    expect(mockLocator.fill).not.toHaveBeenCalled()
+  })
+
+  it('a click whose ref is missing gets the Unknown ref text and no binding block', async () => {
+    await adapter.setup({ platform: 'web' })
+    await adapter.observe()
+
+    const result = await adapter.execute({ type: 'click' } as any)
+
+    expect(result.success).toBe(false)
+    expect(result.error).toBe('Unknown ref "undefined"')
+    expect(result.metadata?.['binding']).toBeUndefined()
   })
 
   it('cleanup() sets internal state to null', async () => {
@@ -760,12 +973,931 @@ describe('WebPlatformAdapter', () => {
     })
   })
 
+  describe('the action bound in every Playwright call', () => {
+    let now: MockInstance<() => number>
+    let folder: string | undefined
+
+    beforeEach(() => {
+      now = vi.spyOn(performance, 'now').mockReturnValue(1_000)
+    })
+
+    afterEach(async () => {
+      now.mockRestore()
+      mockLocator.evaluate.mockResolvedValue(undefined)
+      if (folder !== undefined) await rm(folder, { recursive: true, force: true })
+      folder = undefined
+    })
+
+    async function observeOne(role: string) {
+      await adapter.setup({ platform: 'web' })
+      mockLocator.ariaSnapshotJSON.mockResolvedValue([{ role, name: 'Field', ref: 'e1' }])
+      const state = await adapter.observe()
+      vi.clearAllMocks()
+      return state
+    }
+
+    it('the bound is 30 seconds', () => {
+      expect(ACTION_TIMEOUT_MS).toBe(30_000)
+    })
+
+    it('with no step timeout a select is given the 30 s bound', async () => {
+      const state = await observeOne('combobox')
+      expect(state.elements[0].role).toBe('combobox')
+
+      const result = await adapter.execute({ type: 'select', ref: asRef('e1'), value: 'CA' })
+
+      expect(result.success).toBe(true)
+      expect(mockPage.getByRef).toHaveBeenCalledWith('e1')
+      expect(mockLocator.selectOption).toHaveBeenCalledWith(
+        'CA',
+        expect.objectContaining({ timeout: ACTION_TIMEOUT_MS }),
+      )
+    })
+
+    it('with 2 500 ms left of the step a select is given 2 500', async () => {
+      await observeOne('combobox')
+
+      await adapter.execute({ type: 'select', ref: asRef('e1'), value: 'CA' }, { remainingStepMs: 2_500 })
+
+      expect(mockLocator.selectOption).toHaveBeenCalledWith(
+        'CA',
+        expect.objectContaining({ timeout: 2_500 }),
+      )
+    })
+
+    it('with more than 30 s left of the step a select is given the 30 s bound', async () => {
+      await observeOne('combobox')
+
+      await adapter.execute({ type: 'select', ref: asRef('e1'), value: 'CA' }, { remainingStepMs: 120_000 })
+
+      expect(mockLocator.selectOption).toHaveBeenCalledWith(
+        'CA',
+        expect.objectContaining({ timeout: ACTION_TIMEOUT_MS }),
+      )
+    })
+
+    it('with nothing left of the step no Playwright call is made and the select is cut short before input', async () => {
+      await observeOne('combobox')
+
+      const result = await adapter.execute(
+        { type: 'select', ref: asRef('e1'), value: 'CA' },
+        { remainingStepMs: 0 },
+      )
+
+      expect(result.success).toBe(false)
+      expect(result.error).toBe(
+        'cancelled-before-input: the select was cut short before any input reached the page',
+      )
+      expect(readCutShortMeta(result)).toEqual({ by: 'step-budget', input: 'none' })
+      for (const method of Object.values(mockLocator)) expect(method).not.toHaveBeenCalled()
+      expect(mockPage.getByRef).not.toHaveBeenCalled()
+      expect(mockPage.evaluate).not.toHaveBeenCalled()
+      expect(mockPage.screenshot).not.toHaveBeenCalled()
+    })
+
+    it("a click whose budget runs out after the check's reads makes no click and is cut short before input", async () => {
+      await observeOne('button')
+      mockLocator.evaluate.mockImplementation(async (fn: unknown) => {
+        if (fn === readTargetState) now.mockReturnValue(1_000 + 2_500)
+        return undefined
+      })
+
+      const result = await adapter.execute(
+        { type: 'click', ref: asRef('e1') },
+        { remainingStepMs: 2_500 },
+      )
+
+      expect(mockLocator.evaluate).toHaveBeenCalledWith(readTargetState, expect.anything(), expect.anything())
+      expect(mockLocator.click).not.toHaveBeenCalled()
+      expect(result.success).toBe(false)
+      expect(result.error).toBe(
+        'cancelled-before-input: the click was cut short before any input reached the page',
+      )
+      expect(readCutShortMeta(result)).toEqual({ by: 'step-budget', input: 'none' })
+      expect(mockPage.screenshot).not.toHaveBeenCalled()
+    })
+
+    const INPUT_CALLS: Array<{
+      role: string
+      action: ActionsFor<'web'>
+      method: keyof typeof mockLocator
+    }> = [
+      { role: 'button', action: { type: 'click', ref: asRef('e1') }, method: 'click' },
+      { role: 'button', action: { type: 'doubleClick', ref: asRef('e1') }, method: 'dblclick' },
+      { role: 'button', action: { type: 'rightClick', ref: asRef('e1') }, method: 'click' },
+      { role: 'button', action: { type: 'hover', ref: asRef('e1') }, method: 'hover' },
+      { role: 'textbox', action: { type: 'focus', ref: asRef('e1') }, method: 'focus' },
+      { role: 'textbox', action: { type: 'paste', ref: asRef('e1'), value: 'pasted' }, method: 'focus' },
+      { role: 'textbox', action: { type: 'clearText', ref: asRef('e1') }, method: 'clear' },
+      { role: 'button', action: { type: 'copy', ref: asRef('e1') }, method: 'textContent' },
+    ]
+
+    for (const { role, action, method } of INPUT_CALLS) {
+      it(`a ${action.type} is given what is left of the step in its ${method} call`, async () => {
+        await observeOne(role)
+
+        const result = await adapter.execute(action, { remainingStepMs: 2_500 })
+
+        expect(result.success).toBe(true)
+        expect(mockLocator[method]).toHaveBeenCalledWith(expect.objectContaining({ timeout: 2_500 }))
+      })
+    }
+
+    it('a file upload is given what is left of the step in its setInputFiles call', async () => {
+      folder = await mkdtemp(join(tmpdir(), 'agent-qa-action-bound-'))
+      const file = join(folder, 'upload.txt')
+      await writeFile(file, 'made-up upload')
+      await observeOne('button')
+
+      const result = await adapter.execute(
+        { type: 'fileUpload', ref: asRef('e1'), files: [file] },
+        { remainingStepMs: 2_500 },
+      )
+
+      expect(result.success).toBe(true)
+      expect(mockLocator.setInputFiles).toHaveBeenCalledWith(
+        [file],
+        expect.objectContaining({ timeout: 2_500 }),
+      )
+    })
+
+    it("a click's box read is given what is left of the step", async () => {
+      await observeOne('button')
+
+      await adapter.execute({ type: 'click', ref: asRef('e1') }, { remainingStepMs: 2_500 })
+
+      expect(mockLocator.boundingBox).toHaveBeenCalledWith(expect.objectContaining({ timeout: 2_500 }))
+    })
+  })
+
+  describe('an action cut short by the abort or by its own bound', () => {
+    let now: MockInstance<() => number>
+    let folder: string | undefined
+
+    // The live read's answer for a target nothing blocks, with its box, after it armed the witness.
+    const ARMED = {
+      box: { x: 50, y: 100, width: 200, height: 40 },
+      origin: { x: 0, y: 0 },
+      visible: true,
+      inert: false,
+      disabled: false,
+      scrolled: false,
+      witness: true,
+    }
+    const BOX = { x: 50, y: 100, width: 200, height: 40 }
+    const CANCELLED =
+      'cancelled-before-input: the click was cut short before any input reached the page'
+    const unknownFor = (verb: string) =>
+      `outcome-unknown: the ${verb} was cut short after input may have reached the page; whether it took effect is not known`
+
+    beforeEach(() => {
+      now = vi.spyOn(performance, 'now').mockReturnValue(1_000)
+    })
+
+    afterEach(async () => {
+      now.mockRestore()
+      mockLocator.evaluate.mockResolvedValue(undefined)
+      mockLocator.click.mockResolvedValue(undefined)
+      mockLocator.textContent.mockResolvedValue('hello world')
+      mockLocator.setInputFiles.mockResolvedValue(undefined)
+      mockPage.goto.mockResolvedValue(undefined)
+      mockPage.waitForTimeout.mockResolvedValue(undefined)
+      mockPage.waitForURL.mockResolvedValue(undefined)
+      mockTextLocator.waitFor.mockResolvedValue(undefined)
+      mockPage.screenshot.mockResolvedValue(Buffer.from('fake-screenshot'))
+      mockPage.waitForSelector.mockResolvedValue(undefined)
+      mockLocator.boundingBox.mockResolvedValue(BOX)
+      if (folder !== undefined) await rm(folder, { recursive: true, force: true })
+      folder = undefined
+    })
+
+    async function observeOne(role: string): Promise<void> {
+      await adapter.setup({ platform: 'web' })
+      mockLocator.ariaSnapshotJSON.mockResolvedValue([{ role, name: 'Field', ref: 'e1' }])
+      await adapter.observe()
+      vi.clearAllMocks()
+    }
+
+    function named(name: 'AbortError' | 'TimeoutError', message: string): Error {
+      const error = new Error(message)
+      error.name = name
+      return error
+    }
+
+    // The live read answers `read`; the witness's read answers `count`, or throws it.
+    function witnessAnswers(count: unknown, read: unknown = ARMED): void {
+      mockLocator.evaluate.mockImplementation(async (fn: unknown) => {
+        if (fn === readTargetState) return read
+        if (fn === readInputWitness) {
+          if (count instanceof Error) throw count
+          return count
+        }
+        return undefined
+      })
+    }
+
+    // The step is aborted while the call is in flight, and the call rejects as Playwright does once
+    // the signal in its own options aborts. A call handed no signal fails at once.
+    function abortedInFlight(
+      mock: Mock,
+      controller: AbortController,
+      message: string,
+      reason?: unknown,
+    ): void {
+      mock.mockImplementation((...args: unknown[]) => new Promise((_resolve, reject) => {
+        const options = args[args.length - 1]
+        const signal: unknown = options && typeof options === 'object'
+          ? Reflect.get(options, 'signal')
+          : undefined
+        if (!(signal instanceof AbortSignal)) {
+          reject(new Error('the call was handed no signal'))
+          return
+        }
+        signal.addEventListener('abort', () => reject(named('AbortError', message)), { once: true })
+        controller.abort(reason)
+      }))
+    }
+
+    it('the witness is read for 1 000 ms at most', () => {
+      expect(WITNESS_READ_TIMEOUT_MS).toBe(1_000)
+    })
+
+    const SIGNALLED_CALLS: Array<{
+      role: string
+      action: ActionsFor<'web'>
+      method: keyof typeof mockLocator
+      before?: unknown[]
+    }> = [
+      { role: 'button', action: { type: 'click', ref: asRef('e1') }, method: 'click' },
+      { role: 'button', action: { type: 'click', ref: asRef('e1') }, method: 'boundingBox' },
+      { role: 'button', action: { type: 'doubleClick', ref: asRef('e1') }, method: 'dblclick' },
+      { role: 'button', action: { type: 'rightClick', ref: asRef('e1') }, method: 'click' },
+      { role: 'button', action: { type: 'hover', ref: asRef('e1') }, method: 'hover' },
+      { role: 'textbox', action: { type: 'focus', ref: asRef('e1') }, method: 'focus' },
+      { role: 'textbox', action: { type: 'clearText', ref: asRef('e1') }, method: 'clear' },
+      {
+        role: 'combobox',
+        action: { type: 'select', ref: asRef('e1'), value: 'CA' },
+        method: 'selectOption',
+        before: ['CA'],
+      },
+      { role: 'button', action: { type: 'copy', ref: asRef('e1') }, method: 'textContent' },
+    ]
+
+    for (const { role, action, method, before = [] } of SIGNALLED_CALLS) {
+      it(`a ${action.type} hands the step's abort signal to its ${method} call`, async () => {
+        await observeOne(role)
+        const controller = new AbortController()
+
+        const result = await adapter.execute(action, {
+          remainingStepMs: 2_500,
+          abortSignal: controller.signal,
+        })
+
+        expect(result.success).toBe(true)
+        expect(mockLocator[method]).toHaveBeenCalledWith(
+          ...before,
+          expect.objectContaining({ timeout: 2_500, signal: controller.signal }),
+        )
+      })
+    }
+
+    it("a file upload hands the step's abort signal to its setInputFiles call", async () => {
+      folder = await mkdtemp(join(tmpdir(), 'agent-qa-cut-short-'))
+      const file = join(folder, 'upload.txt')
+      await writeFile(file, 'made-up upload')
+      await observeOne('button')
+      const controller = new AbortController()
+
+      await adapter.execute(
+        { type: 'fileUpload', ref: asRef('e1'), files: [file] },
+        { abortSignal: controller.signal },
+      )
+
+      expect(mockLocator.setInputFiles).toHaveBeenCalledWith(
+        [file],
+        expect.objectContaining({ timeout: ACTION_TIMEOUT_MS, signal: controller.signal }),
+      )
+    })
+
+    const ABORTED_WITNESS: Array<{
+      witness: string
+      count: unknown
+      error: string
+      input: 'none' | 'sent' | 'unknown'
+    }> = [
+      { witness: 'counted nothing', count: 0, error: CANCELLED, input: 'none' },
+      { witness: 'counted input', count: 3, error: unknownFor('click'), input: 'sent' },
+      {
+        witness: 'cannot be read',
+        count: named('TimeoutError', 'locator.evaluate: Timeout 1000ms exceeded.'),
+        error: unknownFor('click'),
+        input: 'unknown',
+      },
+      { witness: 'answers no number', count: 'three', error: unknownFor('click'), input: 'unknown' },
+    ]
+
+    for (const { witness, count, error, input } of ABORTED_WITNESS) {
+      it(`a click aborted in flight whose witness ${witness} reads by the abort with input ${input}`, async () => {
+        await observeOne('button')
+        witnessAnswers(count)
+        const controller = new AbortController()
+        abortedInFlight(mockLocator.click, controller, 'locator.click: The operation was aborted')
+
+        const result = await adapter.execute(
+          { type: 'click', ref: asRef('e1') },
+          { abortSignal: controller.signal },
+        )
+
+        expect(result).toEqual({
+          success: false,
+          error,
+          metadata: { cutShort: { by: 'abort', input } },
+        })
+        expect(mockLocator.evaluate).toHaveBeenCalledWith(
+          readInputWitness,
+          undefined,
+          { timeout: WITNESS_READ_TIMEOUT_MS },
+        )
+        expect(mockPage.screenshot).not.toHaveBeenCalled()
+        expect(mockLocator.boundingBox).not.toHaveBeenCalled()
+      })
+    }
+
+    it("a click aborted with the abort's reason, the loop's own timeout object, gives the adapter's own sentence whole", async () => {
+      await observeOne('button')
+      witnessAnswers(0)
+      const controller = new AbortController()
+      abortedInFlight(
+        mockLocator.click,
+        controller,
+        'locator.click: [object Object]',
+        createTimeoutAbortReason('step', 5_000),
+      )
+
+      const result = await adapter.execute(
+        { type: 'click', ref: asRef('e1') },
+        { abortSignal: controller.signal },
+      )
+
+      expect(result.error).toBe(CANCELLED)
+      expect(readCutShortMeta(result)).toEqual({ by: 'abort', input: 'none' })
+    })
+
+    it('a click aborted in flight whose check armed no witness reads outcome unknown without reading one', async () => {
+      await observeOne('button')
+      const { witness: _armed, ...unarmed } = ARMED
+      witnessAnswers(0, unarmed)
+      const controller = new AbortController()
+      abortedInFlight(mockLocator.click, controller, 'locator.click: The operation was aborted')
+
+      const result = await adapter.execute(
+        { type: 'click', ref: asRef('e1') },
+        { abortSignal: controller.signal },
+      )
+
+      expect(result.error).toBe(unknownFor('click'))
+      expect(readCutShortMeta(result)).toEqual({ by: 'abort', input: 'unknown' })
+      expect(mockLocator.evaluate).not.toHaveBeenCalledWith(
+        readInputWitness,
+        expect.anything(),
+        expect.anything(),
+      )
+    })
+
+    it('a click aborted in flight after the check scrolled says the page was scrolled', async () => {
+      await observeOne('button')
+      witnessAnswers(0, { ...ARMED, scrolled: true })
+      const controller = new AbortController()
+      abortedInFlight(mockLocator.click, controller, 'locator.click: The operation was aborted')
+
+      const result = await adapter.execute(
+        { type: 'click', ref: asRef('e1') },
+        { abortSignal: controller.signal },
+      )
+
+      expect(result.metadata).toEqual({
+        cutShort: { by: 'abort', input: 'none' },
+        targetScrolled: true,
+      })
+    })
+
+    const TIMED_OUT_WITNESS: Array<{
+      witness: string
+      count: unknown
+      input: 'none' | 'sent' | 'unknown'
+    }> = [
+      { witness: 'counted input', count: 2, input: 'sent' },
+      {
+        witness: 'cannot be read',
+        count: new Error('Target page, context or browser has been closed'),
+        input: 'unknown',
+      },
+    ]
+
+    it("a click that runs out of its own bound with no input fails with Playwright's message, its screenshot and box bounded", async () => {
+      await observeOne('button')
+      witnessAnswers(0)
+      const message = 'locator.click: Timeout 10000ms exceeded.'
+      mockLocator.click.mockRejectedValue(named('TimeoutError', message))
+
+      const result = await adapter.execute(
+        { type: 'click', ref: asRef('e1') },
+        { remainingStepMs: 10_000 },
+      )
+
+      expect(result).toEqual({
+        success: false,
+        error: message,
+        screenshot: Buffer.from('fake-screenshot'),
+        boundingBox: BOX,
+        metadata: { cutShort: { by: 'timeout', input: 'none' } },
+      })
+      expect(mockPage.screenshot).toHaveBeenCalledWith({ scale: 'css', timeout: 10_000 })
+      expect(mockLocator.boundingBox).toHaveBeenCalledWith(
+        expect.objectContaining({ timeout: 10_000 }),
+      )
+    })
+
+    for (const { witness, count, input } of TIMED_OUT_WITNESS) {
+      it(`a click that runs out of its own bound whose witness ${witness} reads outcome unknown`, async () => {
+        await observeOne('button')
+        witnessAnswers(count)
+        mockLocator.click.mockRejectedValue(named('TimeoutError', 'locator.click: Timeout 30000ms exceeded.'))
+
+        const result = await adapter.execute({ type: 'click', ref: asRef('e1') })
+
+        expect(result.success).toBe(false)
+        expect(result.error).toBe(unknownFor('click'))
+        expect(readCutShortMeta(result)).toEqual({ by: 'timeout', input })
+      })
+    }
+
+    it('a click that runs out of its own bound when the step has nothing left takes no screenshot and reads no box', async () => {
+      await observeOne('button')
+      witnessAnswers(0)
+      mockLocator.click.mockImplementation(async () => {
+        now.mockReturnValue(1_000 + 10_000)
+        throw named('TimeoutError', 'locator.click: Timeout 10000ms exceeded.')
+      })
+
+      const result = await adapter.execute(
+        { type: 'click', ref: asRef('e1') },
+        { remainingStepMs: 10_000 },
+      )
+
+      expect(readCutShortMeta(result)).toEqual({ by: 'timeout', input: 'none' })
+      expect(result.screenshot).toBeUndefined()
+      expect(mockPage.screenshot).not.toHaveBeenCalled()
+      expect(mockLocator.boundingBox).not.toHaveBeenCalled()
+    })
+
+    it('a click rejected with an error named AbortError while the signal is not aborted fails as any failure does', async () => {
+      await observeOne('button')
+      witnessAnswers(0)
+      const controller = new AbortController()
+      mockLocator.click.mockRejectedValue(named('AbortError', 'locator.click: aborted elsewhere'))
+
+      const result = await adapter.execute(
+        { type: 'click', ref: asRef('e1') },
+        { abortSignal: controller.signal },
+      )
+
+      expect(result).toEqual({
+        success: false,
+        error: 'locator.click: aborted elsewhere',
+        screenshot: Buffer.from('fake-screenshot'),
+        boundingBox: BOX,
+      })
+      expect(mockPage.screenshot).toHaveBeenCalledWith({
+        scale: 'css',
+        timeout: ACTION_TIMEOUT_MS,
+        signal: controller.signal,
+      })
+    })
+
+    it("a file upload that fails with 3 000 ms left of the step hands its screenshot and its box read that time and the step's signal", async () => {
+      folder = await mkdtemp(join(tmpdir(), 'agent-qa-cut-short-'))
+      const file = join(folder, 'upload.txt')
+      await writeFile(file, 'made-up upload')
+      await observeOne('button')
+      const controller = new AbortController()
+      mockLocator.setInputFiles.mockRejectedValue(
+        new Error('locator.setInputFiles: Error: Element is not an <input> element'),
+      )
+
+      const result = await adapter.execute(
+        { type: 'fileUpload', ref: asRef('e1'), files: [file] },
+        { remainingStepMs: 3_000, abortSignal: controller.signal },
+      )
+
+      expect(result).toEqual({
+        success: false,
+        error: 'locator.setInputFiles: Error: Element is not an <input> element',
+        screenshot: Buffer.from('fake-screenshot'),
+        boundingBox: BOX,
+      })
+      expect(mockPage.screenshot).toHaveBeenCalledWith({
+        scale: 'css',
+        timeout: 3_000,
+        signal: controller.signal,
+      })
+      expect(mockLocator.boundingBox).toHaveBeenCalledWith({
+        timeout: 3_000,
+        signal: controller.signal,
+      })
+    })
+
+    it('a file upload that fails with 3 000 ms left of the step, whose screenshot used all that was left, carries the screenshot and reads no box', async () => {
+      folder = await mkdtemp(join(tmpdir(), 'agent-qa-cut-short-'))
+      const file = join(folder, 'upload.txt')
+      await writeFile(file, 'made-up upload')
+      await observeOne('button')
+      mockLocator.setInputFiles.mockRejectedValue(
+        new Error('locator.setInputFiles: Error: Element is not an <input> element'),
+      )
+      mockPage.screenshot.mockImplementation(async () => {
+        now.mockReturnValue(1_000 + 3_000)
+        return Buffer.from('fake-screenshot')
+      })
+
+      const result = await adapter.execute(
+        { type: 'fileUpload', ref: asRef('e1'), files: [file] },
+        { remainingStepMs: 3_000 },
+      )
+
+      expect(result).toEqual({
+        success: false,
+        error: 'locator.setInputFiles: Error: Element is not an <input> element',
+        screenshot: Buffer.from('fake-screenshot'),
+      })
+      const shotAt = mockPage.screenshot.mock.invocationCallOrder[0]
+      expect(
+        mockLocator.boundingBox.mock.invocationCallOrder.filter((order) => order > shotAt),
+      ).toEqual([])
+    })
+
+    it("a file upload that fails with 3 000 ms left of the step hands its box read what is left after the screenshot and the step's signal", async () => {
+      folder = await mkdtemp(join(tmpdir(), 'agent-qa-cut-short-'))
+      const file = join(folder, 'upload.txt')
+      await writeFile(file, 'made-up upload')
+      await observeOne('button')
+      const controller = new AbortController()
+      mockLocator.setInputFiles.mockRejectedValue(
+        new Error('locator.setInputFiles: Error: Element is not an <input> element'),
+      )
+      mockPage.screenshot.mockImplementation(async () => {
+        now.mockReturnValue(1_000 + 1_000)
+        return Buffer.from('fake-screenshot')
+      })
+
+      const result = await adapter.execute(
+        { type: 'fileUpload', ref: asRef('e1'), files: [file] },
+        { remainingStepMs: 3_000, abortSignal: controller.signal },
+      )
+
+      expect(result).toEqual({
+        success: false,
+        error: 'locator.setInputFiles: Error: Element is not an <input> element',
+        screenshot: Buffer.from('fake-screenshot'),
+        boundingBox: BOX,
+      })
+      expect(mockLocator.boundingBox).toHaveBeenCalledWith({
+        timeout: 2_000,
+        signal: controller.signal,
+      })
+    })
+
+    it('a click that fails once the step has nothing left takes no screenshot and reads no box', async () => {
+      await observeOne('button')
+      witnessAnswers(0)
+      mockLocator.click.mockImplementation(async () => {
+        now.mockReturnValue(1_000 + 3_000)
+        throw new Error('Element is not attached to the DOM')
+      })
+
+      const result = await adapter.execute(
+        { type: 'click', ref: asRef('e1') },
+        { remainingStepMs: 3_000 },
+      )
+
+      expect(result).toEqual({ success: false, error: 'Element is not attached to the DOM' })
+      expect(mockPage.screenshot).not.toHaveBeenCalled()
+      expect(mockLocator.boundingBox).not.toHaveBeenCalled()
+    })
+
+    it('a click whose screenshot the abort cuts stays a failed action with its own message', async () => {
+      await observeOne('button')
+      witnessAnswers(0)
+      const controller = new AbortController()
+      mockLocator.click.mockRejectedValue(new Error('Element is not attached to the DOM'))
+      abortedInFlight(mockPage.screenshot, controller, 'page.screenshot: The operation was aborted')
+      mockLocator.boundingBox.mockImplementation(async (options?: { signal?: AbortSignal }) => {
+        if (options?.signal?.aborted) {
+          throw named('AbortError', 'locator.boundingBox: The operation was aborted')
+        }
+        return BOX
+      })
+
+      const result = await adapter.execute(
+        { type: 'click', ref: asRef('e1') },
+        { abortSignal: controller.signal },
+      )
+
+      expect(result).toEqual({ success: false, error: 'Element is not attached to the DOM' })
+      expect(mockPage.screenshot).toHaveBeenCalledWith({
+        scale: 'css',
+        timeout: ACTION_TIMEOUT_MS,
+        signal: controller.signal,
+      })
+    })
+
+    it('a click that fails after the check scrolled says the page was scrolled', async () => {
+      await observeOne('button')
+      witnessAnswers(0, { ...ARMED, scrolled: true })
+      mockLocator.click.mockRejectedValue(new Error('Element is not attached to the DOM'))
+
+      const result = await adapter.execute({ type: 'click', ref: asRef('e1') })
+
+      expect(result).toEqual({
+        success: false,
+        error: 'Element is not attached to the DOM',
+        screenshot: Buffer.from('fake-screenshot'),
+        boundingBox: BOX,
+        metadata: { targetScrolled: true },
+      })
+    })
+
+    it('a click whose failure only says Timeout in its text fails as any failure does', async () => {
+      await observeOne('button')
+      witnessAnswers(2)
+      mockLocator.click.mockRejectedValue(new Error('locator.click: Timeout 30000ms exceeded.'))
+
+      const result = await adapter.execute({ type: 'click', ref: asRef('e1') })
+
+      expect(result).toEqual({
+        success: false,
+        error: 'locator.click: Timeout 30000ms exceeded.',
+        screenshot: Buffer.from('fake-screenshot'),
+        boundingBox: BOX,
+      })
+    })
+
+    it("a navigation that runs out fails with the rejection's own message and no cut-short block", async () => {
+      await adapter.setup({ platform: 'web' })
+      vi.clearAllMocks()
+      mockPage.goto.mockRejectedValue(
+        named('TimeoutError', 'page.goto: Timeout 120000ms exceeded.'),
+      )
+
+      const result = await adapter.execute({ type: 'navigate', to: 'url', url: 'https://example.com/slow' })
+
+      expect(result).toEqual({
+        success: false,
+        error: 'page.goto: Timeout 120000ms exceeded.',
+        screenshot: Buffer.from('fake-screenshot'),
+        boundingBox: undefined,
+      })
+    })
+
+    it('a navigation aborted while its call is in flight reads outcome unknown with no screenshot', async () => {
+      await adapter.setup({ platform: 'web' })
+      vi.clearAllMocks()
+      const controller = new AbortController()
+      abortedInFlight(mockPage.goto, controller, 'page.goto: [object Object]', createTimeoutAbortReason('step', 5_000))
+
+      const result = await adapter.execute(
+        { type: 'navigate', to: 'url', url: 'https://example.com/slow' },
+        { abortSignal: controller.signal },
+      )
+
+      expect(result).toEqual({
+        success: false,
+        error: unknownFor('navigate'),
+        metadata: { cutShort: { by: 'abort', input: 'unknown' } },
+      })
+      expect(mockPage.goto).toHaveBeenCalledWith('https://example.com/slow', {
+        waitUntil: 'domcontentloaded',
+        signal: controller.signal,
+      })
+      expect(mockPage.screenshot).not.toHaveBeenCalled()
+    })
+
+    it('a copy that runs out fails as it did, with no cut-short block', async () => {
+      await observeOne('button')
+      mockLocator.textContent.mockRejectedValue(
+        named('TimeoutError', 'locator.textContent: Timeout 30000ms exceeded.'),
+      )
+
+      const result = await adapter.execute({ type: 'copy', ref: asRef('e1') })
+
+      expect(result).toEqual({
+        success: false,
+        error: 'locator.textContent: Timeout 30000ms exceeded.',
+        screenshot: Buffer.from('fake-screenshot'),
+        boundingBox: BOX,
+      })
+    })
+
+    it('a file upload that runs out fails as it did, with no cut-short block', async () => {
+      folder = await mkdtemp(join(tmpdir(), 'agent-qa-cut-short-'))
+      const file = join(folder, 'upload.txt')
+      await writeFile(file, 'made-up upload')
+      await observeOne('button')
+      mockLocator.setInputFiles.mockRejectedValue(
+        named('TimeoutError', 'locator.setInputFiles: Timeout 30000ms exceeded.'),
+      )
+
+      const result = await adapter.execute({ type: 'fileUpload', ref: asRef('e1'), files: [file] })
+
+      expect(result).toEqual({
+        success: false,
+        error: 'locator.setInputFiles: Timeout 30000ms exceeded.',
+        screenshot: Buffer.from('fake-screenshot'),
+        boundingBox: BOX,
+      })
+    })
+
+    it('an explicit wait that runs out keeps its own sentence', async () => {
+      await adapter.setup({ platform: 'web' })
+      mockTextLocator.waitFor.mockRejectedValue(
+        named('TimeoutError', 'locator.waitFor: Timeout 3000ms exceeded.'),
+      )
+
+      const result = await adapter.execute({ type: 'waitFor', on: 'text', text: 'Saved', timeoutMs: 3_000 })
+
+      expect(result).toEqual({
+        success: false,
+        error: 'waitFor: text "Saved" did not appear within 3000ms.',
+      })
+    })
+
+    it('an explicit wait aborted in flight reads outcome unknown', async () => {
+      await adapter.setup({ platform: 'web' })
+      const controller = new AbortController()
+      abortedInFlight(mockTextLocator.waitFor, controller, 'locator.waitFor: [object Object]')
+
+      const result = await adapter.execute(
+        { type: 'waitFor', on: 'text', text: 'Saved', timeoutMs: 3_000 },
+        { abortSignal: controller.signal },
+      )
+
+      expect(result).toEqual({
+        success: false,
+        error: unknownFor('waitFor'),
+        metadata: { cutShort: { by: 'abort', input: 'unknown' } },
+      })
+      expect(mockTextLocator.waitFor).toHaveBeenCalledWith({
+        state: 'visible',
+        timeout: 3_000,
+        signal: controller.signal,
+      })
+    })
+
+    const NO_USABLE_TIMEOUT =
+      'waitFor: timeoutMs must be a finite number above 0. Nothing was waited for.'
+
+    for (const timeoutMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      it(`an explicit wait given a timeout of ${String(timeoutMs)} on text is refused before any page call`, async () => {
+        await adapter.setup({ platform: 'web' })
+        vi.clearAllMocks()
+
+        const result = await adapter.execute({ type: 'waitFor', on: 'text', text: 'Saved', timeoutMs })
+
+        expect(result).toEqual({ success: false, error: NO_USABLE_TIMEOUT })
+        expect(mockPage.getByText).not.toHaveBeenCalled()
+        expect(mockTextLocator.waitFor).not.toHaveBeenCalled()
+        expect(mockPage.waitForSelector).not.toHaveBeenCalled()
+      })
+    }
+
+    it('an explicit wait given a timeout of 0 on text gone is refused before any page call', async () => {
+      await adapter.setup({ platform: 'web' })
+      vi.clearAllMocks()
+
+      const result = await adapter.execute({ type: 'waitFor', on: 'gone', text: 'Saving', timeoutMs: 0 })
+
+      expect(result).toEqual({ success: false, error: NO_USABLE_TIMEOUT })
+      expect(mockPage.getByText).not.toHaveBeenCalled()
+      expect(mockTextLocator.waitFor).not.toHaveBeenCalled()
+      expect(mockPage.waitForSelector).not.toHaveBeenCalled()
+    })
+
+    it('an explicit wait given a timeout of 0 on a selector is refused before any page call', async () => {
+      await adapter.setup({ platform: 'web' })
+      vi.clearAllMocks()
+
+      const result = await adapter.execute({
+        type: 'waitFor',
+        on: 'selector',
+        selector: '#saved',
+        timeoutMs: 0,
+      })
+
+      expect(result).toEqual({ success: false, error: NO_USABLE_TIMEOUT })
+      expect(mockPage.getByText).not.toHaveBeenCalled()
+      expect(mockTextLocator.waitFor).not.toHaveBeenCalled()
+      expect(mockPage.waitForSelector).not.toHaveBeenCalled()
+    })
+
+    it('an explicit wait given 5 000 ms on text is handed 5 000 ms', async () => {
+      await adapter.setup({ platform: 'web' })
+
+      const result = await adapter.execute({ type: 'waitFor', on: 'text', text: 'Saved', timeoutMs: 5_000 })
+
+      expect(result).toEqual({ success: true })
+      expect(mockTextLocator.waitFor).toHaveBeenCalledWith({ state: 'visible', timeout: 5_000 })
+    })
+
+    it("a selector wait hands the step's abort signal to its waitForSelector call", async () => {
+      await adapter.setup({ platform: 'web' })
+      const controller = new AbortController()
+
+      const result = await adapter.execute(
+        { type: 'waitFor', on: 'selector', selector: '#saved', timeoutMs: 5_000 },
+        { abortSignal: controller.signal },
+      )
+
+      expect(result).toEqual({ success: true })
+      expect(mockPage.waitForSelector).toHaveBeenCalledWith('#saved', {
+        timeout: 5_000,
+        signal: controller.signal,
+      })
+    })
+
+    it('a selector wait with no signal hands its waitForSelector call the timeout alone', async () => {
+      await adapter.setup({ platform: 'web' })
+
+      await adapter.execute({ type: 'waitFor', on: 'selector', selector: '#saved', timeoutMs: 5_000 })
+
+      expect(mockPage.waitForSelector).toHaveBeenCalledWith('#saved', { timeout: 5_000 })
+    })
+
+    it('a selector wait aborted in flight reads outcome unknown', async () => {
+      await adapter.setup({ platform: 'web' })
+      const controller = new AbortController()
+      abortedInFlight(mockPage.waitForSelector, controller, 'page.waitForSelector: [object Object]')
+
+      const result = await adapter.execute(
+        { type: 'waitFor', on: 'selector', selector: '#saved', timeoutMs: 5_000 },
+        { abortSignal: controller.signal },
+      )
+
+      expect(result).toEqual({
+        success: false,
+        error: unknownFor('waitFor'),
+        metadata: { cutShort: { by: 'abort', input: 'unknown' } },
+      })
+    })
+
+    it('a waitForUrl aborted in flight reads outcome unknown', async () => {
+      await adapter.setup({ platform: 'web', timeouts: { navigation: 5_000 } })
+      const controller = new AbortController()
+      abortedInFlight(mockPage.waitForURL, controller, 'page.waitForURL: [object Object]')
+
+      const result = await adapter.execute(
+        { type: 'waitForUrl', pattern: '**/dashboard**' },
+        { abortSignal: controller.signal },
+      )
+
+      expect(result).toEqual({
+        success: false,
+        error: unknownFor('waitForUrl'),
+        metadata: { cutShort: { by: 'abort', input: 'unknown' } },
+      })
+      expect(mockPage.waitForURL).toHaveBeenCalledWith('**/dashboard**', {
+        timeout: 5_000,
+        signal: controller.signal,
+      })
+    })
+  })
+
   describe('execute — delay', () => {
     it('calls page.waitForTimeout with action.ms', async () => {
       await adapter.setup({ platform: 'web' })
       const result = await adapter.execute({ type: 'delay', ms: 1500 })
       expect(result.success).toBe(true)
       expect(mockPage.waitForTimeout).toHaveBeenCalledWith(1500)
+    })
+
+    it('a delay ends when the signal aborts and reports cancelled before input', async () => {
+      await adapter.setup({ platform: 'web' })
+      const controller = new AbortController()
+      mockPage.waitForTimeout.mockImplementationOnce(() => {
+        controller.abort(createTimeoutAbortReason('step', 5_000))
+        return new Promise(() => undefined)
+      })
+
+      const result = await adapter.execute(
+        { type: 'delay', ms: 60_000 },
+        { abortSignal: controller.signal },
+      )
+
+      expect(result).toEqual({
+        success: false,
+        error: 'cancelled-before-input: the delay was cut short before any input reached the page',
+        metadata: { cutShort: { by: 'abort', input: 'none' } },
+      })
     })
   })
 
@@ -796,7 +1928,10 @@ describe('WebPlatformAdapter', () => {
       const result = await adapter.execute({ type: 'fileUpload', ref: asRef('e1'), files: ['/tmp/test.pdf'] })
       expect(result.success).toBe(true)
       const locator = mockLocator
-      expect(locator.setInputFiles).toHaveBeenCalledWith(['/tmp/test.pdf'])
+      expect(locator.setInputFiles).toHaveBeenCalledWith(
+        ['/tmp/test.pdf'],
+        expect.objectContaining({ timeout: ACTION_TIMEOUT_MS }),
+      )
     })
 
     it('returns error if file does not exist', async () => {
@@ -811,13 +1946,13 @@ describe('WebPlatformAdapter', () => {
   })
 
   describe('execute — copy', () => {
-    it('reads textContent, calls page.evaluate with clipboard.writeText, returns copied data', async () => {
+    it('reads textContent, hands page.evaluate the clipboard write and the text, returns copied data', async () => {
       await adapter.setup({ platform: 'web' })
       await adapter.observe()
       const result = await adapter.execute({ type: 'copy', ref: asRef('e1') })
       expect(result.success).toBe(true)
       expect(result.data).toEqual({ copied: 'hello world' })
-      expect(mockPage.evaluate).toHaveBeenCalledWith(expect.stringContaining('navigator.clipboard.writeText'))
+      expect(mockPage.evaluate).toHaveBeenCalledWith(writeClipboardText, 'hello world')
     })
 
     it('coalesces null textContent to empty string', async () => {

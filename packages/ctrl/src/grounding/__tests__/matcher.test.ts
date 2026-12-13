@@ -45,7 +45,7 @@ describe('matchDescriptor — precedence ladder', () => {
 
     const result = match({ descriptor: { role: 'button', nameNormalized: 'save changes' }, elements })
 
-    expect(result).toEqual<MatchResult>({ kind: 'resolved', ref: elements[2].ref })
+    expect(result).toEqual<MatchResult>({ kind: 'resolved', ref: elements[2].ref! })
   })
 
   it('rung 2: nameNormalized exact (role differs) rescues a role-drifted element when rung 1 is empty', () => {
@@ -56,7 +56,7 @@ describe('matchDescriptor — precedence ladder', () => {
 
     const result = match({ descriptor: { role: 'button', nameNormalized: 'checkout' }, elements })
 
-    expect(result).toEqual<MatchResult>({ kind: 'resolved', ref: elements[0].ref })
+    expect(result).toEqual<MatchResult>({ kind: 'resolved', ref: elements[0].ref! })
   })
 
   it('rung 3: normalized-substring rescues benign name drift when rungs 1-2 are empty', () => {
@@ -67,7 +67,7 @@ describe('matchDescriptor — precedence ladder', () => {
 
     const result = match({ descriptor: { role: 'button', nameNormalized: 'save' }, elements })
 
-    expect(result).toEqual<MatchResult>({ kind: 'resolved', ref: elements[0].ref })
+    expect(result).toEqual<MatchResult>({ kind: 'resolved', ref: elements[0].ref! })
   })
 })
 
@@ -80,12 +80,12 @@ describe('matchDescriptor — an ordinal is never read', () => {
       element('e3', 'button', 'add'),
     ]
     const add = { role: 'button', nameNormalized: 'add' }
-    const all = elements.map((el) => el.ref)
+    const all = elements.map((el) => el.ref!)
 
     expect(match({ descriptor: withPosition(add, 0), elements }))
-      .toEqual<MatchResult>({ kind: 'ambiguous', candidates: all })
+      .toEqual<MatchResult>({ kind: 'ambiguous', candidates: all, count: 3 })
     expect(match({ descriptor: withPosition(add, 2), elements }))
-      .toEqual<MatchResult>({ kind: 'ambiguous', candidates: all })
+      .toEqual<MatchResult>({ kind: 'ambiguous', candidates: all, count: 3 })
   })
 
   it('an ordinal beyond the surviving set leaves the survivors ambiguous, never clamped to the last', () => {
@@ -100,7 +100,8 @@ describe('matchDescriptor — an ordinal is never read', () => {
 
     expect(result).toEqual<MatchResult>({
       kind: 'ambiguous',
-      candidates: [elements[0].ref, elements[1].ref],
+      candidates: [elements[0].ref!, elements[1].ref!],
+      count: 2,
     })
   })
 })
@@ -116,7 +117,7 @@ describe('matchDescriptor — ambiguity never picks (a security property)', () =
 
     expect(result.kind).toBe('ambiguous')
     if (result.kind !== 'ambiguous') throw new Error('expected ambiguous')
-    expect(result.candidates).toEqual<Ref[]>([elements[0].ref, elements[1].ref])
+    expect(result.candidates).toEqual<Ref[]>([elements[0].ref!, elements[1].ref!])
   })
 })
 
@@ -146,7 +147,7 @@ describe('matchDescriptor — normalize exactly once', () => {
     // Raw name normalizes (whitespace-collapse + casefold) to 'save'.
     const savers = [element('e1', 'button', 'save')]
     expect(match({ descriptor: { role: 'button', name: '  Save  ' }, elements: savers }))
-      .toEqual<MatchResult>({ kind: 'resolved', ref: savers[0].ref })
+      .toEqual<MatchResult>({ kind: 'resolved', ref: savers[0].ref! })
 
     // A pre-normalized nameNormalized that legitimately retains a trailing digit must NOT
     // be re-normalized (which would strip ' 2' → 'page' and fail to match the element).
@@ -155,7 +156,7 @@ describe('matchDescriptor — normalize exactly once', () => {
       element('e3', 'link', 'page'),
     ]
     expect(match({ descriptor: { role: 'link', nameNormalized: 'page 2' }, elements: pages }))
-      .toEqual<MatchResult>({ kind: 'resolved', ref: pages[0].ref })
+      .toEqual<MatchResult>({ kind: 'resolved', ref: pages[0].ref! })
   })
 })
 
@@ -205,7 +206,11 @@ describe('matchDescriptor — prior-ElementInfo hierarchy disambiguation', () =>
         prior: { target: priorTarget, elements: priorElements },
       })
     }
-    const both: MatchResult = { kind: 'ambiguous', candidates: [asRef('e10'), asRef('e11')] }
+    const both: MatchResult = {
+      kind: 'ambiguous',
+      candidates: [asRef('e10'), asRef('e11')],
+      count: 2,
+    }
 
     expect(matchUnder(['a', 'b\0c'], ['a\0b', 'c'])).toEqual<MatchResult>({
       kind: 'resolved',
@@ -227,7 +232,11 @@ describe('matchDescriptor — repeated labels and stray positions', () => {
   }
 
   const add = { role: 'button', name: 'Add' }
-  const both: MatchResult = { kind: 'ambiguous', candidates: [asRef('e10'), asRef('e11')] }
+  const both: MatchResult = {
+    kind: 'ambiguous',
+    candidates: [asRef('e10'), asRef('e11')],
+    count: 2,
+  }
 
   it('two Add buttons are ambiguous with both refs', () => {
     expect(match({ descriptor: add, elements: addScreen() })).toEqual<MatchResult>(both)
@@ -249,5 +258,40 @@ describe('matchDescriptor — repeated labels and stray positions', () => {
     // A stray position pointing at the other button changes nothing.
     expect(match({ descriptor: withPosition(add, 1), elements: addScreen(), prior }))
       .toEqual<MatchResult>(resolved)
+  })
+})
+
+function elementWithNoRef(role: string, nameNormalized: string): ElementInfo {
+  return {
+    noRef: 'no-pointer-input',
+    role,
+    name: nameNormalized,
+    nameNormalized,
+    state: { enabled: true, focused: false, visible: true },
+    labels: {},
+    attributes: {},
+  }
+}
+
+describe('matchDescriptor — an element with no ref', () => {
+  it('answers no-match when the only element that matches has no ref', () => {
+    const elements = [element('e1', 'link', 'help'), elementWithNoRef('button', 'save')]
+
+    expect(match({ descriptor: { role: 'button', nameNormalized: 'save' }, elements }))
+      .toEqual<MatchResult>({ kind: 'no-match' })
+  })
+
+  it('answers ambiguous when a second element that matches has a ref, with only that ref', () => {
+    const elements = [elementWithNoRef('button', 'save'), element('e2', 'button', 'save')]
+
+    expect(match({ descriptor: { role: 'button', nameNormalized: 'save' }, elements }))
+      .toEqual<MatchResult>({ kind: 'ambiguous', candidates: [asRef('e2')], count: 2 })
+  })
+
+  it('answers ambiguous with no candidates and a count of 2 when two elements that match have no ref', () => {
+    const elements = [elementWithNoRef('button', 'save'), elementWithNoRef('button', 'save')]
+
+    expect(match({ descriptor: { role: 'button', nameNormalized: 'save' }, elements }))
+      .toEqual<MatchResult>({ kind: 'ambiguous', candidates: [], count: 2 })
   })
 })

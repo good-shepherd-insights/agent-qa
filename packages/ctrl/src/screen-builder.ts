@@ -1,4 +1,6 @@
-// The one producer of refs, names and tree rendering, so identity matches across platforms.
+// The one producer of screen states, their names and tree rendering, so identity matches across
+// platforms. Refs are the caller's when it gives them, and a node it gives none for has none;
+// with no refs given every node is numbered here.
 
 import {
   asRef,
@@ -6,9 +8,11 @@ import {
   normalizeAccessibleName,
   type BoundingBox,
   type ElementBounds,
+  type ElementHierarchy,
   type ElementInfo,
   type ElementLabels,
   type ElementState,
+  type NoRefReason,
   type Platform,
   type Point,
   type Ref,
@@ -16,16 +20,22 @@ import {
   type ScreenStateMetadata,
   type ScreenStateMetadataBase,
   type ScrollContext,
+  type SelectedOption,
+  type ValueStatus,
 } from '@vostride/agent-qa-schema'
 import { ROW_CONTAINER_ROLES } from './grounding/row-text.js'
+import { structureOf } from './grounding/structure.js'
 
-// Structural links are indices, because the builder mints refs afterwards in document order.
+// Structural links are indices, because the refs are known only once the builder has them all.
 export interface InterimNode {
   /** Schema role vocabulary — adapters map native roles BEFORE the builder. */
   role: string
   /** Raw accessible name; the builder normalizes it (ElementInfo.name = name ?? ''). */
   name?: string
   value?: string
+  valueStatus?: ValueStatus
+  holdsValue?: boolean
+  selectedOptions?: SelectedOption[]
   /** Index of the nearest INCLUDED ancestor in the same nodes array. */
   parentIndex?: number
   bounds?: { x: number; y: number; width: number; height: number }
@@ -40,14 +50,19 @@ export interface InterimNode {
   text?: string
   /** Adapter-private hint (e.g. android class / XCUI type); the builder ignores it. */
   nativeType?: string
-  // The builder maps `containerIndex` to the minted container Ref.
+  // The builder maps `containerIndex` to the container's Ref.
   scrollContext?: { containerIndex?: number; offsetX: number; offsetY: number }
+  // The adapter's reason for a node it hands no ref; read only when the caller hands in refs.
+  noRef?: NoRefReason
 }
 
 export interface BuildScreenStateInput {
   platform: Platform
-  /** Document order — this is the ref-minting order. */
+  /** Document order — the default ref numbering follows it. */
   nodes: InterimNode[]
+  // Index-aligned with `nodes`; the web adapter passes the refs its session issued, and a node
+  // with no entry gets no ref.
+  refs?: readonly (Ref | undefined)[]
   viewport: { width: number; height: number }
   // Exact on web, best-effort on mobile from scrollable-node bounds.
   scroll: { offsetX: number; offsetY: number; contentWidth: number; contentHeight: number }
@@ -85,6 +100,10 @@ function deriveState(signals: Partial<ElementState> | undefined): ElementState {
   if (s.checked !== undefined) state.checked = s.checked
   if (s.editable !== undefined) state.editable = s.editable
   if (s.clickable !== undefined) state.clickable = s.clickable
+  if (s.expanded !== undefined) state.expanded = s.expanded
+  if (s.pressed !== undefined) state.pressed = s.pressed
+  if (s.checkedMixed !== undefined) state.checkedMixed = s.checkedMixed
+  if (s.pressedMixed !== undefined) state.pressedMixed = s.pressedMixed
   return state
 }
 
@@ -100,15 +119,16 @@ function centerOf(bounds: BoundingBox): Point {
 export function buildScreenState(input: BuildScreenStateInput): BuildScreenStateResult {
   const { nodes } = input
 
-  // Pass 0: mint sequential refs in document order; the single brand point.
-  const refs: Ref[] = nodes.map((_, i) => asRef(`e${i + 1}`))
+  // Pass 0: the refs the caller gave, gaps included, else e1..eN in document order.
+  const refs: readonly (Ref | undefined)[] =
+    input.refs ?? nodes.map((_, i) => asRef(`e${i + 1}`))
 
-  // Pass 1: invert parentIndex links into child ref lists.
-  const childRefs: Array<Ref[]> = nodes.map(() => [])
+  // Pass 1: invert parentIndex links into child lists.
+  const childIndices: Array<number[]> = nodes.map(() => [])
   for (let i = 0; i < nodes.length; i++) {
     const parentIndex = nodes[i].parentIndex
     if (parentIndex !== undefined && parentIndex >= 0 && parentIndex < nodes.length) {
-      childRefs[parentIndex].push(refs[i])
+      childIndices[parentIndex].push(i)
     }
   }
 
@@ -123,29 +143,40 @@ export function buildScreenState(input: BuildScreenStateInput): BuildScreenState
     const name = node.name ?? ''
     const nameNormalized = normalizeAccessibleName(name)
 
-    binding[ref] = { index: i }
+    if (ref !== undefined) binding[ref] = { index: i }
 
     const bounds: BoundingBox | undefined = node.bounds
     const center: Point | undefined =
       node.center ?? (bounds !== undefined ? centerOf(bounds) : undefined)
 
-    const parentRef =
+    const parentIndex =
       node.parentIndex !== undefined &&
       node.parentIndex >= 0 &&
       node.parentIndex < nodes.length
-        ? refs[node.parentIndex]
+        ? node.parentIndex
         : undefined
-    const children = childRefs[i]
-    const hierarchy =
-      parentRef !== undefined || children.length > 0
+    const children = childIndices[i]
+    // A ref link is written only where both ends have a ref; the index links always.
+    const parentRef =
+      ref !== undefined && parentIndex !== undefined ? refs[parentIndex] : undefined
+    const childRefs =
+      ref !== undefined
+        ? children.map((child) => refs[child]).filter((child) => child !== undefined)
+        : []
+    const hierarchy: ElementHierarchy | undefined =
+      parentIndex !== undefined || children.length > 0
         ? {
-            ...(parentRef !== undefined ? { parentRef } : {}),
-            ...(children.length > 0 ? { childRefs: children } : {}),
+            ...(parentIndex !== undefined
+              ? { ...(parentRef !== undefined ? { parentRef } : {}), parentIndex }
+              : {}),
+            ...(children.length > 0
+              ? { ...(childRefs.length > 0 ? { childRefs } : {}), childIndices: children }
+              : {}),
           }
         : undefined
 
     const element: ElementInfo = {
-      ref,
+      ...(ref !== undefined ? { ref } : { noRef: node.noRef ?? 'unknown' }),
       role: node.role,
       name,
       nameNormalized,
@@ -153,6 +184,9 @@ export function buildScreenState(input: BuildScreenStateInput): BuildScreenState
       labels: node.labels ?? {},
       attributes: node.attributes ?? {},
       ...(node.value !== undefined ? { value: node.value } : {}),
+      ...(node.valueStatus !== undefined ? { valueStatus: node.valueStatus } : {}),
+      ...(node.holdsValue !== undefined ? { holdsValue: node.holdsValue } : {}),
+      ...(node.selectedOptions !== undefined ? { selectedOptions: node.selectedOptions } : {}),
       ...(bounds !== undefined ? { bounds } : {}),
       ...(center !== undefined ? { center } : {}),
       ...(hierarchy !== undefined ? { hierarchy } : {}),
@@ -160,19 +194,19 @@ export function buildScreenState(input: BuildScreenStateInput): BuildScreenState
     }
     elements.push(element)
 
-    // A node with bounds gets a refMap entry; one without gets none, never zero geometry.
-    if (bounds !== undefined && center !== undefined) {
+    // A node with a ref and bounds gets a refMap entry; any other gets none, never zero geometry.
+    if (ref !== undefined && bounds !== undefined && center !== undefined) {
       const entry: ElementBounds = { bounds, center }
       if (node.scrollContext !== undefined) {
         const containerIndex = node.scrollContext.containerIndex
+        const container =
+          containerIndex !== undefined && containerIndex >= 0 && containerIndex < nodes.length
+            ? refs[containerIndex]
+            : undefined
         const scrollContext: ScrollContext = {
           offsetX: node.scrollContext.offsetX,
           offsetY: node.scrollContext.offsetY,
-          ...(containerIndex !== undefined &&
-          containerIndex >= 0 &&
-          containerIndex < nodes.length
-            ? { container: refs[containerIndex] }
-            : {}),
+          ...(container !== undefined ? { container } : {}),
         }
         entry.scrollContext = scrollContext
       }
@@ -219,35 +253,19 @@ function renderedRowText(element: ElementInfo): string | undefined {
   return chars.length > ROW_TEXT_CAP ? `${chars.slice(0, ROW_TEXT_CAP).join('')}…` : oneLine
 }
 
-function depthOf(element: ElementInfo, byRef: Map<Ref, ElementInfo>): number {
-  let depth = 0
-  const seen = new Set<Ref>()
-  let parentRef = element.hierarchy?.parentRef
-  while (parentRef !== undefined && !seen.has(parentRef)) {
-    seen.add(parentRef)
-    depth++
-    parentRef = byRef.get(parentRef)?.hierarchy?.parentRef
-  }
-  return depth
-}
-
 // Row text is a JSON string, so app text with a quote or backslash cannot forge a ref or line.
 export function renderScreenTree(
   elements: ElementInfo[],
   metadata: ScreenStateMetadata,
 ): string {
-  const byRef = new Map<Ref, ElementInfo>()
-  for (const element of elements) {
-    byRef.set(element.ref, element)
-  }
-
+  const structure = structureOf(elements)
   const header = `[Viewport: ${metadata.viewportWidth}x${metadata.viewportHeight}] [${elements.length} elements]`
 
   const lines = elements.map(element => {
-    const indent = '  '.repeat(depthOf(element, byRef))
+    const indent = '  '.repeat(structure.ancestorsOf(element).length)
     let line = `${indent}- ${element.role}`
     if (element.name) line += ` "${element.name.replace(LINE_BREAKS, ' ')}"`
-    line += ` [ref=${element.ref}]`
+    if (element.ref !== undefined) line += ` [ref=${element.ref}]`
     if (element.bounds) {
       const b = element.bounds
       line += ` @(${b.x},${b.y} ${b.width}x${b.height})`

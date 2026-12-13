@@ -1,5 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { WebPlatformAdapter } from '../adapter.js'
+import { hideAgentQaElements, restoreAgentQaElements } from '../page/overlays.js'
+
+// The overlay pair answers one fixed generation, so every observation is of one known document.
+const GENERATION = 1000
+function overlayGeneration(fn: unknown): number | undefined {
+  return fn === hideAgentQaElements || fn === restoreAgentQaElements ? GENERATION : undefined
+}
 
 type ExecAction = Parameters<WebPlatformAdapter['execute']>[0]
 type WebAdapter = WebPlatformAdapter
@@ -8,8 +15,11 @@ let calls: string[] = []
 
 function makeLocator() {
   return {
+    ariaSnapshotJSON: vi.fn().mockResolvedValue([{ role: 'textbox', name: 'Email', ref: 'e1' }]),
     focus: vi.fn().mockImplementation(() => { calls.push('locator.focus'); return Promise.resolve() }),
     boundingBox: vi.fn().mockResolvedValue({ x: 10, y: 10, width: 100, height: 30 }),
+    // The check's live read through the ref; an answer that does not narrow blocks nothing.
+    evaluate: vi.fn().mockResolvedValue(undefined),
     nth: vi.fn().mockReturnThis(),
     first: vi.fn().mockReturnThis(),
   }
@@ -71,7 +81,10 @@ function makePage() {
     on: vi.fn(),
     off: vi.fn(),
     removeAllListeners: vi.fn().mockImplementation((evt: string) => { calls.push(`page.removeAllListeners:${evt}`) }),
-    evaluate: vi.fn().mockImplementation(() => { calls.push('page.evaluate'); return Promise.resolve({ token: 'abc' }) }),
+    evaluate: vi.fn().mockImplementation((fn: unknown) => {
+      calls.push('page.evaluate')
+      return Promise.resolve(overlayGeneration(fn) ?? { token: 'abc' })
+    }),
     screenshot: vi.fn().mockResolvedValue(Buffer.from('shot')),
     url: vi.fn().mockReturnValue('https://example.test/'),
     title: vi.fn().mockResolvedValue('Example'),
@@ -83,11 +96,11 @@ function makePage() {
     waitForSelector: vi.fn().mockImplementation(() => { calls.push('page.waitForSelector'); return Promise.resolve(null) }),
     waitForFunction: vi.fn().mockImplementation(() => { calls.push('page.waitForFunction'); return Promise.resolve(null) }),
     getByText: vi.fn().mockReturnValue({ waitFor: vi.fn().mockResolvedValue(undefined), first: vi.fn().mockReturnThis() }),
-    // `:root` serves the ai snapshot the binding check reads; any other selector is the element.
-    locator: vi.fn().mockImplementation((selector: string) => (selector === ':root'
-      ? { ariaSnapshot: vi.fn().mockResolvedValue('- textbox "Email" [ref=e1]') }
-      : locator)),
-    evaluateHandle: vi.fn().mockImplementation(async () => documentHandle()),
+    viewportSize: vi.fn().mockReturnValue({ width: 1280, height: 720 }),
+    // One double is both the root's locator, which serves the ai snapshot the observation and the
+    // check before dispatch read, and the element `getByRef` resolves to.
+    locator: vi.fn().mockImplementation(() => locator),
+    getByRef: vi.fn().mockImplementation(() => locator),
     context: vi.fn().mockImplementation(() => mockContext),
     bringToFront: vi.fn().mockResolvedValue(undefined),
   }
@@ -95,18 +108,11 @@ function makePage() {
 }
 let mockPage: ReturnType<typeof makePage>
 
-// The observation's document handle: still the page's document, disposable.
-function documentHandle() {
-  return { evaluate: vi.fn().mockResolvedValue(true), dispose: vi.fn().mockResolvedValue(undefined) }
-}
-
-// Direct injection: page/context/lastRefs and the observation's document epoch onto the private
-// fields so the pins drive the execute switch without a live browser.
+// Direct injection: page and context onto the private fields so the pins drive the execute switch
+// without a live browser. A cell that acts on a ref observes through the fake page first.
 function inject(adapter: WebAdapter): WebAdapter {
   ;(adapter as any).page = mockPage
   ;(adapter as any).context = mockContext
-  ;(adapter as any).lastRefs = { e1: { nativeRef: 'e1', role: 'textbox', name: 'Email' } }
-  ;(adapter as any).epoch = { page: mockPage, document: documentHandle() }
   return adapter
 }
 
@@ -217,9 +223,11 @@ describe.each(ADAPTERS)('web catalog RED — %s', (_label, factory) => {
 
   describe('focus (new case)', () => {
     it('resolves the ref and calls locator.focus()', async () => {
-      const r = await adapter.execute({ type: 'focus', ref: 'e1' } as unknown as ExecAction)
+      const ref = (await adapter.observe()).elements[0]?.ref
+      expect(ref).toBe('e1')
+      const r = await adapter.execute({ type: 'focus', ref } as unknown as ExecAction)
       expect(r.success).toBe(true)
-      expect(mockPage.locator).toHaveBeenCalledWith('aria-ref=e1')
+      expect(mockPage.getByRef).toHaveBeenCalledWith('e1')
       expect(locator.focus).toHaveBeenCalled()
     })
   })

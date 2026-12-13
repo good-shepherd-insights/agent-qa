@@ -11,11 +11,16 @@ export const AGENT_QA_CTRL_ALLOWED_RESPONSIBILITIES = [
   'the storage-state port that a save and a restore of storage state go through',
   'deterministic grounding: the matcher, the gate, row text, strict match and the stated-target check',
   'pure screen-state construction: the shared builder that assembles adapter observe output into schema screen contracts',
+  'the session ref table: it issues a ref for a key its adapter composes and never issues a number twice',
   'the screen conformance cases and screen fixtures offered to tests',
   'pure compound helpers: action metadata readers, fill re-read, desired state, scroll loops, app-name resolution, value mints, value assertions and saved-file comparison',
   'settling the screen and the abort and timeout helpers of a step or a test',
   'secret templates, their resolution and the redaction of declared secrets',
   'the control session over one platform adapter, which observes with settle and dispatches one action for a caller that hands in its state, and returns a status, a decider and a verification with every result and an id with every observation',
+  'the gate and the stated-target check before every dispatch that has a screen to ground on',
+  "the coordinate rule: a coordinate action needs the session's latest observation id and a transform",
+  'stated row words handed to the adapter for a lane they name one row for',
+  'settling an in-flight action on an abort within a named bound',
 ] as const
 export const AGENT_QA_CTRL_FORBIDDEN_RESPONSIBILITIES = [
   'naming a model package (ai, @ai-sdk/*, @vostride/agent-qa-model) or calling a model provider',

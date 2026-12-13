@@ -9,7 +9,22 @@ import { LLMPlanner } from '../planner.js'
 import { SecretRedactor, SecretStore } from '@vostride/agent-qa-ctrl'
 import type { LoopPorts } from '../ports.js'
 import type { ActionPlan, Planner, StepContext } from '../types.js'
-import { makeFakeTokenAccounting, makeStepContext, makeLoopPorts } from './loop-harness.js'
+import type { CachedPlanValue } from '../../cache/port.js'
+import {
+  makeActionPlan,
+  makeFakeTokenAccounting,
+  makeStepContext,
+  makeLoopPorts,
+} from './loop-harness.js'
+import {
+  adapterOver,
+  el,
+  forgetCalls,
+  recordingCache,
+  runStep,
+  screen as savedScreen,
+  scriptedPlanner as savedPlanner,
+} from './fixtures/saved-path.js'
 
 vi.mock('ai', async (importActual) => {
   const actual = await importActual<typeof import('ai')>()
@@ -106,7 +121,7 @@ function refusal(result: StepResult, index = 0): Record<string, unknown> | undef
     | undefined
 }
 
-describe('the stated-target check in the loop', () => {
+describe('the stated-target check through the loop', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
@@ -191,6 +206,37 @@ describe('the stated-target check in the loop', () => {
       inputSent: false,
     })
     expect(refusal(result)?.['reasons']).toContain('role-kind')
+  })
+
+  it('a planned drag whose second lane contradicts its stated target is refused on that lane', async () => {
+    const a = adapter()
+    const drag: ActionPlan = {
+      ...plan({ type: 'drag', fromRef: 'e1', toRef: 'e2' }),
+      groundingAttempts: [],
+      statedTargets: {
+        fromRef: { role: 'textbox', name: 'Email' },
+        toRef: { role: 'textbox', name: 'Password' },
+      },
+    }
+    const result = await executeStep(
+      'Drag Email onto Password',
+      makeLoopPorts({
+        adapter: a,
+        planner: scriptedPlanner([drag, GIVE_UP]),
+        plannerConfig: limits(10, 10),
+      }),
+      makeStepContext(),
+    )
+
+    expect(a.executed).toHaveLength(0)
+    expect(refusal(result)).toMatchObject({
+      kind: 'target-mismatch',
+      lane: 'toRef',
+      stated: { role: 'textbox', name: 'Password' },
+      observed: { role: 'button', name: 'Log in' },
+      inputSent: false,
+    })
+    expect(result.evidence?.limitUsage).toMatchObject({ actionsUsed: 0 })
   })
 
   it('a refusal is not debited and the re-plan is a planning turn', async () => {
@@ -380,5 +426,162 @@ describe('the stated-target check in the loop', () => {
     const recorded = JSON.stringify(grounding)
     expect(recorded).not.toContain(secret)
     expect(recorded).not.toContain(masked)
+  })
+})
+
+describe('the gate through the loop', () => {
+  it('an out-of-turn plan whose target names two elements is refused as ambiguous', async () => {
+    const base = makeScreenState()
+    const edit = { ...base.elements[1], name: 'Edit', nameNormalized: 'edit', labels: {} }
+    const screen = makeScreenState({
+      elements: [
+        { ...edit, ref: asRef('e1') },
+        { ...edit, ref: asRef('e2') },
+      ],
+    })
+    const a = adapter(screen)
+    const result = await executeStep(
+      'Click Edit',
+      makeLoopPorts({
+        adapter: a,
+        planner: scriptedPlanner([
+          plan({ type: 'click', target: { role: 'button', name: 'Edit' } }),
+          GIVE_UP,
+        ]),
+        plannerConfig: limits(10, 10),
+      }),
+      makeStepContext(),
+    )
+
+    expect(a.executed).toHaveLength(0)
+    expect(result.evidence!.subActions[0].result.error).toBe(
+      '2 elements match button "Edit" for tool "click"; the descriptor is ambiguous.',
+    )
+    expect(result.evidence?.limitUsage).toMatchObject({ actionsUsed: 0 })
+  })
+
+  it('a cached replay the gate refuses invalidates its key and the step goes on live', async () => {
+    const notes = savedScreen('https://notes.test/draft', [
+      el('e1', 'list', 'Notes', 120),
+      el('e2', 'list', 'Notes', 200),
+      el('e3', 'button', 'Save', 280),
+    ])
+    const saved = savedScreen('https://notes.test/saved', [el('e1', 'heading', 'Saved', 80)])
+    const clickSave = makeActionPlan({
+      reasoning: 'Save the draft',
+      action: { type: 'click', ref: 'e3' },
+      stepComplete: true,
+    })
+    const cache = recordingCache()
+    const first = await runStep({
+      cache,
+      screens: [notes, saved],
+      planner: savedPlanner([clickSave]),
+    })
+    expect(first.status).toBe('passed')
+    const key = cache.sets[0]!
+    const scrollNotes = {
+      type: 'scroll',
+      mode: 'direction',
+      direction: 'down',
+      amount: 'page',
+      retryOpposite: false,
+      target: { role: 'list', name: 'Notes' },
+    }
+    cache.store.set(key, {
+      plannedActions: [scrollNotes as unknown as CachedPlanValue['plannedActions'][number]],
+      groundedLocator: [],
+      completesStep: true,
+    })
+    forgetCalls(cache)
+
+    const a = adapterOver([notes, saved])
+    const planner = savedPlanner([clickSave])
+    const step = await runStep({ cache, adapter: a, planner })
+
+    expect(step.status).toBe('passed')
+    expect(a.executed).toEqual([{ type: 'click', ref: 'e3' }])
+    expect(cache.invalidated).toEqual([key])
+    expect(planner.calls).toBe(1)
+    const [refused, live] = step.evidence!.subActions
+    expect(refused.plan).toBe('Replayed from cache')
+    expect(refused.result.error).toBe(
+      '2 elements match list "Notes" for tool "scroll"; the descriptor is ambiguous.',
+    )
+    expect(live.plan).toBe('Save the draft')
+  })
+})
+
+const NOTES = { role: 'textbox', name: 'Shipping notes' }
+
+function unnamedFieldScreen(platform: ScreenState['platform'], value: string): ScreenState {
+  const base = makeScreenState()
+  const [field, button] = base.elements
+  return makeScreenState({
+    platform,
+    elements: [{ ...field, name: '', nameNormalized: '', labels: {}, value }, button],
+  })
+}
+
+function mobileAdapter(screen: ScreenState): RecordingAdapter {
+  return { ...adapter(screen), platform: 'android' }
+}
+
+describe('what the stated-target check reads of a value', () => {
+  it('on a web screen a field value starts no name check, and the click is sent', async () => {
+    const a = adapter(unnamedFieldScreen('web', 'alice@example.test'))
+    const result = await executeStep(
+      'Click the notes field',
+      makeLoopPorts({
+        adapter: a,
+        planner: scriptedPlanner([plan({ type: 'click', ref: 'e1', target: NOTES }), GIVE_UP]),
+        plannerConfig: limits(10, 10),
+      }),
+      makeStepContext(),
+    )
+
+    expect(a.executed).toHaveLength(1)
+    expect(refOf(a.executed[0])).toBe('e1')
+    expect(refusal(result)).toBeUndefined()
+  })
+
+  it('on a mobile screen a field value is read, and an unrelated name is refused', async () => {
+    const a = mobileAdapter(unnamedFieldScreen('android', 'alice@example.test'))
+    const result = await executeStep(
+      'Tap the notes field',
+      makeLoopPorts({
+        adapter: a,
+        planner: scriptedPlanner([plan({ type: 'tap', ref: 'e1', target: NOTES }), GIVE_UP]),
+        plannerConfig: limits(10, 10),
+      }),
+      makeStepContext(),
+    )
+
+    expect(a.executed).toHaveLength(0)
+    expect(refusal(result)).toMatchObject({
+      kind: 'target-mismatch',
+      lane: 'ref',
+      reasons: ['name-no-shared-word'],
+      inputSent: false,
+    })
+  })
+
+  it('on a mobile screen a value masked as a declared secret proves no mismatch', async () => {
+    const secret = 'opal-harbour-71'
+    const a = mobileAdapter(unnamedFieldScreen('android', secret))
+    const result = await executeStep(
+      'Tap the notes field',
+      makeLoopPorts({
+        adapter: a,
+        planner: scriptedPlanner([plan({ type: 'tap', ref: 'e1', target: NOTES }), GIVE_UP]),
+        plannerConfig: limits(10, 10),
+        secretRedactor: new SecretRedactor(new SecretStore({ VAULT_CODE: secret })),
+      }),
+      makeStepContext(),
+    )
+
+    expect(a.executed).toHaveLength(1)
+    expect(refOf(a.executed[0])).toBe('e1')
+    expect(refusal(result)).toBeUndefined()
   })
 })

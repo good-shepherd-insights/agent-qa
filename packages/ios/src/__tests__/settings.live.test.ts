@@ -91,7 +91,7 @@ function toCursor(seen: SwitchTurn, desired: (original: boolean) => 'checked' | 
     }
     seen.original ??= checked
     seen.value ??= knob.value
-    seen.refs.add(knob.ref)
+    seen.refs.add(knob.ref!)
     return act({ type: 'tap', ref: knob.ref, desiredState: desired(seen.original) }, true, 'Set the Prefer Non-Blinking Cursor switch')
   }
 }
@@ -183,7 +183,7 @@ describe.skipIf(!LIVE)('Settings switches and rows under desiredState on a live 
           if (knob === undefined) throw new Error('The Prefer Non-Blinking Cursor knob is not on screen; its original value could not be restored')
           if (knob.state.checked === restore.original) break
           if (attempt === 3) throw new Error(`The Prefer Non-Blinking Cursor knob reads ${String(knob.state.checked)} after restoring, not ${String(restore.original)}`)
-          await adapter.execute({ type: 'tap', ref: knob.ref })
+          await adapter.execute({ type: 'tap', ref: knob.ref! })
           await new Promise((resolve) => setTimeout(resolve, 1000))
         }
       }
@@ -230,7 +230,11 @@ describe.skipIf(!LIVE)('Settings switches and rows under desiredState on a live 
     const sub = knobTaps[0]
     expect(sub.result.success).toBe(false)
     expect(sub.result.error).toBeUndefined()
-    expect(sub.result.metadata?.['idempotentNoop']).toEqual({ currentState: current, inputSent: false })
+    expect(sub.result.metadata?.['idempotentNoop']).toEqual({
+      currentState: current,
+      property: 'checked',
+      inputSent: false,
+    })
     expect(sub.operationEvidence?.input?.[0]?.inputSent).toBe(false)
     expect(run.executed).toHaveLength(subs.length - 1)
     const after = cursorKnob(await adapter!.observe())
