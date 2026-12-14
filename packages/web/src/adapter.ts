@@ -43,12 +43,12 @@ import {
   RemoteRefusalError,
 } from '@vostride/agent-qa-ctrl/adapter'
 import { buildScreenState } from '@vostride/agent-qa-ctrl'
-import type { CutShortMeta, ObservedNode, ScreenState } from '@vostride/agent-qa-schema'
+import type { CutShortMeta, ObservedNode, ScreenState, ScreenTab } from '@vostride/agent-qa-schema'
 import { convertKeysForPlatform, isMacPlatform } from '@vostride/agent-qa-ctrl'
 import { captureWebScroll, observeTree } from './observation.js'
 import type { SnapshotOptions } from './observation.js'
 import { boundingBoxOf, locatorOf } from './element-resolver.js'
-import { bindingRefusal, checkRef, laneRefs } from './binding.js'
+import { bindingRefusal, checkRef, comparedElementsOf, laneRefs } from './binding.js'
 import type { BindingLane } from './binding.js'
 import { lookupTimeoutMs } from './enrichment.js'
 import {
@@ -121,6 +121,8 @@ export const SCREENSHOT_TIMEOUT_MS = 5_000
 // The most one Playwright call of an action is given: Playwright's default.
 export const ACTION_TIMEOUT_MS = 30_000
 export const WITNESS_READ_TIMEOUT_MS = 1_000
+// `page.title()` takes no timeout, and one tab that never answers must not hold an observe.
+const TAB_TITLE_READ_TIMEOUT_MS = 1_000
 /** The longest a remote cleanup waits on the remote before it disconnects anyway. */
 export const REMOTE_CLEANUP_BOUND_MS = 2_000
 // The disconnect's grace: a silent remote never answers its close, and what waited on it rejects.
@@ -135,6 +137,23 @@ async function withinBound(work: Promise<unknown>, ms: number): Promise<void> {
   })
   try {
     await Promise.race([work.then(() => undefined, () => undefined), bound])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+// The page's title, or undefined when the read rejects or `ms` passes first.
+async function titleWithin(page: Page, ms: number): Promise<string | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const bound = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), ms)
+    timer.unref?.()
+  })
+  const read = Promise.resolve()
+    .then(() => page.title())
+    .catch(() => undefined)
+  try {
+    return await Promise.race([read, bound])
   } finally {
     clearTimeout(timer)
   }
@@ -1479,9 +1498,12 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
     // page read per frame, which makes one more call, a lookup by its own ref, for each kept node
     // with a native ref and no box that it left without an element: one that has nothing located
     // inside it, and one the walk could not place through a located descendant.
-    const { nodes, nativeRefs, frameKeys, fullTree, generations } =
+    const { nodes, comparedNodes, nativeRefs, frameKeys, fullTree, generations, textRuns } =
       await observeTree(page, OBSERVE_SNAPSHOT)
-    const { viewport, scroll } = await captureWebScroll(page)
+    const [{ viewport, scroll }, tabs] = await Promise.all([
+      captureWebScroll(page),
+      this.readTabs(),
+    ])
 
     // The session issues the refs, each for its page, attempt, frame, document generation and
     // native ref; the shared builder takes them, normalizes names and assembles the schema v2
@@ -1495,11 +1517,34 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
       coordSpace: 'viewport',
       timestamp: Date.now(),
       url: page.url(),
+      textRuns,
+      tabs,
     })
 
-    this.sessionRefs.remember(nodes, state.elements)
+    // The entry keeps the reading made without the page's facts, the one the binding check compares
+    // with a re-capture, and the row as the state shows it.
+    this.sessionRefs.remember(comparedNodes, comparedElementsOf(comparedNodes), state.elements)
     this.fullTrees.set(state, fullTree)
     return state
+  }
+
+  // Every page of the context in order, so an entry's index is the one the tab tool takes; a reused
+  // remote context's tabs that were open before agent-qa connected are counted too. The titles are
+  // read together, each bounded, and a title that is not read leaves the entry without one.
+  private async readTabs(): Promise<ScreenTab[]> {
+    const pages = this.context?.pages() ?? []
+    const titles = await Promise.all(
+      pages.map((page) => titleWithin(page, TAB_TITLE_READ_TIMEOUT_MS)),
+    )
+    return pages.map((page, index) => {
+      const title = titles[index]
+      return {
+        index,
+        ...(title !== undefined ? { title } : {}),
+        url: page.url(),
+        acting: page === this.page,
+      }
+    })
   }
 
   async execute(action: ActionsFor<'web'>, options?: ExecuteOptions): Promise<ActionResult> {

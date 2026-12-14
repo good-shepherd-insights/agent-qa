@@ -7,6 +7,7 @@ import {
   type ElementState,
   type NoRefReason,
   type ObservedNode,
+  type ScreenTextRun,
 } from '@vostride/agent-qa-schema'
 import type { NodeFacts } from './enrichment.js'
 
@@ -96,7 +97,15 @@ function attributesOf(node: SnapshotNode, ref: string | undefined): Record<strin
 }
 
 // Roles a value can be read for: without the page's read such a node's value is not read.
-const VALUE_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton', 'slider', 'listbox'])
+const VALUE_ROLES = new Set([
+  'textbox',
+  'searchbox',
+  'combobox',
+  'spinbutton',
+  'slider',
+  'listbox',
+  'progressbar',
+])
 
 const LIMIT_KEYS = ['valuenow', 'valuemin', 'valuemax'] as const
 
@@ -248,11 +257,7 @@ function contradicts(node: SnapshotNode, role: string, facts: NodeFacts): boolea
   ) {
     return true
   }
-  if (
-    (facts.tag === 'input' || facts.tag === 'textarea')
-    && facts.password !== true
-    && facts.value !== undefined
-  ) {
+  if ((facts.tag === 'input' || facts.tag === 'textarea') && facts.value !== undefined) {
     const value = normalizedText(facts.value)
     if (value !== '' && !printsValue(node, value, facts.inline === true)) return true
   }
@@ -278,21 +283,38 @@ function stateOf(
   return Object.keys(state).length > 0 ? state : undefined
 }
 
-type ValueFacts = Pick<InterimNode, 'value' | 'valueStatus' | 'holdsValue' | 'selectedOptions'> & {
+type ValueFacts = Pick<InterimNode, 'value' | 'valueStatus' | 'selectedOptions'> & {
   valuetext?: string
 }
 
-// A record that does not say whether the field is a password field gave no value.
+// Input types whose value is the button's label, not something typed.
+const BUTTON_INPUT_TYPES = new Set(['submit', 'button', 'reset', 'image'])
+
+function isButtonInput(facts: NodeFacts): boolean {
+  return facts.tag === 'input' && BUTTON_INPUT_TYPES.has(facts.inputType ?? '')
+}
+
+// Input types that hold nothing typed: the page read gives them no value.
+const UNTYPED_INPUT_TYPES = new Set(['checkbox', 'radio', 'file'])
+
+// A control a person types into, whatever role the page gave it: a textarea, or an input that is
+// no button. A checkbox, a radio and a file input are no text-entry controls: they hold nothing
+// typed, and the text under one, such as a label it owns through aria-owns, is page text that
+// names it.
+function isNativeTextEntry(facts: NodeFacts | undefined): boolean {
+  if (facts === undefined) return false
+  if (facts.tag === 'input' && UNTYPED_INPUT_TYPES.has(facts.inputType ?? '')) return false
+  if (facts.tag === 'textarea') return true
+  return facts.tag === 'input' && !isButtonInput(facts)
+}
+
+// Every record the page read builds names its element's tag; one that names none gave no value.
+// A button input holds none: its value is its label.
 function valueOf(role: string, facts: NodeFacts | undefined): ValueFacts {
-  if (facts?.password === undefined) {
+  if (facts?.tag === undefined) {
     return VALUE_ROLES.has(role) ? { valueStatus: 'not-read' } : {}
   }
-  if (facts.password) {
-    return {
-      valueStatus: 'withheld',
-      ...(facts.holdsValue !== undefined ? { holdsValue: facts.holdsValue } : {}),
-    }
-  }
+  if (isButtonInput(facts)) return {}
   const read: ValueFacts = {}
   if (facts.selectedOptions !== undefined) {
     read.selectedOptions = facts.selectedOptions.map((option) => ({ ...option }))
@@ -339,13 +361,13 @@ function readOf(
   if (facts.multiple !== undefined) attributes.multiple = String(facts.multiple)
   if (valuetext !== undefined) attributes.valuetext = valuetext
   Object.assign(attributes, limitsOf(facts))
+  if (facts.modal === true) attributes.modal = 'true'
   if (Object.keys(attributes).length > 0) read.attributes = attributes
   return read
 }
 
 // Playwright's fields of a node as given, but its native ref, and its own text only where it is no
-// field's text: a field's value is in its read when the page read it, never in its text, since a
-// match by position cannot prove the field is no password field.
+// field's text: a field's value is in its read when the page read it, never in its text.
 function observedOf(
   node: SnapshotNode,
   facts: NodeFacts | undefined,
@@ -431,7 +453,8 @@ function allZero(box: FrameNode['box']): boolean {
 export interface SnapshotFrame {
   key: string
   nodes: FrameNode[]
-  // One native ref of the frame, which carries a page read into it.
+  // One native ref of the frame's own nodes, which carries a page read into it. A frame with none
+  // is read through the iframe's native ref its key ends with, unless its key names a place.
   ref?: string
 }
 
@@ -486,8 +509,13 @@ export function listFrameNodes(snapshot: unknown): SnapshotFrame[] {
 // The kept nodes in document order, with each one's native ref and its frame's key, index-aligned,
 // and the whole snapshot tree beside them. A dropped node's name and text fold into its nearest
 // kept ancestor, but text under a field folds nowhere and names nothing.
-// The page's facts, keyed as `listFrameNodes` keys a node, give values and flags; names, parents,
-// order and text never depend on them.
+// Each piece of folded text is also a text run, with the kept node it folds into as its owner and
+// the kept node it comes before; text with no kept ancestor is a run with no owner. A dropped
+// subtree in which nothing is kept is one run, and so are text children that follow one another,
+// so the runs a node owns, joined by one space, are its text.
+// The page's facts, keyed as `listFrameNodes` keys a node, give values and flags, and decide
+// whether a node's own text is a field's value: a native text-entry control is read as a field
+// whatever its role. Which nodes are kept, their parents and their order never depend on them.
 export function readSnapshotTree(
   snapshot: unknown,
   facts?: ReadonlyMap<string, NodeFacts>,
@@ -496,10 +524,25 @@ export function readSnapshotTree(
   nativeRefs: (string | undefined)[]
   frameKeys: string[]
   fullTree: ObservedNode[]
+  textRuns: ScreenTextRun[]
 } {
   const nodes: InterimNode[] = []
   const nativeRefs: (string | undefined)[] = []
   const frameKeys: string[] = []
+  const textRuns: ScreenTextRun[] = []
+
+  const emitRun = (raw: string | undefined, owner: number | undefined, before: number): void => {
+    const tidied = tidy(raw)
+    if (!tidied) return
+    textRuns.push(owner === undefined ? { text: tidied, before } : { text: tidied, owner, before })
+  }
+
+  // The runs from `start` on share one owner and one `before`, so they become one.
+  const joinRunsFrom = (start: number): void => {
+    if (textRuns.length - start < 2) return
+    const joined = textRuns.splice(start)
+    textRuns.push({ ...joined[0], text: joined.map((run) => run.text).join(' ') })
+  }
 
   const visitText = (
     raw: string | undefined,
@@ -509,10 +552,12 @@ export function readSnapshotTree(
     const tidied = tidy(raw)
     if (tidied) parent?.parts.push(tidied)
     if (kept !== undefined) appendText(nodes[kept], raw)
+    emitRun(raw, kept, nodes.length)
   }
 
   // Returns the node as the whole tree holds it; `withheld` says the parent's text is withheld,
-  // and `underField` that the nearest kept node above is a field.
+  // and `underField` that the nearest kept node above is a field, or that a native text-entry
+  // control is above it.
   const visit = (
     value: unknown,
     key: string,
@@ -537,30 +582,42 @@ export function readSnapshotTree(
 
     const record = facts?.get(key)
     const nodeFacts = record !== undefined && contradicts(value, role, record) ? undefined : record
-    const withholdText = nodeFacts?.password === true || FIELD_ROLES.has(role)
+    const nativeField = isNativeTextEntry(nodeFacts)
+    const withholdText = nativeField || FIELD_ROLES.has(role)
     const observed = observedOf(value, nodeFacts, withholdText)
 
     const interactive = INTERACTIVE_ROLES.has(role)
     const content = CONTENT_ROLES.has(role)
-    // A control's own text can be a field's value, a password's included: it is never text and
-    // folds into nothing. It still names an unnamed control whose role is named from content,
-    // such as an aria-hidden button; a field has such a role only when the page gives it one.
-    // The text of a dropped node under a field is the field's, as a string under it is.
+    // A control's own text can be a field's value: it is never text and folds into nothing. It
+    // still names an unnamed control whose role is named from content, such as an aria-hidden
+    // button. A field has another role only when the page gives it one; where the page read says
+    // the node is a native text-entry control, it is read as a field under any role: its own text
+    // names nothing and is no text, and so is everything under it. The text of a dropped node
+    // under a field is the field's, as a string under it is.
     const fieldText = underField && !interactive && !content
-    const ownText = interactive || fieldText ? undefined : text
+    const ownText = interactive || fieldText || nativeField ? undefined : text
     const namingText =
-      (interactive && !NAME_FROM_CONTENT_ROLES.has(role)) || fieldText ? undefined : text
+      (interactive && !NAME_FROM_CONTENT_ROLES.has(role)) || fieldText || nativeField
+        ? undefined
+        : text
     const line: Line = { role, parts: [] }
     const tidiedName = tidy(name)
     if (tidiedName) line.name = tidiedName
     const tidiedText = tidy(namingText)
     if (tidiedText) line.parts.push(tidiedText)
 
+    const dropped = !interactive && !content
+    const runsAt = textRuns.length
+    const nodesAt = nodes.length
     let index: number | undefined
-    if (!interactive && !content) {
+    if (dropped) {
       if (kept !== undefined) {
         appendText(nodes[kept], name)
         appendText(nodes[kept], ownText)
+      }
+      if (!underField) {
+        emitRun(name, kept, nodes.length)
+        emitRun(ownText, kept, nodes.length)
       }
     } else {
       const ref = stringField(value.ref)
@@ -573,6 +630,7 @@ export function readSnapshotTree(
         ...attributesOf(value, ref),
         ...(valuetext !== undefined ? { valuetext } : {}),
         ...(ref !== undefined ? limitsOf(nodeFacts) : {}),
+        ...(nodeFacts?.modal === true ? { modal: 'true' } : {}),
       }
       if (Object.keys(attributes).length > 0) node.attributes = attributes
       const state = stateOf(value, nodeFacts, ref)
@@ -583,7 +641,10 @@ export function readSnapshotTree(
       const bounds = ref === undefined ? undefined : boundsOf(value.box)
       if (bounds !== undefined) node.bounds = bounds
       if (ref === undefined) node.noRef = noRefReasonOf(value.box)
-      if (content) appendText(node, ownText)
+      if (content) {
+        appendText(node, ownText)
+        emitRun(ownText, nodes.length, nodes.length + 1)
+      }
       index = nodes.length
       nodes.push(node)
       nativeRefs.push(ref)
@@ -594,16 +655,29 @@ export function readSnapshotTree(
     const childKept = index ?? kept
     const childFrame =
       role === 'iframe' ? childFrameKey(frame, stringField(value.ref), key) : frame
-    const childUnderField = index === undefined ? underField : FIELD_ROLES.has(role)
+    const childUnderField =
+      nativeField || (index === undefined ? underField : FIELD_ROLES.has(role))
     if (Array.isArray(value.children)) {
       const children: (ObservedNode | string)[] = []
+      // The run the text children just before this child began, while no other node came between.
+      let textChildrenRun: number | undefined
       value.children.forEach((child: unknown, i) => {
         const at = `${key}.${String(i)}`
+        const childRunsAt = textRuns.length
         const kid = visit(child, at, line, childKept, childFrame, withholdText, childUnderField)
         if (kid !== undefined) children.push(kid)
+        const isNode = isSnapshotNode(child)
+        const textChild = typeof child === 'string' || (isNode && child.role.toLowerCase() === 'text')
+        if (!textChild) {
+          if (isNode) textChildrenRun = undefined
+        } else if (textRuns.length > childRunsAt) {
+          if (textChildrenRun === undefined) textChildrenRun = childRunsAt
+          else joinRunsFrom(textChildrenRun)
+        }
       })
       if (children.length > 0) observed.children = children
     }
+    if (dropped && nodes.length === nodesAt) joinRunsFrom(runsAt)
 
     const own = index === undefined ? undefined : nodes[index]
     if (own && !line.name && NAME_FROM_CONTENT_ROLES.has(role) && line.parts.length > 0) {
@@ -624,5 +698,5 @@ export function readSnapshotTree(
     const observed = visit(root, String(i), undefined, undefined, '', false, false)
     if (typeof observed === 'object') fullTree.push(observed)
   })
-  return { nodes, nativeRefs, frameKeys, fullTree }
+  return { nodes, nativeRefs, frameKeys, fullTree, textRuns }
 }

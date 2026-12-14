@@ -28,7 +28,7 @@ const MATCH = page(SAME_BOX + ZERO, `
     r.innerHTML = '<button data-testid="Shadow first">Shadow first</button><slot name="s"></slot><button data-testid="Shadow last">Shadow last</button>'
   </script>`)
 
-// The passwords are made up.
+// Every password and every value a field holds in this file is made up.
 const PASSWORDS = page('', `
   <label>Plain <input type="password" value="made-up-one"></label>
   <label>Shown <input type="text" autocomplete="current-password" value="made-up-two"></label>
@@ -66,6 +66,28 @@ const OVERLAY_AND_MOVE = page('', `
   <button data-testid="Real" style="${BUTTON};top:0">Real</button>
   <button id="mover" data-testid="Mover" style="${BUTTON};top:40px">Mover</button>
   <button data-testid="Stays" style="${BUTTON};top:80px">Stays</button>`)
+
+const srcdoc = (html: string): string => html.replaceAll('&', '&amp;').replaceAll('"', '&quot;')
+
+// A same-origin child frame into which the host page, once the frame's document has loaded,
+// appends a password input it made with its own document. The host keeps the field it made, as a
+// page's own code does: a script object nothing holds can be collected and made again in the
+// frame, as an instance of the frame's own classes.
+const MOVED_INTO_FRAME = page('', `
+  <iframe title="Moved" srcdoc="${srcdoc(page('', '<p>Inside</p>'))}"></iframe>
+  <script>
+    const made = []
+    document.querySelector('iframe').addEventListener('load', (event) => {
+      const inner = event.target.contentDocument
+      if (inner.querySelector('p') === null || inner.getElementById('pw') !== null) return
+      const field = document.createElement('input')
+      field.type = 'password'
+      field.id = 'pw'
+      field.setAttribute('aria-label', 'PIN')
+      made.push(field)
+      inner.body.appendChild(field)
+    })
+  </script>`)
 
 interface Listed {
   snapshot: unknown
@@ -120,6 +142,13 @@ async function readMain(tab: Page, { snapshot, nodes }: Listed): Promise<Read> {
   return { snapshot, nodes, records }
 }
 
+async function childFrameNodes(tab: Page): Promise<FrameNode[]> {
+  const { snapshot } = await takeSnapshot(tab, { boxes: true })
+  const [, child] = listFrameNodes(snapshot)
+  expect(child, 'the child frame in the listing').toBeDefined()
+  return child.nodes
+}
+
 // The snapshot's node at a first-pass key: its index in each list of children on the way down.
 function nameAt(snapshot: unknown, key: string): unknown {
   const [first, ...path] = key.split('.').map(Number)
@@ -139,9 +168,7 @@ function recordOf(read: Read, role: string, name: string): FrameRecord | null {
   return read.records[at]
 }
 
-const VALUE_KEYS = [
-  'value', 'selectedOptions', 'multiple', 'valuetext', 'password', 'holdsValue',
-] as const
+const VALUE_KEYS = ['value', 'selectedOptions', 'multiple', 'valuetext'] as const
 const FLAG_KEYS = [
   'ariaChecked', 'ariaPressed', 'ariaExpanded', 'ariaSelected',
   'checked', 'indeterminate', 'selected', 'open',
@@ -209,55 +236,43 @@ describe('the page read of one frame', () => {
 
     expect(pick(recordOf(read, 'textbox', 'Text field'), VALUE_KEYS)).toEqual({
       value: 'hello   world ',
-      password: false,
     })
     expect(pick(recordOf(read, 'textbox', 'Area field'), VALUE_KEYS)).toEqual({
       value: 'line one\nline   two',
-      password: false,
     })
     expect(pick(recordOf(read, 'combobox', 'Colour'), VALUE_KEYS)).toEqual({
       selectedOptions: [{ label: 'Blue', value: 'Blue' }],
       multiple: false,
-      password: false,
     })
     expect(pick(recordOf(read, 'listbox', 'Sizes'), VALUE_KEYS)).toEqual({
       selectedOptions: [{ label: 'S', value: 'S' }, { label: 'L', value: 'L' }],
       multiple: true,
-      password: false,
     })
     expect(pick(recordOf(read, 'textbox', 'Editable textbox'), VALUE_KEYS)).toEqual({
       value: 'typed text',
-      password: false,
     })
     expect(pick(recordOf(read, 'slider', 'Aria slider'), VALUE_KEYS)).toEqual({
       value: '3',
       valuetext: 'Medium',
-      password: false,
     })
   })
 
-  it("a password field's value never leaves the page: its record says only whether it holds one", async () => {
+  it("a password input's record holds its value, like any input's", async () => {
     const tab = await open(PASSWORDS)
 
     const read = await readMain(tab, await nodesOf(tab))
 
-    const withheld = { password: true, holdsValue: true }
-    expect(pick(recordOf(read, 'textbox', 'Plain'), VALUE_KEYS)).toEqual(withheld)
-    expect(pick(recordOf(read, 'textbox', 'Shown'), VALUE_KEYS)).toEqual(withheld)
-    expect(pick(recordOf(read, 'textbox', 'Signup'), VALUE_KEYS)).toEqual(withheld)
-    expect(pick(recordOf(read, 'textbox', 'Empty'), VALUE_KEYS)).toEqual({
-      password: true,
-      holdsValue: false,
+    expect(pick(recordOf(read, 'textbox', 'Plain'), VALUE_KEYS)).toEqual({ value: 'made-up-one' })
+    expect(pick(recordOf(read, 'textbox', 'Shown'), VALUE_KEYS)).toEqual({ value: 'made-up-two' })
+    expect(pick(recordOf(read, 'textbox', 'Signup'), VALUE_KEYS)).toEqual({
+      value: 'made-up-three',
     })
+    expect(pick(recordOf(read, 'textbox', 'Empty'), VALUE_KEYS)).toEqual({ value: '' })
     expect(recordOf(read, 'textbox', 'Signup')?.autocomplete).toEqual([
       'section-signup',
       'new-password',
     ])
-    expect(pick(recordOf(read, 'textbox', 'Login'), VALUE_KEYS)).toEqual({
-      value: 'ada',
-      password: false,
-    })
-    expect(JSON.stringify(read.records)).not.toContain('made-up')
+    expect(pick(recordOf(read, 'textbox', 'Login'), VALUE_KEYS)).toEqual({ value: 'ada' })
   })
 
   it('gives the flags as the page has them: native checkbox, ARIA attributes as written or null, an option and a summary of a details', async () => {
@@ -323,6 +338,25 @@ describe('the page read of one frame', () => {
 
     expect(recordOf(read, 'textbox', 'Text field')?.value).toBe('hello   world ')
     expect(await html()).toBe(before)
+  })
+
+  it('reads an input made in another document and moved into the frame as an input: its record holds its type and its value', async () => {
+    const tab = await open(MOVED_INTO_FRAME)
+    const inner = tab.frameLocator('iframe')
+    await inner.locator('#pw').fill('made-up-moved-pw')
+    const nodes = await childFrameNodes(tab)
+
+    const answer = await inner.locator('body').evaluate(readFrame, {
+      nodes: nodes.map((node) => ({ role: node.role, box: node.box ?? null })),
+    })
+
+    const fields = nodes.flatMap((node, i) => (node.role === 'textbox' ? [i] : []))
+    expect(fields).toHaveLength(1)
+    expect(pick(answer.records[fields[0]], ['tag', 'inputType', ...VALUE_KEYS])).toEqual({
+      tag: 'input',
+      inputType: 'password',
+      value: 'made-up-moved-pw',
+    })
   })
 })
 

@@ -42,9 +42,6 @@ export interface FrameRecord {
   valuenow: string | null
   valuemin: string | null
   valuemax: string | null
-  password: boolean
-  // A password field's value never leaves the page: only whether it holds one does.
-  holdsValue?: boolean
   value?: string
   selectedOptions?: ReadOption[]
   multiple?: boolean
@@ -60,6 +57,8 @@ export interface FrameRecord {
   // An input or a textarea whose display computes inline: Playwright prints no space after its
   // value.
   inline?: boolean
+  // A native modal dialog, or a shown dialog or alertdialog with aria-modal="true"; only when true.
+  modal?: boolean
 }
 
 interface FrameRead {
@@ -127,11 +126,18 @@ export function readFrame(...args: [ReadFramePayload] | [unknown, ReadFramePaylo
     return TAGS[role].includes(el.tagName.toUpperCase())
   }
 
+  // An input is told by its namespace and its local name: one made in another document and moved
+  // into this one is no instance of this frame's classes.
+  const isInput = (el: Element): el is HTMLInputElement =>
+    el.namespaceURI === 'http://www.w3.org/1999/xhtml' && el.localName === 'input'
+  const isSlot = (el: Element): el is HTMLSlotElement =>
+    el.namespaceURI === 'http://www.w3.org/1999/xhtml' && el.localName === 'slot'
+
   // A field built from another element shows its value as its text, and rendered text never
   // holds an input's value. A native field and editable content are read as such.
   const customField = (el: Element): boolean => {
     const role = (el.getAttribute('role') ?? '').trim().split(/\s+/)[0]
-    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) return false
+    if (isInput(el) || el instanceof HTMLTextAreaElement) return false
     if (el instanceof HTMLSelectElement) return false
     if (el instanceof HTMLElement && el.isContentEditable) return false
     if (role === 'combobox' || role === 'textbox' || role === 'searchbox') return true
@@ -149,15 +155,14 @@ export function readFrame(...args: [ReadFramePayload] | [unknown, ReadFramePaylo
     const disabled = ('disabled' in el && el.disabled === true)
       || el.hasAttribute('disabled')
       || attr('aria-disabled') === 'true'
-    const input = el instanceof HTMLInputElement ? el : null
+    const input = isInput(el) ? el : null
     const inputType = input ? input.type : null
     const isRange = inputType === 'range'
     const isNumber = inputType === 'number'
+    // A progress bar with no value attribute is indeterminate and has no value.
+    const progress = el instanceof HTMLProgressElement ? el : null
+    const progressValue = progress?.hasAttribute('value') ? String(progress.value) : null
     const autocomplete = (attr('autocomplete') ?? '').split(/\s+/).filter(Boolean)
-    const tokens = autocomplete.map((token) => token.toLowerCase())
-    const password = inputType === 'password'
-      || tokens.includes('current-password')
-      || tokens.includes('new-password')
 
     let value: string | undefined
     let selectedOptions: ReadOption[] | undefined
@@ -177,6 +182,8 @@ export function readFrame(...args: [ReadFramePayload] | [unknown, ReadFramePaylo
       value = el.innerText
     } else if (attr('aria-valuenow') !== null) {
       value = attr('aria-valuenow') ?? undefined
+    } else if (progressValue !== null) {
+      value = progressValue
     } else if (customField(el)) {
       value = el instanceof HTMLElement ? el.innerText : el.textContent ?? ''
     }
@@ -193,27 +200,24 @@ export function readFrame(...args: [ReadFramePayload] | [unknown, ReadFramePaylo
       placeholder: attr('placeholder'),
       title: attr('title'),
       valuenow: attr('aria-valuenow')
-        ?? (input && !password && (isRange || isNumber) ? String(input.value) : null),
+        ?? (input && (isRange || isNumber) ? String(input.value) : null)
+        ?? progressValue,
       valuemin: attr('aria-valuemin')
-        ?? (input && isRange ? input.min || '0' : input && isNumber ? input.min || null : null),
+        ?? (input && isRange ? input.min || '0' : input && isNumber ? input.min || null : null)
+        ?? (progress ? '0' : null),
       valuemax: attr('aria-valuemax')
-        ?? (input && isRange ? input.max || '100' : input && isNumber ? input.max || null : null),
-      password,
+        ?? (input && isRange ? input.max || '100' : input && isNumber ? input.max || null : null)
+        ?? (progress ? String(progress.max) : null),
       ariaChecked: attr('aria-checked'),
       ariaPressed: attr('aria-pressed'),
       ariaExpanded: attr('aria-expanded'),
       ariaSelected: attr('aria-selected'),
     }
-    if (password) {
-      record.holdsValue = (value !== undefined && value.length > 0)
-        || (selectedOptions !== undefined && selectedOptions.length > 0)
-    } else {
-      if (value !== undefined) record.value = value
-      if (selectedOptions !== undefined) record.selectedOptions = selectedOptions
-      if (multiple !== undefined) record.multiple = multiple
-      const valuetext = attr('aria-valuetext')
-      if (valuetext !== null) record.valuetext = valuetext
-    }
+    if (value !== undefined) record.value = value
+    if (selectedOptions !== undefined) record.selectedOptions = selectedOptions
+    if (multiple !== undefined) record.multiple = multiple
+    const valuetext = attr('aria-valuetext')
+    if (valuetext !== null) record.valuetext = valuetext
     if (input && (input.type === 'checkbox' || input.type === 'radio')) {
       record.checked = input.checked
       record.indeterminate = input.indeterminate
@@ -230,6 +234,26 @@ export function readFrame(...args: [ReadFramePayload] | [unknown, ReadFramePaylo
       && Array.from(parent.children).find((child) => child.tagName === 'SUMMARY') === el
     ) {
       record.open = parent.open
+    }
+    // The two shapes the check before each action counts as an open modal dialog. Shown is that
+    // check's rule, not the record's own `visible`.
+    let nativeModal = false
+    try {
+      nativeModal = el.matches('dialog:modal')
+    } catch {
+      // A browser that does not know the selector has no native modal to report.
+    }
+    const explicitRole = attr('role')?.trim().split(/\s+/)[0]
+    const role = explicitRole || (el.localName === 'dialog' ? 'dialog' : '')
+    const shown = (): boolean => el.checkVisibility()
+      && style.visibility === 'visible'
+      && r.width > 0
+      && r.height > 0
+    if (
+      nativeModal
+      || (attr('aria-modal') === 'true' && (role === 'dialog' || role === 'alertdialog') && shown())
+    ) {
+      record.modal = true
     }
     return record
   }
@@ -259,9 +283,13 @@ export function readFrame(...args: [ReadFramePayload] | [unknown, ReadFramePaylo
         if (target) owned.push(target)
       }
     }
-    const assigned = el instanceof HTMLSlotElement ? el.assignedNodes() : []
+    // Nothing here is told by a class of this frame: an element made in another document is no
+    // instance of them, and neither is a slot the walk first reaches through one.
+    const assigned = isSlot(el) ? el.assignedNodes() : []
     if (assigned.length > 0) {
-      for (const child of assigned) if (child instanceof Element) visit(child)
+      for (const child of assigned) {
+        if (child.nodeType === Node.ELEMENT_NODE) visit(child as Element)
+      }
     } else {
       for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
         if (!child.assignedSlot) visit(child)

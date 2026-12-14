@@ -19,6 +19,8 @@ import {
   type ScreenState,
   type ScreenStateMetadata,
   type ScreenStateMetadataBase,
+  type ScreenTab,
+  type ScreenTextRun,
   type ScrollContext,
   type SelectedOption,
   type ValueStatus,
@@ -70,6 +72,10 @@ export interface BuildScreenStateInput {
   /** Caller-supplied — keeps the builder pure and deterministic. */
   timestamp: number
   url?: string
+  // The page's text runs, in document order; only the web adapter has them.
+  textRuns?: ScreenTextRun[]
+  // The session's tabs in order; only the web adapter has them.
+  tabs?: ScreenTab[]
 }
 
 // `index` is the live node's place in the input array, private to execute-time resolution.
@@ -231,56 +237,309 @@ export function buildScreenState(input: BuildScreenStateInput): BuildScreenState
 
   const state: ScreenState = {
     platform: input.platform,
-    tree: renderScreenTree(elements, metadata),
+    tree: '',
     elements,
     refMap,
     timestamp: input.timestamp,
     metadata,
     ...(input.url !== undefined ? { url: input.url } : {}),
+    ...(input.textRuns !== undefined ? { textRuns: input.textRuns } : {}),
+    ...(input.tabs !== undefined ? { tabs: input.tabs } : {}),
   }
+  state.tree = renderStateTree(state)
 
   return { state, binding }
 }
 
 const LINE_BREAKS = /\s*[\r\n\u2028\u2029]+\s*/g
-const ROW_TEXT_CAP = 120
-
-function renderedRowText(element: ElementInfo): string | undefined {
-  if (!ROW_CONTAINER_ROLES.includes(element.role)) return undefined
-  const oneLine = element.text?.replace(LINE_BREAKS, ' ')
-  if (!oneLine) return undefined
-  const chars = Array.from(oneLine)
-  return chars.length > ROW_TEXT_CAP ? `${chars.slice(0, ROW_TEXT_CAP).join('')}…` : oneLine
+function isRowContainer(element: ElementInfo): boolean {
+  return ROW_CONTAINER_ROLES.includes(element.role)
 }
 
-// Row text is a JSON string, so app text with a quote or backslash cannot forge a ref or line.
+function oneLineText(element: ElementInfo): string | undefined {
+  return element.text?.replace(LINE_BREAKS, ' ') || undefined
+}
+
+function renderedRowText(element: ElementInfo): string | undefined {
+  return isRowContainer(element) ? oneLineText(element) : undefined
+}
+
+const tidy = (text: string): string => text.replace(/\s+/g, ' ').trim()
+
+// A row container and an element with no child elements keep their text on their line; any other
+// element prints the runs it owns as lines of their own, unless its text only repeats its name.
+function keepsTextOnItsLine(element: ElementInfo): boolean {
+  return isRowContainer(element) || (element.hierarchy?.childIndices?.length ?? 0) === 0
+}
+
+// The element's whole text is compared, never one run, so runs that together differ all print.
+function repeatsName(element: ElementInfo): boolean {
+  const text = oneLineText(element)
+  return text !== undefined && tidy(text) === tidy(element.name)
+}
+
+// A text that only repeats the name prints neither on the line nor as lines of its runs. With no
+// run of its own on the state an element prints its text on its line, so a state built without
+// runs loses none.
+function webLineText(element: ElementInfo, ownsRuns: boolean): string | undefined {
+  const text = oneLineText(element)
+  if (text === undefined || repeatsName(element)) return undefined
+  return keepsTextOnItsLine(element) || !ownsRuns ? text : undefined
+}
+
+function treeHeader(elements: readonly ElementInfo[], metadata: ScreenStateMetadata): string {
+  return `[Viewport: ${metadata.viewportWidth}x${metadata.viewportHeight}] [${elements.length} elements]`
+}
+
+// The head both grammars write: role, name, ref tag and box.
+function lineHead(element: ElementInfo, depth: number): string {
+  let line = `${'  '.repeat(depth)}- ${element.role}`
+  if (element.name) line += ` "${element.name.replace(LINE_BREAKS, ' ')}"`
+  if (element.ref !== undefined) line += ` [ref=${element.ref}]`
+  if (element.bounds) {
+    const b = element.bounds
+    line += ` @(${b.x},${b.y} ${b.width}x${b.height})`
+  }
+  return line
+}
+
+function lineMarks(element: ElementInfo): string {
+  let marks = ''
+  if (!element.state.enabled) marks += ' [disabled]'
+  if (element.state.visible === false) marks += ' [offscreen]'
+  if (element.state.checked === true && isToggleElement(element)) marks += ' [checked]'
+  if (element.state.selected === true) marks += ' [selected]'
+  if (element.state.editable === true) marks += ' [editable]'
+  return marks
+}
+
+const NO_REF_MARKS: Readonly<Record<NoRefReason, string>> = {
+  'zero-size': ' [no ref: zero size]',
+  'no-pointer-input': ' [no ref: no pointer input]',
+  unknown: ' [no ref]',
+}
+
+function invalidMark(invalid: string | undefined): string {
+  switch (invalid) {
+    case 'true':
+      return ' [invalid]'
+    case 'grammar':
+      return ' [invalid=grammar]'
+    case 'spelling':
+      return ' [invalid=spelling]'
+    default:
+      return ''
+  }
+}
+
+const BARE_NUMBER = /^-?\d+(\.\d+)?$/
+
+// A flag prints either way only where it was read: a flag that is absent prints nothing, and a
+// mixed marker prints in its flag's place. The order is fixed; the marks whose fact had no mark
+// before come after `[editable]`.
+function webLineMarks(element: ElementInfo): string {
+  const { state, attributes } = element
+  let marks = ''
+  if (!state.enabled) marks += ' [disabled]'
+  if (state.visible === false) marks += ' [offscreen]'
+  if (state.checkedMixed === true) marks += ' [checked=mixed]'
+  else if (state.checked !== undefined) marks += state.checked ? ' [checked]' : ' [unchecked]'
+  if (state.selected !== undefined) marks += state.selected ? ' [selected]' : ' [unselected]'
+  if (state.editable === true) marks += ' [editable]'
+  // A state read back from a store can carry a reason the type does not name.
+  if (element.ref === undefined) {
+    marks += NO_REF_MARKS[element.noRef ?? 'unknown'] ?? NO_REF_MARKS.unknown
+  }
+  if (state.expanded !== undefined) marks += state.expanded ? ' [expanded]' : ' [collapsed]'
+  if (state.pressedMixed === true) marks += ' [pressed=mixed]'
+  else if (state.pressed !== undefined) marks += state.pressed ? ' [pressed]' : ' [unpressed]'
+  if (state.focused) marks += ' [focused]'
+  marks += invalidMark(attributes.invalid)
+  const level = attributes.level
+  if (level !== undefined && BARE_NUMBER.test(level)) marks += ` [level=${level}]`
+  if (attributes.modal === 'true') marks += ' [modal]'
+  return marks
+}
+
+type Quote = (text: string) => string
+
+// Every string a tree prints as JSON goes through one quoter, which records the plain string.
+function recordingQuoter(toJson: Quote): { quote: Quote; printed: string[] } {
+  const printed: string[] = []
+  return {
+    printed,
+    quote: (text) => {
+      printed.push(text)
+      return toJson(text)
+    },
+  }
+}
+
+// Page text is a JSON string, so app text with a quote, a backslash or a line break cannot forge a
+// ref or a line. JSON leaves the other line terminators raw, so they are escaped too.
+const webJson: Quote = (text) =>
+  JSON.stringify(text).replace(/[\u0085\u2028\u2029]/g, (c) =>
+    `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  )
+
+function webPlaceholder(element: ElementInfo): string | undefined {
+  const placeholder = element.attributes.placeholder ?? element.labels.placeholder
+  if (placeholder === undefined || tidy(placeholder) === tidy(element.name)) return undefined
+  return placeholder
+}
+
+function chosenOptions(options: readonly SelectedOption[], quote: Quote): string {
+  if (options.length === 0) return 'no option chosen'
+  return options
+    .map(({ label, value }) =>
+      value === label ? quote(label) : `${quote(label)} (option value ${quote(value)})`,
+    )
+    .join(', ')
+}
+
+// The words outside quotes are agent-qa's; whatever the page wrote is a JSON string, and a value is
+// never collapsed or cut.
+function valueForm(element: ElementInfo, quote: Quote): string | undefined {
+  if (element.valueStatus === 'withheld') {
+    if (element.holdsValue === undefined) return 'withheld'
+    return element.holdsValue ? 'withheld, holds a value' : 'withheld, empty'
+  }
+  if (element.valueStatus === 'not-read') return 'not read'
+  if (element.selectedOptions !== undefined) return chosenOptions(element.selectedOptions, quote)
+  if (element.value !== undefined) return quote(element.value)
+  const valuenow = element.attributes.valuenow
+  return valuenow !== undefined ? quote(valuenow) : undefined
+}
+
+// A limit the page wrote prints bare only as a plain number, so it cannot write a mark.
+const limitForm = (limit: string, quote: Quote): string =>
+  BARE_NUMBER.test(limit) ? limit : quote(limit)
+
+function webLineFacts(element: ElementInfo, quote: Quote): string {
+  const { attributes } = element
+  let facts = ''
+  if (attributes.url !== undefined) facts += ` url: ${quote(attributes.url)}`
+  const placeholder = webPlaceholder(element)
+  if (placeholder !== undefined) facts += ` placeholder: ${quote(placeholder)}`
+  const value = valueForm(element, quote)
+  if (value !== undefined) facts += ` value: ${value}`
+  if (attributes.valuetext !== undefined) facts += ` valuetext: ${quote(attributes.valuetext)}`
+  if (attributes.valuemin !== undefined) facts += ` min: ${limitForm(attributes.valuemin, quote)}`
+  if (attributes.valuemax !== undefined) facts += ` max: ${limitForm(attributes.valuemax, quote)}`
+  return facts
+}
+
+// The grammar Android and iOS read: the header, then one line per element at its depth.
 export function renderScreenTree(
   elements: ElementInfo[],
   metadata: ScreenStateMetadata,
 ): string {
+  return renderSharedTree(elements, metadata, JSON.stringify)
+}
+
+function renderSharedTree(
+  elements: ElementInfo[],
+  metadata: ScreenStateMetadata,
+  quote: Quote,
+): string {
   const structure = structureOf(elements)
-  const header = `[Viewport: ${metadata.viewportWidth}x${metadata.viewportHeight}] [${elements.length} elements]`
-
-  const lines = elements.map(element => {
-    const indent = '  '.repeat(structure.ancestorsOf(element).length)
-    let line = `${indent}- ${element.role}`
-    if (element.name) line += ` "${element.name.replace(LINE_BREAKS, ' ')}"`
-    if (element.ref !== undefined) line += ` [ref=${element.ref}]`
-    if (element.bounds) {
-      const b = element.bounds
-      line += ` @(${b.x},${b.y} ${b.width}x${b.height})`
-    }
-    if (!element.state.enabled) line += ' [disabled]'
-    if (element.state.visible === false) line += ' [offscreen]'
-    if (element.state.checked === true && isToggleElement(element)) line += ' [checked]'
-    if (element.state.selected === true) line += ' [selected]'
-    if (element.state.editable === true) line += ' [editable]'
+  const lines = elements.map((element) => {
     const rowText = renderedRowText(element)
-    if (rowText !== undefined) line += ` text: ${JSON.stringify(rowText)}`
-    return line
+    return (
+      lineHead(element, structure.ancestorsOf(element).length) +
+      lineMarks(element) +
+      (rowText !== undefined ? ` text: ${quote(rowText)}` : '')
+    )
   })
+  return [treeHeader(elements, metadata), ...lines].join('\n')
+}
 
-  return [header, ...lines].join('\n')
+interface TextLine {
+  text: string
+  depth: number
+}
+
+// The web grammar adds the page's text. A run under no kept element prints on its own line with no
+// indent, and a run whose owner prints its runs one level deeper than the owner; each goes before
+// the line of the element it comes before, or after the last line. A text line is no element and is
+// not counted in the header.
+function renderWebTree(state: ScreenState, quote: Quote): string {
+  const { elements } = state
+  const structure = structureOf(elements)
+  const depthOf = (element: ElementInfo): number => structure.ancestorsOf(element).length
+  const runs = state.textRuns ?? []
+  const ownerOf = (owner: number | undefined): ElementInfo | undefined =>
+    owner === undefined ? undefined : elements[owner]
+
+  const owning = new Set<ElementInfo>()
+  for (const run of runs) {
+    const owner = ownerOf(run.owner)
+    if (owner !== undefined) owning.add(owner)
+  }
+
+  const textBefore: TextLine[][] = elements.map(() => [])
+  const trailing: TextLine[] = []
+  for (const run of runs) {
+    const owner = ownerOf(run.owner)
+    if (owner !== undefined && (keepsTextOnItsLine(owner) || repeatsName(owner))) continue
+    const line = { text: run.text, depth: owner === undefined ? 0 : depthOf(owner) + 1 }
+    const at = Number.isInteger(run.before) && run.before >= 0 ? textBefore[run.before] : undefined
+    if (at !== undefined) at.push(line)
+    else trailing.push(line)
+  }
+
+  const textLine = ({ text, depth }: TextLine): string =>
+    `${'  '.repeat(depth)}- text ${quote(text)}`
+  const lines = elements.flatMap((element, i) => {
+    const before = textBefore[i].map(textLine)
+    const text = webLineText(element, owning.has(element))
+    const line =
+      lineHead(element, depthOf(element)) +
+      webLineMarks(element) +
+      webLineFacts(element, quote) +
+      (text !== undefined ? ` text: ${quote(text)}` : '')
+    return [...before, line]
+  })
+  return [
+    treeHeader(elements, state.metadata),
+    ...lines,
+    ...trailing.map(textLine),
+    ...tabLines(state.tabs, quote),
+  ].join('\n')
+}
+
+// The tab list is the last block. In an entry agent-qa's words come first and the page's title and
+// address last, so nothing a page wrote can be read as an index or the acting mark.
+function tabLines(tabs: readonly ScreenTab[] | undefined, quote: Quote): string[] {
+  if (tabs === undefined) return []
+  return [
+    'Tabs:',
+    ...tabs.map(({ index, title, url, acting }) => {
+      const mark = acting ? ' [acting]' : ''
+      const titleForm = title === undefined ? 'title not read' : quote(title)
+      return `  ${index}.${mark} ${titleForm} ${quote(url)}`
+    }),
+  ]
+}
+
+// The one place a state's grammar is chosen, by its platform alone.
+function renderState(state: ScreenState): { tree: string; printed: string[] } {
+  if (state.platform === 'web') {
+    const { quote, printed } = recordingQuoter(webJson)
+    return { tree: renderWebTree(state, quote), printed }
+  }
+  const { quote, printed } = recordingQuoter(JSON.stringify)
+  return { tree: renderSharedTree(state.elements, state.metadata, quote), printed }
+}
+
+export function renderStateTree(state: ScreenState): string {
+  return renderState(state).tree
+}
+
+// The plain form of every string the state's tree prints as a JSON string, in print order. Names
+// print raw and agent-qa's own words bare, so neither is here.
+export function plainTreeStrings(state: ScreenState): string[] {
+  return renderState(state).printed
 }
 
 // Builds fresh metadata and a new ScreenState; the input is never mutated.

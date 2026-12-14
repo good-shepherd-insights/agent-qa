@@ -7,12 +7,12 @@ import {
   type ScreenState,
   type ServedPromptTurn,
 } from '@vostride/agent-qa-schema'
+import { plainTreeStrings } from '@vostride/agent-qa-ctrl'
 import { wrapAppObservedData } from '@vostride/agent-qa-safety'
 import type { ModelMessage, SystemModelMessage } from 'ai'
 import type { Action } from '@vostride/agent-qa-schema'
 import type {
   StepContext,
-  AssertionInput,
   ExtractorInput,
   VerifierAuthorContext,
   RerunFreshStart,
@@ -106,11 +106,27 @@ function stepLifecycleRules(): string {
 
 export const STATED_TARGET_PARAGRAPH = `   STATED TARGET: Every element action (click, tap, fill, select, hover, …) carries both \`ref\` and \`target\`. \`ref\` is the element's handle from the latest observation. \`target\` states the element you mean: its \`role\` and \`name\` as the observation shows them, plus \`row\`, words from its row's \` text: "…"\`, whenever the same label appears more than once on the screen. Example: three "Edit label" buttons, one per address; to edit the Elm Street address, state \`{ role: "button", name: "Edit label", row: "7 Elm Street" }\`. Before anything is sent, the system compares the two: a ref that is clearly a different element (another kind of control, an unrelated name, a different number, another row) is refused as target-mismatch and nothing happens, so re-observe and use the ref of the element you mean. With no confident ref, send \`target\` alone and the system grounds it against the current screen. NEVER send neither: an element action with no \`ref\` and no \`target\` cannot be grounded and is rejected. \`target\` never holds a position or index; to act on "the second" of identical controls, use that control's ref. Unlike elementDescription (pure logging), \`target\` is checked. After a grounding error or a target-mismatch, do NOT retry the identical call.`
 
+export const WEB_STATED_TARGET_PARAGRAPH = STATED_TARGET_PARAGRAPH.replace(
+  'plus `row`, words from its row\'s ` text: "…"`, whenever',
+  'plus `row`, words from the ` text: "…"` on the line of its list item, table row, card or tree item, whenever',
+)
+
+export const WEB_TREE_LEGEND = `Reading the screen state:
+- One line is one element: its role, its name in double quotes, its ref and its box. A line that starts with \`- text\` is text on the page, not a control: it has no ref and is never a target.
+- Words in square brackets after the box are facts agent-qa read from the page. [checked] or [unchecked], [selected] or [unselected], [expanded] or [collapsed], and [pressed] or [unpressed] state a flag either way; [checked=mixed] and [pressed=mixed] mean partly on. When a line shows neither word of a pair, that state was not read: it is unknown, not off.
+- [no ref: zero size] and [no ref: no pointer input] say why an element has no ref; a bare [no ref] means the reason is not known. [focused] is the element that has focus, [invalid] a field the page marks invalid ([invalid=grammar] and [invalid=spelling] name the kind), [level=N] a heading's level, and [modal] a dialog that blocks the rest of the page: a field outside it is refused until the dialog closes.
+- \`value:\` says what a field holds. A quoted value is what was read, and \`""\` is an empty field. \`value: not read\` means the value could not be read, which is not the same as empty. A select shows the label of each chosen option; \`(option value "…")\` after a label is that option's value attribute, shown only where it differs from the label, and \`value: no option chosen\` means none is chosen. \`valuetext:\`, \`min:\` and \`max:\` belong to a slider, a number field or a progress bar.
+- \`url:\` is a link's address, \`placeholder:\` a field's hint, and \`text:\` the text inside the element. The \`text:\` on the line of a list item, table row, card or tree item is that row's text.
+- Page text and values are written as JSON strings: inside the quotes, \`\\"\` is a quote mark and \`\\n\` a line break that the page itself holds. Text that inline markup splits, such as emphasis, code or a superscript, prints with a space at each split.
+- The \`Tabs:\` block after the last element lists the browser's tabs, one per line: its index, its title and its address. The index counts from 0 and is the number the tab tool takes. [acting] marks the tab your actions go to. \`title not read\` stands where a tab's title could not be read.`
+
+export const WEB_SCREEN_MARKS_SENTENCE = `On a web screen, words in square brackets such as [checked] or [unchecked] are facts read from the page and a missing pair means that state was not read, \`value: not read\` means a field's value could not be read, a line that starts with \`- text\` is text on the page, and page text and values are written as JSON strings.`
+
 function elementTargetingRules(platform?: PromptPlatform): string {
   if (platform === 'web') {
     return `9. An element printed without a [ref=eN] tag cannot be acted on directly: the page gives it no size or takes no pointer input on it. Never invent a ref for it. Act on a parent or sibling that has a ref, such as the visible label or box that stands for a hidden native control. If no element with a ref can do what the step asks, set stepFailed with failureKind "infeasible".
 10. NEVER hallucinate a ref. A ref is a typed current-screen element handle from the observation, never a CSS selector, XPath, label, or guessed description. If an element appears in the observation without [ref=eN] (e.g. \`- menuitemradio "Chinese"\` with no ref), do NOT guess a ref number. Interact with a nearby ref'd element instead. If a tool offers elementDescription, use it only as optional disambiguation; it never replaces the ref. Common no-ref cases: dropdown options, shadow DOM content, canvas elements, dynamically inserted items.
-${STATED_TARGET_PARAGRAPH}
+${WEB_STATED_TARGET_PARAGRAPH}
 11. RECOVERY RECIPE — when you need to interact with an element that has NO [ref=eN]:
    Step 1: If the target has a ref but is off-screen, use scroll to bring it into view. Off-screen elements still have refs
    Step 2: If no target ref exists, find a parent or sibling element that DOES have a [ref=eN] → interact with that ref instead
@@ -460,6 +476,7 @@ function appendPromptNote(parts: string[], promptNote?: string): void {
 
 export function buildSystemPrompt(platform?: PromptPlatform): string {
   const rulesBlock = buildRules(platform)
+  const legendBlock = platform === 'web' ? `\n${WEB_TREE_LEGEND}\n` : ''
 
   return `You are the agent-qa test automation agent. Your job is to determine the correct action to execute for a given test step based on the current screen state.
 
@@ -467,7 +484,7 @@ Available action types:
 ${defaultRegistry.generateDocs(platform)}
 
 ${rulesBlock}
-
+${legendBlock}
 Call the tool matching the action you want to execute. Include reasoning, confidence, stepComplete, and stepFailed in the tool call.`
 }
 
@@ -786,6 +803,13 @@ Requested conditions:
 - Tag each condition's needs: visual when only a picture can settle it (a colour, a layout, an image's content); persistence for a saved or kept value; limit-max or limit-min for a control at its maximum or minimum, with that control's ref; file for a saved file, with the expected file name, whether its content must match exactly or contain whole lines, and the expected text read from the step or the screen; otherwise none.
 - List every dialog still open on the final screen and account for it: bears-on-condition when it shows a condition is not done, such as an unsaved-changes or confirmation dialog; requested when it is the state the step asks to open or see, such as the product dialog a step opens; unrelated when it is neither, such as a cookie banner.
 
+Reading a web screen state:
+- A line that starts with \`- text\` is text on the page, not a control.
+- Words in square brackets are facts read from the page: [checked] or [unchecked], [selected] or [unselected], [expanded] or [collapsed], [pressed] or [unpressed]; [checked=mixed] and [pressed=mixed] mean partly on. When a line shows neither word of a pair, that state was not read: it is evidence of nothing.
+- \`value: not read\` shows nothing about the field. A select's \`value:\` is the label of each chosen option; \`(option value "…")\` after a label is that option's value attribute, which the page does not show.
+- Page text and values are written as JSON strings, so a quote mark inside one prints as \`\\"\` and a line break as \`\\n\`. A citation may quote them as printed or as the page shows them. Quote from one string at a time: a plain quote that runs from one quoted string into the next, on the same line or the line after it, is not found. Text that inline markup splits, such as emphasis, code or a superscript, prints with a space at each split: quote that text as printed.
+- The \`Tabs:\` block lists the browser's tabs by index from 0, title and address; [acting] marks the tab the step acts in.
+
 Return a JSON object with:
 - conditions: every condition the step requests, each with quote (the exact step words it covers), verdict (met, not-met, unverified or inconclusive), needs (none, visual, persistence, limit-max, limit-min or file), controlRef (the control's ref for limit-max or limit-min, otherwise empty), file (the expected file name, match none, exact or lines, and the expected text; empty for other conditions), citations (each a source, one of start-screen, final-screen, action, read, carried or screenshot, and a quote copied exactly from that part) and reasoning
 - dialogs: every dialog still open on the final screen, with its name, its account (bears-on-condition, requested or unrelated) and reasoning
@@ -818,7 +842,20 @@ function verifierActionLine(action: Action, beforeState: ScreenState): string {
   return actionDesc
 }
 
-// Rendered with the prompt's own helpers, so a quote copied from the request is found here.
+// The citation search collapses every run of whitespace, so a line break alone would let a quote run
+// from one part into the next. The unit separator is no whitespace to it, and no quote holds it.
+const SOURCE_PART_SEPARATOR = '\n\u001f\n'
+
+// A screen's text as the prompt shows it, then the plain form of each string its tree prints as JSON,
+// each part kept apart from the next by the separator.
+function screenSource(state: ScreenState, ...shown: string[]): string {
+  return [truncateScreenState(state), ...shown, ...plainTreeStrings(state)]
+    .filter((part) => part.length > 0)
+    .join(SOURCE_PART_SEPARATOR)
+}
+
+// Rendered with the prompt's own helpers, so a quote copied from the request is found here, and each
+// screen also holds its page text and values as the page shows them, so a plain quote is found too.
 export function buildVerifierCitationSources(
   beforeState: ScreenState,
   afterState: ScreenState,
@@ -828,10 +865,9 @@ export function buildVerifierCitationSources(
 ): CitationSources {
   if (record !== undefined) {
     const rendered = renderCitationRecord(record)
-    const limits = renderControlLimits(afterState.elements)
     return {
-      'start-screen': truncateScreenState(record.startScreen),
-      'final-screen': [truncateScreenState(afterState), limits].filter((part) => part.length > 0).join('\n'),
+      'start-screen': screenSource(record.startScreen),
+      'final-screen': screenSource(afterState, renderControlLimits(afterState.elements)),
       action: [rendered.actions, rendered.operationEvidence].filter((part) => part.length > 0).join('\n'),
       read: rendered.reads,
       carried: rendered.carried,
@@ -841,8 +877,8 @@ export function buildVerifierCitationSources(
   const actionPart = [`Action taken: ${verifierActionLine(action, beforeState)}`]
   if (evidence.length > 0) actionPart.push(evidence)
   return {
-    'start-screen': truncateScreenState(beforeState),
-    'final-screen': truncateScreenState(afterState),
+    'start-screen': screenSource(beforeState),
+    'final-screen': screenSource(afterState),
     action: actionPart.join('\n'),
     read: '',
     carried: '',
@@ -951,31 +987,6 @@ export function buildVerificationPrompt(
   return parts.join('\n')
 }
 
-export function buildAssertionPrompt(
-  assertion: AssertionInput,
-  screenState: ScreenState,
-): string {
-  const parts: string[] = []
-
-  parts.push('You are verifying a test assertion against the current screen state.')
-  parts.push('')
-  parts.push(`Assertion: "${assertion.value}"`)
-  if (assertion.expected) {
-    parts.push(`Expected: "${assertion.expected}"`)
-  }
-  parts.push('')
-  parts.push('Current screen state:')
-  parts.push(truncateScreenState(screenState))
-  parts.push('')
-  parts.push('Evaluate whether the assertion is satisfied based on what you see on screen.')
-  parts.push('Return a JSON object with:')
-  parts.push('- passed (boolean): whether the assertion holds true')
-  parts.push('- reasoning (string): explanation of your judgment')
-  parts.push('- evidence (string): specific text or elements from the screen that support your judgment')
-
-  return parts.join('\n')
-}
-
 export function buildExtractionPrompt(
   input: ExtractorInput,
   screenState: ScreenState,
@@ -999,6 +1010,10 @@ export function buildExtractionPrompt(
   parts.push('')
   parts.push('Current screen state:')
   parts.push(truncateScreenState(screenState))
+  if (screenState.platform === 'web') {
+    parts.push('')
+    parts.push(WEB_SCREEN_MARKS_SENTENCE)
+  }
   parts.push('')
   parts.push('Return a JSON object with:')
   parts.push('- value (string): the extracted value')

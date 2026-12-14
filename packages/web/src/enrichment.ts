@@ -1,8 +1,10 @@
 // The page read: one evaluate per frame, which finds each snapshot node's element by order, box and
-// role and reads what the tree leaves out. A kept node with a native ref and no box that the
-// frame's read left without an element, one that has nothing located inside it or one the walk
-// could not place through a located descendant, costs one more call: a lookup by its own ref. What
-// comes back is narrowed field by field.
+// role and reads what the tree leaves out. A child frame is read through one of its own native
+// refs or, where none of its nodes has one, through its iframe's; a frame no ref reaches is not
+// read. A kept node with a native ref and no box that the frame's read left without an element,
+// one that has nothing located inside it or one the walk could not place through a located
+// descendant, costs one more call: a lookup by its own ref. What comes back is narrowed field by
+// field.
 
 import type { Page } from 'playwright-core'
 import type { ElementLabels, SelectedOption } from '@vostride/agent-qa-schema'
@@ -46,8 +48,6 @@ export interface NodeFacts {
   visible?: boolean
   labels?: ElementLabels
   limits?: Partial<Record<(typeof LIMIT_KEYS)[number], string>>
-  password?: boolean
-  holdsValue?: boolean
   value?: string
   selectedOptions?: SelectedOption[]
   multiple?: boolean
@@ -64,12 +64,16 @@ export interface NodeFacts {
   // An input or a textarea whose display computes inline. Only the check of a record against its
   // node reads it.
   inline?: boolean
+  // A native modal dialog, or a shown dialog or alertdialog with aria-modal="true". Set only when
+  // true.
+  modal?: boolean
 }
 
 interface FrameReadCount {
   nodes: number
   matched: number
-  // False when the frame has no native ref to carry the read into it, or no node.
+  // False when the frame has no node, or has no native ref of its own and a key that names a place,
+  // so no ref carries the read into it.
   reached: boolean
   failed: boolean
   // The lookups by a node's own ref, present when the frame made any.
@@ -127,20 +131,12 @@ function factsOf(record: object): NodeFacts {
   }
   if (Object.keys(limits).length > 0) facts.limits = limits
 
-  const password = coerceBoolean(field('password'))
-  if (password !== undefined) facts.password = password
-  if (password === true) {
-    const holdsValue = coerceBoolean(field('holdsValue'))
-    if (holdsValue !== undefined) facts.holdsValue = holdsValue
-  } else if (password === false) {
-    // A record that does not say the field is no password field gives no value.
-    const value = coerceText(field('value'))
-    if (value !== undefined) facts.value = value
-    const selectedOptions = coerceSelectedOptions(field('selectedOptions'))
-    if (selectedOptions !== undefined) facts.selectedOptions = selectedOptions
-    const valuetext = coerceText(field('valuetext'))
-    if (valuetext !== undefined) facts.valuetext = valuetext
-  }
+  const value = coerceText(field('value'))
+  if (value !== undefined) facts.value = value
+  const selectedOptions = coerceSelectedOptions(field('selectedOptions'))
+  if (selectedOptions !== undefined) facts.selectedOptions = selectedOptions
+  const valuetext = coerceText(field('valuetext'))
+  if (valuetext !== undefined) facts.valuetext = valuetext
   const multiple = coerceBoolean(field('multiple'))
   if (multiple !== undefined) facts.multiple = multiple
 
@@ -154,15 +150,25 @@ function factsOf(record: object): NodeFacts {
   }
   const inline = coerceBoolean(field('inline'))
   if (inline !== undefined) facts.inline = inline
+  if (coerceBoolean(field('modal')) === true) facts.modal = true
   return facts
 }
 
+function childFrameTarget(page: Page, frame: SnapshotFrame) {
+  if (frame.ref !== undefined) return page.getByRef(frame.ref)
+  if (frame.key.startsWith('~')) return undefined
+  const iframeRef = frame.key.slice(frame.key.lastIndexOf('/') + 1)
+  return page.getByRef(iframeRef).contentFrame().locator('body')
+}
+
 // Reads every frame at once, one evaluate each: the main frame at the page, a child frame through
-// `page.getByRef` on one of its native refs, which Playwright sends to that frame. Then each kept
-// node with a native ref and no box that the frame's read left without a record, one that has
-// nothing located inside it or one the walk could not place through a located descendant, is read
-// through `page.getByRef` on its own ref, a frame's lookups together, each with the lookup's own
-// bound or the caller's where that is shorter.
+// `page.getByRef` on one of its own native refs, which Playwright sends to that frame, or, where
+// none of its nodes has one, at its body inside the iframe whose native ref ends the frame's key.
+// A frame with no native ref of its own whose key starts with `~` names a place, which no ref
+// reaches, and is not read. Then each kept node with a native ref and no box that the frame's read
+// left without a record, one that has nothing located inside it or one the walk could not place
+// through a located descendant, is read through `page.getByRef` on its own ref, a frame's lookups
+// together, each with the lookup's own bound or the caller's where that is shorter.
 export async function readFrames(
   page: Page,
   frames: readonly SnapshotFrame[],
@@ -178,8 +184,9 @@ export async function readFrames(
       reached: false,
       failed: false,
     }
-    const ref = frame.ref
-    if (frame.nodes.length === 0 || (!isMain && ref === undefined)) return count
+    if (frame.nodes.length === 0) return count
+    const target = isMain ? undefined : childFrameTarget(page, frame)
+    if (!isMain && target === undefined) return count
     const payload: ReadFramePayload = {
       nodes: frame.nodes.map((node) => ({
         role: node.role,
@@ -193,9 +200,9 @@ export async function readFrames(
     count.reached = true
     let raw: unknown
     try {
-      raw = isMain || ref === undefined
+      raw = target === undefined
         ? await page.evaluate(readFrame, payload)
-        : await page.getByRef(ref).evaluate(readFrame, payload, bound)
+        : await target.evaluate(readFrame, payload, bound)
     } catch {
       // The read is best-effort: a frame that fails leaves its nodes unread, and no other frame.
       count.failed = true

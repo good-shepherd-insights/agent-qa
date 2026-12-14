@@ -155,7 +155,7 @@ second</textarea>
     })
   })
 
-  it('a select-only combobox and a textbox and a searchbox built from a div give the text they show whole as their value, beside a password input that gives none and native fields that read as before', async () => {
+  it('a select-only combobox and a textbox and a searchbox built from a div give the text they show whole as their value, beside a password input and native fields that give theirs', async () => {
     // The password is made up.
     const tab = await open(`
       <div role="combobox" tabindex="0" aria-label="Fruit" aria-expanded="false">Apple  pie</div>
@@ -218,17 +218,13 @@ second</textarea>
     expect(find(read.nodes, 'textbox', 'Secret')).toEqual({
       role: 'textbox',
       name: 'Secret',
-      valueStatus: 'withheld',
-      holdsValue: true,
+      value: 'made-up-five',
       state: SHOWN,
       labels: { ariaLabel: 'Secret' },
     })
     expect(find(read.nodes, 'textbox', 'City').value).toBe('Pune')
     expect(find(read.nodes, 'combobox', 'Size').value).toBe('Small')
     expect(find(read.nodes, 'textbox', 'Editor').value).toBe('typed')
-    expect(JSON.stringify({ nodes: read.nodes, fullTree: read.fullTree })).not.toContain(
-      'made-up-five',
-    )
   })
 
   it('a custom slider with neither aria-valuenow nor aria-valuetext gives the text it shows as its value, and one with aria-valuenow gives that, with its value text beside it', async () => {
@@ -483,7 +479,7 @@ second</textarea>
     ])
   })
 
-  it("a password field is withheld with whether it holds a value, and its value is in no string of the nodes or of the whole tree", async () => {
+  it('a password input gives its value named, unnamed in a table cell and empty, and so does a text input that carries a password token', async () => {
     // The passwords are made up.
     const tab = await open(`
       <label>Plain <input type="password" value="made-up-one"></label>
@@ -498,32 +494,26 @@ second</textarea>
       find(read.nodes, 'textbox', 'Shown'),
       find(read.nodes, 'textbox', 'Empty'),
     ]).toEqual([
-      { role: 'textbox', name: 'Plain', valueStatus: 'withheld', holdsValue: true, state: SHOWN },
+      { role: 'textbox', name: 'Plain', value: 'made-up-one', state: SHOWN },
       {
         role: 'textbox',
         name: 'Shown',
-        valueStatus: 'withheld',
-        holdsValue: true,
+        value: 'made-up-two',
         state: SHOWN,
         labels: { ariaLabel: 'Shown' },
       },
       {
         role: 'textbox',
         name: 'Empty',
-        valueStatus: 'withheld',
-        holdsValue: false,
+        value: '',
         state: SHOWN,
         labels: { ariaLabel: 'Empty' },
       },
     ])
     const unnamed = read.nodes.filter((node) => node.role === 'textbox' && node.name === undefined)
-    expect(unnamed.map(({ valueStatus, holdsValue }) => ({ valueStatus, holdsValue }))).toEqual([
-      { valueStatus: 'withheld', holdsValue: true },
+    expect(unnamed.map(({ value, valueStatus }) => ({ value, valueStatus }))).toEqual([
+      { value: 'made-up-three' },
     ])
-    const serialized = JSON.stringify({ nodes: read.nodes, fullTree: read.fullTree })
-    for (const password of ['made-up-one', 'made-up-two', 'made-up-three']) {
-      expect(serialized).not.toContain(password)
-    }
   })
 
   it("the options of a closed select after a hidden placeholder read nothing of the page: no selected, no label and no state", async () => {
@@ -592,14 +582,12 @@ second</textarea>
     expect(find(read.nodes, 'textbox', 'Password')).toEqual({
       role: 'textbox',
       name: 'Password',
-      valueStatus: 'withheld',
-      holdsValue: true,
+      value: 'made-up-four',
       state: SHOWN,
       labels: { ariaLabel: 'Password' },
     })
     const serialized = JSON.stringify({ nodes: read.nodes, fullTree: read.fullTree })
     expect(serialized).not.toContain('plain-twin')
-    expect(serialized).not.toContain('made-up-four')
   })
 
   it('a field whose display computes inline, with content printed right after its value, reads its value, its labels and its state, twice running', async () => {
@@ -723,15 +711,13 @@ describe('an element Playwright leaves out of its tree gives a node nothing, on 
         field: {
           role: 'textbox',
           name: 'Password',
-          valueStatus: 'withheld',
-          holdsValue: true,
+          value: 'made-up-five',
           state: SHOWN,
           labels: { ariaLabel: 'Password' },
         },
       })
       const serialized = JSON.stringify({ nodes: read.nodes, fullTree: read.fullTree })
       expect(serialized).not.toContain('plain-twin')
-      expect(serialized).not.toContain('made-up-five')
     }
   })
 
@@ -837,6 +823,59 @@ describe('a node with a native ref and no box of its own', () => {
       },
     ])
     expect(find(nodes, 'link', 'More').labels).toEqual({ testId: 'contents-more' })
+  })
+})
+
+const srcdoc = (html: string) => html.replaceAll('&', '&amp;').replaceAll('"', '&quot;')
+
+// A document whose body takes no pointer input, so none of its nodes has a native ref: a text field
+// holding a value, a ticked checkbox and one not ticked. Playwright's tree states a ticked box
+// whether or not the page read reaches it; a box not ticked reads false only in the page.
+const NO_POINTER_INPUT_DOCUMENT = `<!doctype html><html><head><meta charset="utf-8"></head><body style="pointer-events: none">
+  <input aria-label="Name" value="Ada Lovelace">
+  <label><input type="checkbox" checked> Agree</label>
+  <label><input type="checkbox"> Subscribe</label>
+</body></html>`
+
+async function expectFrameFieldsRead(tab: Page) {
+  const read = await observeTree(tab, BOUNDS)
+
+  const name = find(read.nodes, 'textbox', 'Name')
+  expect(name.value).toBe('Ada Lovelace')
+  expect(name.valueStatus).toBeUndefined()
+  expect(find(read.nodes, 'checkbox', 'Agree').state?.checked).toBe(true)
+  expect(find(read.nodes, 'checkbox', 'Subscribe').state?.checked).toBe(false)
+  const { state } = buildScreenState({
+    platform: 'web',
+    nodes: read.nodes,
+    viewport: { width: 1000, height: 800 },
+    scroll: { offsetX: 0, offsetY: 0, contentWidth: 1000, contentHeight: 800 },
+    coordSpace: 'viewport',
+    timestamp: 0,
+  })
+  const lines = state.tree.split('\n')
+  expect(lines.find((line) => line.includes('textbox "Name"'))).toContain('value: "Ada Lovelace"')
+  expect(lines.find((line) => line.includes('checkbox "Agree"'))).toContain('[checked]')
+  expect(lines.find((line) => line.includes('checkbox "Subscribe"'))).toContain('[unchecked]')
+}
+
+describe('a child frame none of whose nodes has a native ref', () => {
+  it("reads a field's value, a ticked checkbox and one not ticked in an iframe whose body takes no pointer input, through the iframe's ref", async () => {
+    const tab = await open(`<iframe srcdoc="${srcdoc(NO_POINTER_INPUT_DOCUMENT)}"></iframe>`)
+    await tab.frameLocator('iframe').getByRole('checkbox', { name: 'Subscribe' }).waitFor()
+
+    await expectFrameFieldsRead(tab)
+  })
+
+  it("reads them in such a frame two levels down, through its own iframe's ref", async () => {
+    const outer = `<!doctype html><html><head><meta charset="utf-8"></head><body>
+      <p>Outer frame</p><iframe srcdoc="${srcdoc(NO_POINTER_INPUT_DOCUMENT)}"></iframe>
+    </body></html>`
+    const tab = await open(`<iframe srcdoc="${srcdoc(outer)}"></iframe>`)
+    const inner = tab.frameLocator('iframe').frameLocator('iframe')
+    await inner.getByRole('checkbox', { name: 'Subscribe' }).waitFor()
+
+    await expectFrameFieldsRead(tab)
   })
 })
 

@@ -38,6 +38,31 @@ planner rules 9 to 11 name no coordinate tool: an element with no ref is
 reached through a parent or sibling that has one, or the step ends as
 infeasible (`elementTargetingRules(platform)` in `src/loop/prompts.ts`).
 
+The web planner prompt holds `WEB_TREE_LEGEND`, as a block between the rules
+and the closing line, and `WEB_STATED_TARGET_PARAGRAPH`, both in
+`src/loop/prompts.ts`. The Android and iOS prompts hold neither, keep the
+shared `STATED_TARGET_PARAGRAPH`, and are held from `Rules:` to their end by
+two golden files (`android-planner-rules.txt` and `ios-planner-rules.txt` in
+`src/loop/__tests__/fixtures/`). `buildVerifierStableTier()` takes no argument
+and holds a block on reading a web screen state. `WEB_TREE_LEGEND` and the
+verifier's block on reading a web screen state (both in `src/loop/prompts.ts`)
+say that text inline markup splits, such as emphasis, code or a superscript,
+prints with a space at each split, and the verifier's block says to quote that
+text as printed, and to quote from one string at a time, since a plain quote
+that runs from one quoted string into the next, on the same line or the line
+after it, is not found. The judge's and the extractor's tiers
+(`src/loop/verifier.ts`), and the `capture: ai` prompt for a web screen, hold
+`WEB_SCREEN_MARKS_SENTENCE`. The verifier's two screen sources hold, beside the
+screen text, the plain strings ctrl's `plainTreeStrings` gives, imported from
+`@vostride/agent-qa-ctrl` directly; the citation search
+(`src/loop/requested-conditions.ts`) stays a substring search. The parts of a
+source are joined by the unit separator (`\u001f`) between two line breaks,
+which the search does not collapse (`screenSource` in `src/loop/prompts.ts`),
+so a quote that spans two parts is not found; inside the screen text a line
+break still collapses, so a quote may run across two of its lines. A regex
+capture (`src/variables/extractor.ts`) runs its pattern over the tree as
+observed.
+
 A suite's attempt loop is in the run shell, over consecutive members that
 share a fail-fast group and a lane, which run again from the first while the
 host's `RunConfig.groupAttempts` gives retries. A single test's attempt loop is

@@ -1,4 +1,7 @@
+// Every password and card number here is made up.
+
 import { afterEach, describe, expect, it } from 'vitest'
+import { createCtrlSession } from '@vostride/agent-qa-ctrl'
 import type { Action, ExecuteOptions, PlannerConfig } from '@vostride/agent-qa-runner'
 import { asRef } from '@vostride/agent-qa-runner'
 import { readBindingOutcomeMeta } from '@vostride/agent-qa-schema'
@@ -111,6 +114,15 @@ function changingBeforeDispatch(web: WebPlatformAdapter, script: string): WebPla
   })
 }
 
+// A list item holding a text input the page gave the gridcell role, and a button.
+const GRIDCELL_ROW_PAGE = `<!doctype html><html><head><script>window.__clicks = []</script></head><body>
+  <ul>
+    <li><input type="text" role="gridcell" id="card" onclick="window.__clicks.push('cell')"><button type="button" onclick="window.__clicks.push('Go')">Go</button></li>
+  </ul>
+</body></html>`
+
+const TYPED_CARD = 'made-up-card-4417'
+
 const passes = scriptedVerifier(() => ({ pass: true, reason: 'the click landed' }))
 
 describe('dispatch binds to the observed element', () => {
@@ -205,6 +217,34 @@ describe('dispatch binds to the observed element', () => {
     expect(result.success).toBe(true)
     expect(await pageClicks(web)).toEqual(['Invoice 947'])
   }, 60_000)
+
+  it('a click on a text input the page gave the gridcell role, holding a typed value, is dispatched', async () => {
+    const web = await open(GRIDCELL_ROW_PAGE)
+    await web.getPage()!.locator('#card').fill(TYPED_CARD)
+    const state = await web.observe()
+    const cell = state.elements.find((element) => element.role === 'gridcell')
+    expect(cell?.ref).toBeDefined()
+
+    const result = await web.execute({ type: 'click', ref: asRef(cell!.ref!) } as never)
+
+    expect(result.error).toBeUndefined()
+    expect(readBindingOutcomeMeta(result)).toBeUndefined()
+    expect(result.success).toBe(true)
+    expect(await pageClicks(web)).toEqual(['cell'])
+  }, 60_000)
+
+  it('a click on a button in the row of such an input is dispatched and reaches the page', async () => {
+    const web = await open(GRIDCELL_ROW_PAGE)
+    await web.getPage()!.locator('#card').fill(TYPED_CARD)
+    const go = refFor(await web.observe(), 'button', 'Go')
+
+    const result = await web.execute({ type: 'click', ref: asRef(go) } as never)
+
+    expect(result.error).toBeUndefined()
+    expect(readBindingOutcomeMeta(result)).toBeUndefined()
+    expect(result.success).toBe(true)
+    expect(await pageClicks(web)).toEqual(['Go'])
+  }, 60_000)
 })
 
 // The address rows above a tall tail, so a scroll moves the page.
@@ -272,10 +312,7 @@ describe('binding outcomes when the page changes between observe and dispatch', 
       outcome: 'binding-changed',
       ref: elm,
       inputSent: false,
-      rowText: {
-        observed: 'Work 7 Elm Street, Springfield Edit label',
-        current: 'Old 9 Oak Road, Springfield Edit label',
-      },
+      rowText: { observed: 'Work 7 Elm Street, Springfield Edit label' },
     })
     expect(await pageClicks(web)).toEqual([])
   }, 60_000)
@@ -349,5 +386,80 @@ describe('binding outcomes when the page changes between observe and dispatch', 
 
     expect(result.success).toBe(true)
     expect(await pageClicks(web)).toEqual(['7 Elm Street, Springfield'])
+  }, 60_000)
+})
+
+// A list item holding a password input the page gave the generic role, a line of text and a
+// button. The role drops the input from the elements, so the row shows only the line and the button.
+const GENERIC_PASSWORD_ROW_PAGE = `<!doctype html><html><head><script>window.__clicks = []</script></head><body>
+  <ul>
+    <li><input type="password" role="generic" id="pw"><span id="line">first</span> <button type="button" onclick="window.__clicks.push('Go')">Go</button></li>
+  </ul>
+</body></html>`
+
+const ROW_PASSWORD = 'made-up-row-pw-58'
+
+const CHANGE_LINE = `document.getElementById('line').textContent = 'second'`
+
+async function openWithTypedPassword(): Promise<WebPlatformAdapter> {
+  const web = await open(GENERIC_PASSWORD_ROW_PAGE)
+  await web.getPage()!.locator('#pw').fill(ROW_PASSWORD)
+  return web
+}
+
+describe('a row that holds a password input the page gave the generic role', () => {
+  it('changed after the observation, a click in it is refused with the row as shown and no password in the result', async () => {
+    const web = await openWithTypedPassword()
+    const go = refFor(await web.observe(), 'button', 'Go')
+
+    const result = await clickAfter(web, go, (page) => page.evaluate(CHANGE_LINE))
+
+    expect(result.success).toBe(false)
+    expect(result.error).toMatch(/^binding-changed:/)
+    expect(readBindingOutcomeMeta(result)).toEqual({
+      outcome: 'binding-changed',
+      ref: go,
+      inputSent: false,
+      rowText: { observed: 'first Go' },
+    })
+    expect(JSON.stringify(result).includes(ROW_PASSWORD)).toBe(false)
+    expect(await pageClicks(web)).toEqual([])
+  }, 60_000)
+
+  it('changed after the observation, through the session, a click in it is a stale ref whose block gives the row as shown, without what was typed', async () => {
+    const web = await openWithTypedPassword()
+    const session = createCtrlSession(web)
+    const observation = await session.observe()
+    const go = refFor(observation.state, 'button', 'Go')
+    await web.getPage()!.evaluate(CHANGE_LINE)
+
+    const dispatched = await session.dispatch({ type: 'click', ref: go } as Action, {
+      decidedBy: 'caller',
+      screen: observation.state,
+    })
+
+    expect(dispatched).toMatchObject({
+      status: 'refused',
+      reason: 'stale-ref',
+      cause: 'binding-changed',
+    })
+    expect(readBindingOutcomeMeta(dispatched.result)?.rowText).toEqual({ observed: 'first Go' })
+    const stale = 'staleBinding' in dispatched ? dispatched.staleBinding : undefined
+    expect(stale?.observation.id).not.toBe(observation.id)
+    expect(stale?.proposal).toBeDefined()
+    expect(JSON.stringify(stale?.proposal)).not.toContain(ROW_PASSWORD)
+    expect(await pageClicks(web)).toEqual([])
+  }, 60_000)
+
+  it('unchanged, a click on its button is dispatched and reaches the page', async () => {
+    const web = await openWithTypedPassword()
+    const go = refFor(await web.observe(), 'button', 'Go')
+
+    const result = await web.execute({ type: 'click', ref: asRef(go) } as never)
+
+    expect(result.error).toBeUndefined()
+    expect(readBindingOutcomeMeta(result)).toBeUndefined()
+    expect(result.success).toBe(true)
+    expect(await pageClicks(web)).toEqual(['Go'])
   }, 60_000)
 })
