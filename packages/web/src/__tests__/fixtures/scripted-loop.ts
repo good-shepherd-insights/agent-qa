@@ -87,6 +87,7 @@ export interface VerifierInput {
   before: ScreenState
   after: ScreenState
   action: Action
+  screenshot?: Buffer
   operationEvidence?: OperationEvidence
   record?: VerifierStepRecord
 }
@@ -112,13 +113,15 @@ export function scriptedVerifier(check: (input: VerifierInput) => VerifierVerdic
     get calls() { return inputs.length },
     get inputs() { return inputs },
     async verify(
-      step, before, after, action, _screenshot, _signal, _note, _predicate, _author, operationEvidence, record,
+      step, before, after, action, screenshot, _signal, _note, _predicate, _author,
+      operationEvidence, record,
     ): Promise<VerifyResult> {
       const input: VerifierInput = {
         step,
         before,
         after,
         action,
+        ...(screenshot !== undefined ? { screenshot } : {}),
         ...(operationEvidence ? { operationEvidence } : {}),
         ...(record ? { record } : {}),
       }
@@ -249,6 +252,7 @@ export function changingBeforeDispatch<Log>(
 
 export async function runScriptedStep(options: {
   adapter: PlatformAdapter
+  onSession?: (session: LoopPorts['session']) => void
   instruction: string
   planner: Planner
   verifier: Verifier
@@ -282,6 +286,7 @@ export async function runScriptedStep(options: {
     plannerModel: {} as StepContext['plannerModel'],
     verifierModel: {} as StepContext['verifierModel'],
   }
+  options.onSession?.(ports.session)
   const result = await executeStep(options.instruction, ports, context)
   return { result, executed }
 }

@@ -5,10 +5,13 @@ export type {
   BrowserConfig,
   DeviceConfig,
   ExecuteOptions,
+  FrameReadStatus,
   FreshAttemptHooks,
   FreshAttemptResult,
   LiveStreamCapability,
   MemberLeakUndo,
+  ObservationFacts,
+  ObservedFrameFacts,
   OperationCaptureSupport,
   PlatformAdapter,
   PlatformConfig,
@@ -16,9 +19,13 @@ export type {
   RecordingStart,
   RecordingStop,
   RuntimeAuthStateConfig,
+  ShotCapture,
+  ShotCaptureRequest,
   TimeoutConfig,
+  WindowMeasurements,
 } from './platform.js'
 export type { ActionResult } from '../action-result.js'
+export { imageSizeOf, wholePixelBound } from '../image-size.js'
 export type { AccessibilityViolation, ConsoleLogEntry, NetworkLogEntry } from '../log-entries.js'
 export {
   createRemoteRefusalMemory,
@@ -69,7 +76,6 @@ export type {
 export {
   createSnapshotLiveStream,
   defaultLiveStreamTimer,
-  imageSizeOf,
   LIVE_KEEPALIVE_QUIET_MS,
   LIVE_SNAPSHOT_INTERVAL_MS,
   liveStreamFor,

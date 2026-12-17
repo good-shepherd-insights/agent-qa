@@ -4,11 +4,13 @@ import type {
   ActionResult,
   ConsoleLogEntry,
   ExecuteOptions,
+  FrameReadStatus,
   FreshAttemptHooks,
   FreshAttemptResult,
   LiveStreamCapability,
   MemberLeakUndo,
   NetworkLogEntry,
+  ObservationFacts,
   OperationCaptureSupport,
   PlatformAdapter,
   PlatformConfig,
@@ -23,6 +25,8 @@ import type {
   RemoteRefusalMemory,
   RemoteSessionRegistry,
   RemoteUnsupported,
+  ShotCapture,
+  ShotCaptureRequest,
 } from '@vostride/agent-qa-ctrl/adapter'
 import type { SecretResolver } from '@vostride/agent-qa-ctrl'
 import type { InfrastructureOutcome, LiveFrame } from '@vostride/agent-qa-schema'
@@ -45,6 +49,7 @@ import {
 import { buildScreenState } from '@vostride/agent-qa-ctrl'
 import type { CutShortMeta, ObservedNode, ScreenState, ScreenTab } from '@vostride/agent-qa-schema'
 import { convertKeysForPlatform, isMacPlatform } from '@vostride/agent-qa-ctrl'
+import { captureWebShot } from './capture.js'
 import { captureWebScroll, observeTree } from './observation.js'
 import type { SnapshotOptions } from './observation.js'
 import { boundingBoxOf, locatorOf } from './element-resolver.js'
@@ -380,6 +385,7 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
   // ref an action names resolves through its entry; observe returns only the `ScreenState`.
   private sessionRefs = createSessionRefs()
   private readonly fullTrees = new WeakMap<ScreenState, readonly ObservedNode[]>()
+  private readonly observationFacts = new WeakMap<ScreenState, ObservationFacts>()
   private pageLogBuffers = new Map<Page, PageLogBuffers>()
   private logCaptureConfig: { console: boolean; network: boolean } = { console: true, network: true }
   private navigationTimeoutMs = DEFAULT_NAVIGATION_TIMEOUT_MS
@@ -1493,14 +1499,28 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
     return this.fullTrees.get(state)
   }
 
+  // The reader, frame reads and window measurements for this state.
+  observationFactsOf(state: ScreenState): ObservationFacts | undefined {
+    return this.observationFacts.get(state)
+  }
+
   private async observeDocument(page: Page): Promise<ScreenState> {
     // One JSON snapshot, whose native refs stay adapter-private for `page.getByRef`, and one
     // page read per frame, which makes one more call, a lookup by its own ref, for each kept node
     // with a native ref and no box that it left without an element: one that has nothing located
     // inside it, and one the walk could not place through a located descendant.
-    const { nodes, comparedNodes, nativeRefs, frameKeys, fullTree, generations, textRuns } =
-      await observeTree(page, OBSERVE_SNAPSHOT)
-    const [{ viewport, scroll }, tabs] = await Promise.all([
+    const {
+      nodes,
+      comparedNodes,
+      nativeRefs,
+      frameKeys,
+      fullTree,
+      frames,
+      frameHosts,
+      generations,
+      textRuns,
+    } = await observeTree(page, OBSERVE_SNAPSHOT)
+    const [{ viewport, scroll, measured }, tabs] = await Promise.all([
       captureWebScroll(page),
       this.readTabs(),
     ])
@@ -1525,6 +1545,26 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
     // with a re-capture, and the row as the state shows it.
     this.sessionRefs.remember(comparedNodes, comparedElementsOf(comparedNodes), state.elements)
     this.fullTrees.set(state, fullTree)
+    this.observationFacts.set(state, {
+      reader: 'aria-snapshot',
+      measured,
+      frames: frameHosts.map(({ key, iframeBox }, i) => {
+        const { reached, failed, elementCount, busyRegions } = frames[i]
+        const generation = generations.get(key)
+        let read: FrameReadStatus = 'read'
+        if (failed) read = 'failed'
+        else if (!reached && key !== '') {
+          read = iframeBox?.width === 0 || iframeBox?.height === 0 ? 'not-shown' : 'unreachable'
+        }
+        return {
+          key,
+          read,
+          ...(generation !== undefined ? { generation } : {}),
+          ...(elementCount !== undefined ? { elementCount } : {}),
+          ...(busyRegions !== undefined ? { busyRegions } : {}),
+        }
+      }),
+    })
     return state
   }
 
@@ -1711,6 +1751,18 @@ export class WebPlatformAdapter implements PlatformAdapter<'web'> {
       if (!this.page) return undefined
       return await this.holdingHeartbeat(async () =>
         this.page?.screenshot({ scale: 'css', timeout: SCREENSHOT_TIMEOUT_MS }),
+      )
+    } catch {
+      return undefined
+    }
+  }
+
+  async captureShot(request: ShotCaptureRequest): Promise<ShotCapture | undefined> {
+    const page = this.page
+    if (!page) return undefined
+    try {
+      return await this.holdingHeartbeat(() =>
+        captureWebShot(page, request, SCREENSHOT_TIMEOUT_MS, this.browserName),
       )
     } catch {
       return undefined

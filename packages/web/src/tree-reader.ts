@@ -352,6 +352,8 @@ function readOf(
   const { valuetext, ...value } = valueOf(role, facts)
   Object.assign(read, value)
   if (facts.labels !== undefined) read.labels = { ...facts.labels }
+  if (facts.declared !== undefined) read.declared = { ...facts.declared }
+  if (facts.inset !== undefined) read.inset = { ...facts.inset }
   const attributes: Record<string, string> = {}
   if (facts.tag !== undefined) attributes.tag = facts.tag
   if (facts.inputType !== undefined) attributes.inputType = facts.inputType
@@ -453,6 +455,8 @@ function allZero(box: FrameNode['box']): boolean {
 export interface SnapshotFrame {
   key: string
   nodes: FrameNode[]
+  // The hosting iframe's box in the parent frame, when the snapshot gives one.
+  iframeBox?: FrameNode['box']
   // One native ref of the frame's own nodes, which carries a page read into it. A frame with none
   // is read through the iframe's native ref its key ends with, unless its key names a place.
   ref?: string
@@ -479,6 +483,7 @@ export function listFrameNodes(snapshot: unknown): SnapshotFrame[] {
     let childFrame = frame
     if (role === 'iframe') {
       childFrame = { key: childFrameKey(frame.key, ref, key), nodes: [] }
+      if (box !== undefined) childFrame.iframeBox = box
       frames.push(childFrame)
     }
     if (Array.isArray(value.children)) {
@@ -655,6 +660,7 @@ export function readSnapshotTree(
     const childKept = index ?? kept
     const childFrame =
       role === 'iframe' ? childFrameKey(frame, stringField(value.ref), key) : frame
+    if (role === 'iframe') observed.frameKey = childFrame
     const childUnderField =
       nativeField || (index === undefined ? underField : FIELD_ROLES.has(role))
     if (Array.isArray(value.children)) {

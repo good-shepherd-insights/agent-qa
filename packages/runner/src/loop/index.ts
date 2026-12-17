@@ -24,6 +24,7 @@ import type {
   CompoundInputCount,
   DownloadEvidence,
   LimitStopEvidence,
+  ObservationEvidence,
   OperationCaptureAvailability,
   OperationEvidence,
   ActionResult as SchemaActionResult,
@@ -165,16 +166,37 @@ const PROVISIONAL_DISTINCT_RECORD_CAP = 8
 const CAUTION_TRUNCATION_ID = 'caution:truncated'
 
 type LiveDecisionEvidence = Pick<RecordSubActionInput, 'exchanges' | 'callRecord' | 'decisionScreenshotRef'>
-type RecordedPair = Pick<RecordSubActionInput, 'plannedAction' | 'stateBefore'>
+type RecordedPair = Pick<RecordSubActionInput, 'plannedAction' | 'stateBefore'> & {
+  observation: ObservationEvidence
+}
 type DecisionEvidence = LiveDecisionEvidence & Pick<RecordSubActionInput, 'operationEvidence'>
+
+function observationEvidence({ id, imageComparison }: CtrlObservation): ObservationEvidence {
+  if (imageComparison && (imageComparison.differs.length || imageComparison.notCompared.length)) {
+    return { id, mismatch: imageComparison }
+  }
+  return { id }
+}
 
 function recordingOffsetFrom(zeroMs: number | undefined): number | undefined {
   if (zeroMs === undefined) return undefined
   return Math.max(0, Math.round(performance.now() - zeroMs))
 }
 
-// Execution failures and rejected completions replan with failure context instead of returning.
 export async function executeStep(
+  stepInstruction: string,
+  ports: LoopPorts,
+  context: StepContext,
+): Promise<StepResult> {
+  try {
+    return await runStep(stepInstruction, ports, context)
+  } finally {
+    ports.session.releaseObservations()
+  }
+}
+
+// Execution failures and rejected completions replan with failure context instead of returning.
+async function runStep(
   stepInstruction: string,
   ports: LoopPorts,
   context: StepContext,
@@ -661,6 +683,7 @@ export async function executeStep(
   ): Promise<string | StepResult> {
     if (!ports.verifier) return ''
     const action: Action = lastAction ?? { type: 'delay', ms: 0 }
+    let settled: CtrlObservation | undefined
     const judge = (
       output: VerificationResult,
       sources: CitationSources,
@@ -676,29 +699,30 @@ export async function executeStep(
         ending,
         ...(guards !== undefined ? { guards } : {}),
       })
-      recorder.recordConditionVerdicts(judged.evidence)
+      recorder.recordConditionVerdicts(
+        judged.evidence,
+        settled ? observationEvidence(settled) : undefined,
+      )
       return judged.reason
     }
-    let finalState: ScreenState
-    let screenshot: Buffer | undefined
     try {
-      const settled = await session.observe({
+      settled = await session.observe({
         settle: { maxPolls: settlePolicy.maxPolls, intervalMs: settlePolicy.verifyIntervalMs },
         screenshot: gate.attachImage,
         deadline,
         signal: ports.abortSignal,
         secretRedactor: ports.secretRedactor,
       })
-      finalState = settled.state
-      screenshot = settled.screenshot
+      stepRecord.start(settled.state)
+      stepRecord.addObservation(settled.id, 'ending')
     } catch (observeError: unknown) {
       const abortDuringObserve = checkAbort()
       if (abortDuringObserve) return abortDuringObserve
       return judge(endingVerifierError(observeError), NO_CITATION_SOURCES, false)
     }
-    stepRecord.start(finalState)
     const abortBeforeVerify = checkAbort()
     if (abortBeforeVerify) return abortBeforeVerify
+    const { state: finalState, screenshot } = settled
     const record = stepRecord.snapshot()
     const accumulatedEvidence = hasOperationEvidence(stepOperationEvidence)
       ? stepOperationEvidence
@@ -776,8 +800,6 @@ export async function executeStep(
   const initialAbort = checkAbort()
   if (initialAbort) return initialAbort
 
-  await session.screenshot({ signal: ports.abortSignal })
-
   for (let actionIndex = 0; ; actionIndex++) {
     const pastDeadline = !!deadline && performance.now() > deadline
     // A turn after a stale binding is always live, so a spent planning limit ends the step too.
@@ -802,8 +824,7 @@ export async function executeStep(
 
     // 1. Settle and observe: the settled observation is the next sub-action's stateBefore.
     let screenState: ScreenState
-    // The id of the observation this turn plans on, which a coordinate action is read from.
-    let observationId: string
+    let observation: ObservationEvidence
     let settledHash: string
     let screenshot: Buffer | undefined
     try {
@@ -815,10 +836,11 @@ export async function executeStep(
         secretRedactor: ports.secretRedactor,
       })
       screenState = settled.state
-      observationId = settled.id
+      observation = observationEvidence(settled)
       settledHash = settled.hash
       screenshot = settled.screenshot
       stepRecord.start(screenState)
+      if (pendingStaleBinding === undefined) stepRecord.addObservation(settled.id, 'plan')
     } catch (err) {
       const abortResult = checkAbort()
       if (abortResult) return abortResult
@@ -1366,12 +1388,17 @@ export async function executeStep(
     const abortAfterPlan = checkAbort()
     if (abortAfterPlan) return abortAfterPlan
 
+    const recordedPair: RecordedPair = {
+      plannedAction: action as unknown as SchemaAction,
+      stateBefore: screenState,
+      observation,
+    }
+
     // stepFailed — the planner declares the step impossible; no execution (loop.ts:262).
     if (rawPlan.stepFailed) {
       recorder.recordSubAction({
         plan: reasoning,
-        plannedAction: action as unknown as SchemaAction,
-        stateBefore: screenState,
+        ...recordedPair,
         result: toSchemaResult({ success: false, error: `Planner signaled step failure: ${reasoning}` }),
         cached: false,
         grounding,
@@ -1414,7 +1441,7 @@ export async function executeStep(
       screen: screenState,
       meter,
       ...(dispatchStatedTargets !== undefined ? { statedTargets: dispatchStatedTargets } : {}),
-      observationId,
+      observationId: observation.id,
       transform: inputTransformOf(screenState),
       staleBindingObserve: {
         settle: { maxPolls: settlePolicy.maxPolls, intervalMs: settlePolicy.planIntervalMs },
@@ -1630,10 +1657,6 @@ export async function executeStep(
       operationEvidence = outcome.operationEvidence
     }
 
-    const recordedPair: RecordedPair = {
-      plannedAction: action as unknown as SchemaAction,
-      stateBefore: screenState,
-    }
     // Only the typed, masked operation evidence persists; the core removed the adapter's raw keys.
     const decisionEvidence: DecisionEvidence | undefined = operationEvidence !== undefined
       ? { ...(liveDecisionEvidence ?? {}), operationEvidence }
@@ -1801,8 +1824,6 @@ export async function executeStep(
       return checkAbort()!
     }
 
-    // Best-effort "after" screenshot for artifacts.
-    await session.screenshot({ signal: ports.abortSignal })
     if (ports.abortSignal?.aborted) return endCutShort()
 
     // 4. EXECUTION FAILURE: replan with the failure as context. The failed sub-action's stateAfter
@@ -1875,6 +1896,8 @@ export async function executeStep(
       }
 
       if (staleBinding !== undefined) {
+        // The action limit can end the step before the next turn uses this observation.
+        stepRecord.addObservation(staleBinding.observation.id, 'stale-binding')
         // Never the failure context: its heading and last line steer away from the same action.
         context.failureContext = undefined
         context.staleBinding = renderStaleBindingBlock({
@@ -1965,20 +1988,18 @@ export async function executeStep(
     let verifierReasoning: string | undefined
     if (rawPlan.stepComplete && ports.verifier) {
       // Every completion claim is judged by the verifier; its own re-observation is stateAfter.
-      let afterState: ScreenState
-      let verifyScreenshot: Buffer | undefined
+      let settledAfter: CtrlObservation
       try {
         // The verifier must not judge a screen that is still changing, such as a composer that
         // has not cleared yet, so the frames settle compares are the verify interval apart.
-        const settledAfter = await session.observe({
+        settledAfter = await session.observe({
           settle: { maxPolls: settlePolicy.maxPolls, intervalMs: settlePolicy.verifyIntervalMs },
           screenshot: true,
           deadline,
           signal: ports.abortSignal,
           secretRedactor: ports.secretRedactor,
         })
-        afterState = settledAfter.state
-        verifyScreenshot = settledAfter.screenshot
+        stepRecord.addObservation(settledAfter.id, 'verify')
       } catch (err) {
         if (ports.abortSignal?.aborted) return endCutShort()
         throw err
@@ -1987,6 +2008,7 @@ export async function executeStep(
       if (ports.abortSignal?.aborted) return endCutShort()
 
       // The verifier judges the whole step, from its settled start to its final screen.
+      const { state: afterState, screenshot: verifyScreenshot } = settledAfter
       const record = stepRecord.snapshot()
       const accumulatedEvidence = hasOperationEvidence(stepOperationEvidence)
         ? stepOperationEvidence
@@ -2034,7 +2056,7 @@ export async function executeStep(
           ...(needsSavedFile(verifyResult.verification) ? { files: savedFiles(record.actions) } : {}),
         },
       })
-      recorder.recordConditionVerdicts(judged.evidence)
+      recorder.recordConditionVerdicts(judged.evidence, observationEvidence(settledAfter))
       verifierReasoning = judged.pass ? verifyResult.verification.reasoning : judged.reason
       if (!judged.pass) lastVerifierRejection = verifierReasoning
 

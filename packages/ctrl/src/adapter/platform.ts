@@ -4,6 +4,7 @@
 import type {
   Action as SchemaAction,
   ActionsFor as SchemaActionsFor,
+  BoundingBox,
   BrowserConfig as FileBrowserConfig,
   DeviceConfig as FileDeviceConfig,
   InfrastructureOutcome,
@@ -12,9 +13,11 @@ import type {
   ObservedNode,
   Platform,
   PlatformBase,
+  Point,
   RecordingContentType,
   RecordingAnnotationWitness,
   ScreenState,
+  Viewport,
 } from '@vostride/agent-qa-schema'
 import type { ActionResult } from '../action-result.js'
 import type { BindingLane } from '../grounding/binding-proposal.js'
@@ -78,6 +81,64 @@ export type FreshAttemptResult =
   | { readonly ok: true; readonly sessionReplaced: boolean }
   | { readonly ok: false; readonly outcome: InfrastructureOutcome }
 
+export type FrameReadStatus =
+  | 'read' // The frame's page read returned.
+  | 'failed' // The frame's page read failed.
+  | 'unreachable' // No ref reaches the frame and its iframe has a size.
+  | 'not-shown' // No ref reaches the frame and its iframe has no size.
+
+export interface ObservedFrameFacts {
+  readonly key: string
+  readonly read: FrameReadStatus
+  readonly generation?: number
+  readonly elementCount?: number
+  readonly busyRegions?: number
+}
+
+export interface WindowMeasurements {
+  scrollX?: number
+  scrollY?: number
+  viewportWidth?: number
+  viewportHeight?: number
+}
+
+export interface ObservationFacts {
+  readonly reader: string
+  // Main frame first.
+  readonly frames: readonly ObservedFrameFacts[]
+  readonly measured?: WindowMeasurements
+}
+
+// The session supplies maxSide in whole pixels, at least one.
+export type ShotCaptureRequest =
+  | { target: 'viewport'; maxSide: number }
+  | { target: 'full-page'; maxSide: number }
+  | {
+      target: 'element'
+      maxSide: number
+      // The box is in its own frame. Offsets include each iframe's inset, outermost first.
+      box: BoundingBox
+      frameOffsets: readonly Point[]
+      scroll: Point
+      viewport: Viewport
+    }
+
+export interface ShotCapture {
+  image: Buffer
+  // Document CSS pixels. Omitted for a viewport clip if either scroll offset is unread after it.
+  covers?: BoundingBox
+  // The size before clipping. Omitted when a side at the bound could not be measured.
+  whole?: Viewport
+  // True for one or more resize events, false for none, omitted when the adapter cannot tell.
+  resizeEventSent?: boolean
+  // A read can succeed while an individual page value is missing or not finite.
+  after?: WindowMeasurements & {
+    generation?: number
+    contentWidth?: number
+    contentHeight?: number
+  }
+}
+
 // `remainingStepMs` is set only when a step deadline is armed.
 export interface ExecuteOptions {
   remainingStepMs?: number
@@ -94,8 +155,12 @@ export interface PlatformAdapter<P extends Platform = Platform> {
   observe(): Promise<ScreenState>
   // The whole tree read for a state this adapter returned; absent means it keeps none.
   fullTreeOf?(state: ScreenState): readonly ObservedNode[] | undefined
+  // Absent means the adapter reports no reader, frame facts or window measurements.
+  observationFactsOf?(state: ScreenState): ObservationFacts | undefined
   execute(action: ActionsFor<P>, options?: ExecuteOptions): Promise<ActionResult>
   screenshot?(): Promise<Buffer | undefined>
+  // Absent means only a viewport screenshot is supported.
+  captureShot?(request: ShotCaptureRequest): Promise<ShotCapture | undefined>
   // Absent means no continuous stream; an adapter whose `screenshot()` mutates state has its own.
   readonly liveStream?: LiveStreamCapability
   readonly recording?: RecordingCapability

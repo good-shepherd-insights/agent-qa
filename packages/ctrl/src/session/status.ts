@@ -1,6 +1,7 @@
 import type {
   BindingOutcome,
   BlockedTargetReason,
+  ImageComparison,
   ObservedNode,
   OperationEvidence,
   ScreenState,
@@ -9,10 +10,12 @@ import type {
 } from '@vostride/agent-qa-schema'
 
 import type { ActionResult } from '../action-result.js'
+import type { ObservedFrameFacts, WindowMeasurements } from '../adapter/platform.js'
 import type { AssertValueResult } from '../compound/assert-value.js'
 import type { UniqueValueGenerator } from '../compound/dispatch-mint.js'
 import type { BindingProposal } from '../grounding/binding-proposal.js'
 import type { StatedTargets } from '../grounding/stated-target.js'
+import type { CtrlLoaded, CtrlNotLoaded } from '../reads/coverage.js'
 import type { SecretRedactorPort, SecretResolver } from '../secrets.js'
 import type { StorageStatePort } from '../storage-state/port.js'
 
@@ -107,8 +110,21 @@ export interface CtrlObservation {
   id: string
   state: ScreenState
   hash: string
+  capturedAt: number
+  refMode: 'stable' | 'per-observation'
+  viewport: { width: number; height: number }
+  reader?: string
+  frames?: readonly ObservedFrameFacts[]
+  measured?: WindowMeasurements
+  loaded: CtrlLoaded
+  notLoaded?: readonly CtrlNotLoaded[]
   settled: boolean
+  unchanged: boolean
+  sameAs?: string
   screenshot?: Buffer
+  imageCapturedAt?: number
+  transform?: CtrlInputTransform
+  imageComparison?: ImageComparison
   // The whole snapshot tree of `state`, when the adapter keeps one.
   fullTree?: readonly ObservedNode[]
 }

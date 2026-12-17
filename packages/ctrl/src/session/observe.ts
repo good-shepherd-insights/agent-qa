@@ -2,23 +2,16 @@ import { withAbort } from '../abort.js'
 import type { PlatformAdapter } from '../adapter/platform.js'
 import { maskObservedTree, maskObservedValues } from '../mask-observation.js'
 import { settle } from '../settle.js'
+import { captureImage, DEFAULT_SHOT_MAX_SIDE } from './shot.js'
 import type { CtrlObservation, CtrlObserveOptions } from './status.js'
 
-// Best-effort: a failed screenshot is no screenshot.
-export async function takeScreenshot(
-  adapter: PlatformAdapter,
-  signal: AbortSignal | undefined,
-): Promise<Buffer | undefined> {
-  if (!adapter.screenshot) return undefined
-  try {
-    return await withAbort(adapter.screenshot(), signal)
-  } catch {
-    return undefined
-  }
-}
-
-// Gives an observation the session's next id and keeps it as the session's latest.
-export type IssueObservation = (observation: Omit<CtrlObservation, 'id'>) => CtrlObservation
+// The session completes the envelope and retains the observation under its next id.
+export type IssueObservation = (
+  observation: Omit<
+    CtrlObservation,
+    'id' | 'capturedAt' | 'refMode' | 'viewport' | 'loaded' | 'notLoaded' | 'unchanged' | 'sameAs'
+  >,
+) => CtrlObservation
 
 // Settle's inner polls take no id: the id is drawn only once an observation is returned.
 export async function observe(
@@ -32,16 +25,27 @@ export async function observe(
     deadline: options.deadline ?? 0,
     signal: options.signal,
   })
-  // Read before masking, with the very object settle returned: the adapter keys its trees on it.
+  // Look up the tree and its measurements on the settled state before masking. The state's
+  // own scroll and viewport can include defaults for numbers the adapter could not read.
   const fullTree = adapter.fullTreeOf?.(settled.state)
-  const screenshot = options.screenshot
-    ? await takeScreenshot(adapter, options.signal)
+  const facts = adapter.observationFactsOf?.(settled.state)
+  const captured = options.screenshot
+    ? await captureImage(
+        adapter,
+        { target: 'viewport', maxSide: DEFAULT_SHOT_MAX_SIDE },
+        { state: settled.state, frames: facts?.frames, measured: facts?.measured },
+        options.signal,
+      )
     : undefined
   return issue({
     state: maskObservedValues(settled.state, options.secretRedactor),
     hash: settled.hash,
     settled: settled.settled,
-    ...(screenshot !== undefined ? { screenshot } : {}),
+    ...(facts !== undefined ? { reader: facts.reader, frames: facts.frames } : {}),
+    ...(facts?.measured !== undefined ? { measured: facts.measured } : {}),
+    ...(captured ? { screenshot: captured.image, imageCapturedAt: captured.capturedAt } : {}),
+    ...(captured?.transform ? { transform: captured.transform } : {}),
+    ...(captured?.imageComparison ? { imageComparison: captured.imageComparison } : {}),
     ...(fullTree !== undefined
       ? { fullTree: maskObservedTree(fullTree, options.secretRedactor) }
       : {}),

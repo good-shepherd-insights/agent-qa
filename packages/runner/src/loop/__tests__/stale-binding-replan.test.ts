@@ -129,6 +129,7 @@ function recordingPlanner(
 // Logs each call the loop makes through the session, in order.
 function loggedSession(inner: CtrlSession, log: string[]): CtrlSession {
   return {
+    ...inner,
     async dispatch(action, context) {
       log.push('dispatch')
       return inner.dispatch(action, context)
@@ -141,11 +142,6 @@ function loggedSession(inner: CtrlSession, log: string[]): CtrlSession {
       log.push('observe')
       return inner.observe(options)
     },
-    async screenshot(options) {
-      log.push('screenshot')
-      return inner.screenshot(options)
-    },
-    readDownloadBytes: (sha256) => inner.readDownloadBytes(sha256),
     get operationCaptureSupport() {
       return inner.operationCaptureSupport
     },
@@ -233,7 +229,7 @@ describe('a ref the adapter cannot find goes to one planning turn', () => {
     const missAt = log.indexOf('reportRefMiss')
     const planAt = log.indexOf('plan', missAt)
     expect(missAt).toBeGreaterThan(0)
-    expect(log.slice(missAt + 1, planAt)).toEqual(['screenshot'])
+    expect(log.slice(missAt + 1, planAt)).toEqual([])
   })
 
   it('debits the failed send and the re-issued action, and two planning calls', async () => {
@@ -547,7 +543,10 @@ function gateRun(
   const reported: string[] = []
   const inner = createCtrlSession(a)
   const session: CtrlSession = {
-    ...loggedSession(inner, []),
+    ...inner,
+    get operationCaptureSupport() {
+      return inner.operationCaptureSupport
+    },
     async dispatch(action, context) {
       const outcome = await inner.dispatch(action, context)
       if ('staleBinding' in outcome && outcome.error !== undefined) answered.push(outcome.error)
@@ -600,7 +599,7 @@ describe('a binding the adapter refuses goes to one planning turn', () => {
       const firstPlan = log.indexOf('plan')
       const sentAt = log.indexOf('dispatch', firstPlan)
       const replan = log.indexOf('plan', firstPlan + 1)
-      expect(log.slice(sentAt + 1, replan)).toEqual(['screenshot'])
+      expect(log.slice(sentAt + 1, replan)).toEqual([])
       expect(log).not.toContain('reportRefMiss')
       expect(planner.turns).toHaveLength(2)
       expect(planner.turns[1]!.screen.elements).toEqual(FRESH.elements)

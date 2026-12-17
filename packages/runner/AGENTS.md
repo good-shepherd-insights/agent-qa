@@ -8,8 +8,9 @@ contract used by runner execution. It stays provider-neutral and
 storage-neutral.
 
 The loop holds a `CtrlSession` and a settle policy on its ports and has no
-adapter port: it observes, screenshots and dispatches through the session it
-is handed. The settle policy and its default are in `src/loop/settle-policy.ts`.
+adapter port. It observes and dispatches through the session it is handed
+and takes an image only with an observe. The settle policy and its default
+are in `src/loop/settle-policy.ts`.
 The member runner reads the adapter of its config's `bound` value, the adapter
 bound with its one session, for its own direct calls (navigate, the `capture:`
 observe, the device-log poll, the log drains, the recording's start and stop,
@@ -26,14 +27,14 @@ stated targets, the id of the observation it planned on and a transform
 `reportRefMiss` only for a failed result whose error holds one of the two
 mobile error texts. After a blocked target or an unknown outcome the planner
 reads a block of its own (`src/loop/blocked-target.ts`), the reason and nothing
-else, never under the failure heading. An action the adapter received is
-written to the step record and the sub-action record before the step ends,
-wherever in the turn the step is cut short after the dispatch returned: as it
-returns, during the after screenshot, the verify observe or the verifier's
-call, or once the verifier has answered. The later windows record it with the
-annotation the turn built, and the step's message stays the abort's own. A
-stale ref whose fresh observation is cut short, and a mobile ref miss whose
-report's observe is cut short, leave no result to record. On web,
+else, never under the failure heading. The loop writes an action the adapter
+received to the step record and the sub-action record before the step ends.
+It does so even if the step is cut short as the dispatch returns, during
+the verify observe or the verifier's call, or once the verifier has answered.
+In the later cases it includes the annotation the turn built, and the step's
+message stays the abort's own. A stale ref whose fresh observation is cut
+short, and a mobile ref miss whose report's observe is cut short, leave no
+result to record. On web,
 planner rules 9 to 11 name no coordinate tool: an element with no ref is
 reached through a parent or sibling that has one, or the step ends as
 infeasible (`elementTargetingRules(platform)` in `src/loop/prompts.ts`).
@@ -81,6 +82,29 @@ The `PlatformAdapter` port and the model-free modules live in
 re-exports the names that moved, by name, as a temporary bridge: no new ctrl
 name joins it, and it goes once no package imports a moved name through the
 runner.
+
+`executeStep` in `src/loop/index.ts` keeps every observation available through
+verification. Its `finally` calls `session.releaseObservations()` even if the
+step throws, leaving the latest observation. The loop uses the whole tree.
+It never calls `boundedTree`, `read` or `find` on the session and ignores
+`unchanged`.
+
+`VerifierStepRecord.observations` in `src/loop/step-record.ts` lists each id
+in order with its purpose (`plan`, `stale-binding`, `verify` or `ending`).
+The renderers omit the list. A sub-action's `observation` in run evidence
+names the observation it acted on. `EvidenceRecorder.recordConditionVerdicts`
+takes a judgment's verdicts and its observation in one call. If the last
+judgment read a screen, the step's `verifiedObservation` names the observation
+that supplied its tree and optional image. A judgment made with no screen
+clears `verifiedObservation` and any earlier judgment's mismatch. This applies
+to a timeout, cancellation, an unresolved judgment or an ending whose observe
+failed. The loop records a `mismatch` beside either id only when the image
+comparison has entries in `differs` or `notCompared`. It never retries or
+changes the verdict because of a mismatch.
+
+`fullFrameSaver` in `src/loop/evidence.ts` supplies the callback that masks a
+bounded view's full tree and saves it as an `aria` document in the run's
+evidence store. The loop never calls it.
 
 ## Read First
 

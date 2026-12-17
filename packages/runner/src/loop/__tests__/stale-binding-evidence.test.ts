@@ -341,20 +341,17 @@ describe('what a run records of a stale-binding result', () => {
     expect(declared.evidence?.subActions[1]?.grounding).not.toHaveProperty('usedProposedRef')
   })
 
-  it('stores only the block keys, and no observation id, status or decider', async () => {
+  it('keeps the block keys and stores the fresh id only on the next sub-action', async () => {
     const a = missThenOk()
     const inner = createCtrlSession(a)
     const observationIds: string[] = []
     const session: CtrlSession = {
-      dispatch: (action, context) => inner.dispatch(action, context),
+      ...inner,
       async reportRefMiss(action, miss, context) {
         const reported = await inner.reportRefMiss(action, miss, context)
         observationIds.push(reported.staleBinding.observation.id)
         return reported
       },
-      observe: (options) => inner.observe(options),
-      screenshot: (options) => inner.screenshot(options),
-      readDownloadBytes: (sha256) => inner.readDownloadBytes(sha256),
       get operationCaptureSupport() {
         return inner.operationCaptureSupport
       },
@@ -366,7 +363,10 @@ describe('what a run records of a stale-binding result', () => {
       expect(BINDING_OUTCOME_KEYS as readonly string[]).toContain(key)
     }
     expect(observationIds).toHaveLength(1)
-    for (const subAction of result.evidence!.subActions.slice(0, 2)) {
+    const [first, second] = result.evidence!.subActions
+    const { observation, ...rest } = second
+    expect(observation).toStrictEqual({ id: observationIds[0] })
+    for (const subAction of [first, rest]) {
       const keys = keysOf(subAction)
       expect(keys).not.toContain('status')
       expect(keys).not.toContain('decidedBy')

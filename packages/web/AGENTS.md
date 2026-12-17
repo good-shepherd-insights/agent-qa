@@ -65,10 +65,17 @@ no kept element is one run and strings that follow one another are one run; the
 runs an element owns, joined by one space, are its text. It emits none under a
 field.
 
-Inside the one read per frame, `readFrame` (`src/page/read-frame.ts`) also reads
-a native progress bar's value and maximum, and whether the element is a modal
-dialog by the two shapes the check before each action reads: a native modal
-dialog, or a shown `dialog` or `alertdialog` with `aria-modal="true"`.
+In its one read per frame, `readFrame` (`src/page/read-frame.ts`) also reads
+a native progress bar's value and maximum. Like the check before each action,
+it recognizes a native modal dialog or a shown `dialog` or `alertdialog` with
+`aria-modal="true"`.
+The same walk counts elements and busy regions. It reads `aria-setsize`,
+`aria-rowcount`, `aria-colcount`, whether an element is in or contains an
+`aria-busy="true"` region, and the content inset of every iframe it reads.
+The inset adds the left and top border and padding. The read records it even
+when both offsets are zero. The whole tree's nodes carry the declarations
+in `read.declared` and the inset in `read.inset`. Keep both out of the
+element attribute bag.
 `progressbar` is a value role, so one the read did not reach says
 `value: not read`. The read matches each node to its element by order, box and
 role: the next element after the last match with the node's box that
@@ -109,9 +116,10 @@ or declares its own `Performance`, the generation is a token agent-qa keeps on
 the document object under `Symbol.for('agent-qa.document-generation')`: a
 random negative integer minted in Node (`src/generation-candidate.ts`), handed
 to the page function as an argument and stored once, as a property that is not
-enumerable, and only on such a document. Each of the five page functions that
-read a generation (the overlay pair, `readGeneration`, `readFrame` and
-`readTargetState`) holds the whole read in its own body and never throws for it.
+enumerable, and only on such a document. Six page functions each hold the
+whole generation read in their own body and never throw for it. They are
+the overlay pair, `readGeneration`, `readFrame`, `readTargetState` and
+`readCaptureFacts` in `src/page/capture-facts.ts` around an image.
 
 Before any input `src/binding.ts` checks every ref an action names: the
 session's entry, its page and attempt, one re-capture, the frame's generation
@@ -281,6 +289,60 @@ will not open. It never closes a live remote session or a reused default
 context, which it resets in place, and never acquires a remote session before
 it has released the old one: it opens one new session at most. A failure it
 reports names a remote by name, protocol and origin only.
+
+Even a child frame with no snapshot nodes gets one read through its iframe's
+native ref. Chromium can supply that ref with `pointer-events: none`. A child
+with no ref to reach it stays unread. Its status is `not-shown` if the iframe
+has zero width or height and `unreachable` otherwise. A rejected read is
+`failed`.
+`observationFactsOf` on the adapter returns the `aria-snapshot` reader,
+frame facts and `measured`. Each frame has a key and read status, with its
+generation, element count and busy region count when available. In
+`src/observation.ts`, `captureWebScroll` keeps each finite scroll offset and
+viewport dimension read alongside the tree in `measured`. A failed read
+leaves that block empty. On web, `state.visible` means the element has a
+box and is not hidden. It can be far outside the viewport.
+
+`captureShot` delegates to `src/capture.ts` for viewport, full-page and
+element images. All use `page.screenshot` at CSS scale with Playwright's
+default caret hiding. No shot scrolls the page or calls a locator's
+`screenshot`. The adapter uses ctrl's `wholePixelBound` to round `maxSide`
+down to whole pixels. It always clips a full page to that bound on both
+axes from the document origin. The browser trims the clip to the live page.
+An element clip covers the whole pixels its observed box touches. Add each
+ancestor iframe's origin and inset and, for a document clip, the observed
+scroll before rounding the near edges down and the far edges up. The size
+of that rectangle before clipping to the bound is `whole`.
+
+An element wholly inside the viewport uses a plain clip. In Chromium that
+clip and the viewport shot send no `resize` event. A full-page shot and an
+element clip reaching outside the viewport use `fullPage`. Playwright
+captures beyond the viewport only when the page is larger than its viewport
+in width or height. Only then does Chromium send a `resize` event. It can
+send one or two. The adapter reports whether any were sent. It dispatches
+no event and resizes nothing itself.
+
+One page read after the image reports the main document generation, scroll
+position, viewport size and the page's full size as the browser measures it
+for a full-page shot. Keep each finite number independently. Only Chromium
+shots with `fullPage` also call `readCaptureFacts` once before capture.
+The adapter compares page and viewport sizes before and after the image.
+It uses the emulated viewport when set, otherwise the viewport from each
+read. If both reads show a larger page, `resizeEventSent` is true. If both
+show it fits, the flag is false. If the answers differ or a required size
+is missing, the adapter omits the flag. A failed first read still allows
+capture. On an engine other than Chromium the adapter omits the flag for
+every target.
+For each side of a full page, `whole` uses the image size below the bound
+and the larger of the image size and the page reading at the bound. A
+missing reading at the bound leaves `whole` unknown.
+For a viewport clip, `covers` starts at the clip's origin plus the scroll
+read after the image. A document clip keeps its document origin. The core
+lists missing facts and incomplete pairs in `notCompared` and still compares
+the other facts. A failed read after capture leaves an observation's image
+intact without a comparison and leaves a viewport clip without `covers`.
+A requested shot then returns `not-taken`, `place-unknown` if the image
+passed the size check.
 
 ## Read First
 
